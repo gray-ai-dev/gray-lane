@@ -160,3 +160,18 @@ export function freeDisconnectRefusal(retryAfterMs: number, nowMs: number): ApiE
   const seconds = BigInt(Math.max(1, Math.ceil(retryAfterMs / 1000)));
   return freeDisconnectThrottled(seconds, BigInt(Math.floor(nowMs / 1000)));
 }
+
+/** Seconds until a client may ask again whether the request that has its key has ended. Nobody knows when it does. */
+const RUNNING_RETRY_AFTER_SECONDS = 5n;
+
+/**
+ * 409 for a client's Idempotency-Key another request has. `running` (AdmitRefusal `running`): that request has not
+ * ended. Otherwise it ended, or the shard did not say. `returnsResult` (lane/standard-api.ts `keyReturnsResult`): the key
+ * answers with what that request makes once it is made, so the client is asked to come back with it. For any other API no
+ * repeat of the key gets an answer, so none is asked for: an SDK that repeated a timed-out call with its key stops here.
+ */
+export function keyTaken(running: boolean, returnsResult: boolean): ApiError {
+  if (!running) return new ApiError(409, "request_already_admitted");
+  const error = returnsResult ? new ApiError(409, "video_still_creating") : new ApiError(409, "request_still_running");
+  return error.withMeta("idempotency_key", "running").withRetryAfter(RUNNING_RETRY_AFTER_SECONDS);
+}

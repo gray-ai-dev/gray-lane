@@ -204,6 +204,7 @@ export {
   type SupersededRelease,
   type UnsupportedUpstreamAnchor,
 } from "./release-list.ts";
+export { mergeReleaseListMemory, releaseComposeShape, type ReleaseGrantFacts, type ReleaseGrantRefusalCode, type ReleaseListMemory } from "./release-grant.ts";
 export { PACKAGE_VERSION } from "./version.ts";
 export {
   BOOT_REPORT_NONCE_DOMAIN,
@@ -227,6 +228,7 @@ export {
   RELEASE_SUPERSEDED_RETENTION_SECONDS,
   releaseListSignedText,
   releaseListSigningBytes,
+  isUncheckedReleaseList,
   readReleaseListText,
   signReleaseFreshness,
   signReleaseList,
@@ -241,6 +243,7 @@ export {
   type ReleaseFreshnessRefusal,
   type ReleaseFreshnessReport,
   type ReleaseFreshnessState,
+  type ReleaseGrantOptions,
   type ReleaseListCurrentBy,
   type ReleaseListRefusalCode,
   type ReleaseListSignature,

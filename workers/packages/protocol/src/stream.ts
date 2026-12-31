@@ -39,6 +39,7 @@ import {
   ZERO_USAGE,
   invalidResponse,
   notGeneration,
+  type StreamDefect,
   streamState,
 } from "./types.ts";
 import { parseUsage } from "./usage.ts";
@@ -47,7 +48,7 @@ const invalid = invalidResponse;
 
 function string(v: Json | undefined, key: string, p: Protocol): string {
   const s = asStr(get(v, key));
-  if (s === undefined) throw invalid(p, `${key} must be a string`);
+  if (s === undefined) throw invalid(p, `${key} must be a string`, key === "type" ? "type_not_string" : undefined);
   return s;
 }
 
@@ -271,6 +272,16 @@ export function rawUsage(p: Protocol, v: Json): Json | undefined {
   return usage === null ? undefined : usage;
 }
 
+/**
+ * An error whose data says no `type`: `event: error` with `{"error": {...}}`. Relays write their refusal so
+ * (github.com/Wei-Shaw/sub2api openai_gateway_handler.go, read 2026-12-31), and openai-node's streaming.ts reads it. It is read
+ * as the same data without an event name is.
+ */
+function namedOnlyByEvent(event: string, v: Json): boolean {
+  // Data without a type has read this far only as an error (`parseStreamEvent`).
+  return event === "error" && get(v, "type") === undefined;
+}
+
 /** A provider error carried in a stream event: its message and code. */
 function errorDetails(v: Json): { message: string; code: string | null } | undefined {
   const typ = asStr(get(v, "type"));
@@ -300,13 +311,13 @@ function errorDetails(v: Json): { message: string; code: string | null } | undef
 export function parseStreamEvent(protocol: Protocol, payload: string): CanonicalEvent[] {
   if (rustTrim(payload) === "[DONE]") {
     if (protocol === "open_ai_chat") return [{ type: "done" }];
-    throw invalid(protocol, "[DONE] is only a Chat Completions terminal marker");
+    throw invalid(protocol, "[DONE] is only a Chat Completions terminal marker", "done_marker");
   }
   let v: Json;
   try {
     v = parseStrict(payload);
   } catch (error) {
-    throw invalid(protocol, error instanceof Error ? error.message : "invalid JSON");
+    throw invalid(protocol, error instanceof Error ? error.message : "invalid JSON", "invalid_json");
   }
   object(v, protocol, "event");
   const events: CanonicalEvent[] = [];
@@ -847,9 +858,10 @@ export class ProtocolStreamDecoder {
         name !== "" &&
         name !== "message" &&
         (this.protocol === "anthropic_messages" || this.protocol === "open_ai_responses") &&
-        asStr(get(native, "type")) !== name
+        asStr(get(native, "type")) !== name &&
+        !namedOnlyByEvent(name, native)
       ) {
-        throw this.stateError("SSE event name does not match payload type");
+        throw this.stateError("SSE event name does not match payload type", "sse_event_mismatch");
       }
       this.mergeUsage(native);
       const details = errorDetails(native);
@@ -947,8 +959,8 @@ export class ProtocolStreamDecoder {
     return name === null || name === "" || name === "message" || asStr(get(v, "type")) === name;
   }
 
-  private stateError(message: string): ProtocolError {
-    return streamState(this.protocol, message);
+  private stateError(message: string, defect?: StreamDefect): ProtocolError {
+    return streamState(this.protocol, message, defect);
   }
 
   private mergeUsage(v: Json): void {
@@ -1029,7 +1041,7 @@ export class ProtocolStreamDecoder {
       this.started = true;
       return;
     }
-    if (!this.started) throw this.stateError("event before message_start");
+    if (!this.started) throw this.stateError("event before message_start", "event_before_created");
     const open = () => [...this.items.values()].some((item) => !item.closed);
     switch (typ) {
       case "content_block_start": {
@@ -1113,7 +1125,7 @@ export class ProtocolStreamDecoder {
       this.started = true;
       return;
     }
-    if (!this.started) throw this.stateError("event before response.created");
+    if (!this.started) throw this.stateError("event before response.created", "event_before_created");
     switch (typ) {
       case "response.output_item.added": {
         const i = index(v, "output_index", p);

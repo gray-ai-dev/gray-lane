@@ -141,11 +141,17 @@ function cutsItsInput(body: Json): boolean {
 }
 
 /** Two requests of one shape bill an equal prompt equally: the model, the protocol, the headers sent on, and every setting but the output limit and the stream's. */
-export function shapeOf(model: string, protocol: Protocol, headers: Headers, units: PromptUnits): string {
+export function shapeOf(model: string, protocol: Protocol, headers: Headers, unitsShape: Uint8Array): string {
   const hash = sha256.create();
   hash.update(utf8ToBytes(JSON.stringify([model, protocol, nativeHeaders(protocol, headers)])));
-  hash.update(units.shape());
+  hash.update(unitsShape);
   return bytesToHex(hash.digest());
+}
+
+/** Whether a request may have a plan at all, so whether its units are worth hashing (`PromptUnits.ofModel`) and not only measuring. */
+export function readsPrefixes(run: Pick<RunCore, "deps" | "caller" | "facts" | "admitting">): boolean {
+  const mode = run.deps.billedPrefixes?.mode() ?? "off";
+  return mode !== "off" && run.caller.key?.workspaceId !== undefined && !run.caller.modelCheck && run.facts.translation === null && run.facts.mixedPool === null && run.admitting.continuationSizing === null;
 }
 
 /**
@@ -158,13 +164,14 @@ export function prefixPlan(run: RunCore & { readonly request: Request; readonly 
   const mode = deps?.mode() ?? "off";
   const workspace = run.caller.key?.workspaceId;
   if (mode === "off") deps?.store.clear();
-  if (deps === undefined || mode === "off" || workspace === undefined || run.caller.modelCheck || units === null || units.length === 0) return null;
-  if (run.facts.translation !== null || run.facts.mixedPool !== null || run.admitting.continuationSizing !== null) return null;
+  if (deps === undefined || mode === "off" || workspace === undefined || !readsPrefixes(run) || units === null || units.length === 0) return null;
   if (run.settlement.pricingFeatures.serverToolUses > 0 || units.compacts() || units.hasLinkedImages() || cutsItsInput(body)) return null;
   const bodyTokens = units.bodyBound();
   if (bodyTokens === undefined) return null;
-  const shape = shapeOf(model, run.protocol, run.request.headers, units);
   const prefixes = units.prefixes();
+  const unitsShape = units.shape();
+  if (prefixes === null || unitsShape === null) return null;
+  const shape = shapeOf(model, run.protocol, run.request.headers, unitsShape);
   const nowMs = run.deps.clock();
   const facts = {
     bodyBound: bodyTokens,

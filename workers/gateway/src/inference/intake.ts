@@ -9,6 +9,7 @@ import { ApiError } from "@gray/errors";
 import { type Json, type JsonObject, isObject } from "@gray/json";
 import { API_FORWARD_HEADER, type TicketUseOutcome } from "@gray/lane-wire";
 import { requestLimit } from "@gray/limits";
+import { MODEL_CHECK_WORKSPACE_ID } from "@gray/model-check/identity";
 import { type CanonicalRequest, TooManyMembers, extractPricingFeatures, outputCandidateCount, unsupportedServiceTier } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type Preference, modeSourceOf, resolveRoutingParams, takeRequestRouting } from "@gray/routing";
 import { HandleWatch } from "@gray/tool-ids";
@@ -25,7 +26,7 @@ import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { confidentialNamesRefusal, confidentialRequestRefusal } from "../confidential.ts";
 import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError, holdJsonParsed, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge } from "../lane/body-limits.ts";
 import { jsonTextValues } from "../lane/json-values.ts";
-import { warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
+import { noteLargeBodyWaited, warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
 import { type ParsedRequest, hasDuplicateKeysBytes, parseHeld, parseStored } from "../parse.ts";
@@ -36,6 +37,7 @@ import { turnStart } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, RANKING_WAIT_MS, rankingMarginMs, snapshotTiming } from "../snapshot.ts";
 import { spoolPlaintext } from "../spool.ts";
 import { handlesInBody, handlesInSpan, siteMember } from "../tool-ids.ts";
+import { heavyTurn } from "./heavy-step.ts";
 import { onePlace } from "./one-place.ts";
 import { closeRate, flushRecord, refuse } from "./record.ts";
 import { requestDeadline, spoolOpener, spoolRead } from "./request-body.ts";
@@ -65,6 +67,12 @@ function withoutGrayMembers(value: Json): void {
 export interface IntakeRun extends ServeModelRun {}
 
 /**
+ * Whether nothing of a request in `placement` is stored. The workspace is the one the request's key names, so this is
+ * known before the body is read.
+ */
+export const keepsNoContent = (placement: Placement): boolean => placement.kind !== "anonymous" && placement.workspace === MODEL_CHECK_WORKSPACE_ID;
+
+/**
  * The request's content, once its scope is known and before its body is read (content.md 2.7): a
  * usable key's workspace; a revoked or expired key's workspace (stored under `anon/v3/w/`, so its
  * deletion takes these too, content.md 2.2); the anonymous scope without a key or for an unknown one.
@@ -76,6 +84,10 @@ export async function openContent(run: IntakeRun, placement: Placement, snapshot
   // looked up, so none is missed or alerted on; the row says `withheld`, `confidential` (`record`).
   if (run.lane !== null) return;
   if (run.facts.content !== null) return;
+  if (keepsNoContent(placement)) {
+    run.facts.contentWithheld = true;
+    return;
+  }
   run.facts.content = await RequestContent.open(
     {
       cfg: run.deps.cfg,
@@ -204,6 +216,12 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
     onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
     onJsonBodyRejected: jsonBodyRejected(run),
+    wait: {
+      now: run.deps.waitTimers === undefined ? clock : () => run.deps.waitTimers!.now(),
+      ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
+      signal: run.request.signal,
+      onWaited: (end, waitedMs, block) => noteLargeBodyWaited(run.requestId, end, waitedMs, block),
+    },
   });
   const jsonReserve = budget.json;
   // The client's upload and its spool are REQUEST_BODY_MS's, not the pre phase's.
@@ -248,6 +266,7 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
   if (run.lane !== null) run.laneRelays.laneReceived = body.tier === "C" ? null : body.bytes;
   bodyContent(run, body);
   run.facts.mayHoldHandles = handles.found;
+  if (!(await heavyTurn(run, "parse"))) return refuse(run, new ApiError(499, "client_cancelled"), "body");
   return afterBody(run, snapshot, key, body, bodyRead);
 }
 

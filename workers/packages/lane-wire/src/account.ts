@@ -184,10 +184,17 @@ export const LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER = "x-gray-bridge-reads-limit-
 export const LANE_ENTRY_READS_LIMIT_REASON_HEADER = "x-gray-entry-reads-limit-reason";
 
 /**
+ * The request header of an entry that reads a `duplicate` refusal's `running`, with the value `1`, on every
+ * `account.admit` it sends. A bridge puts the member on the refusal only for such an admit. Unsigned and the entry's own,
+ * as `LANE_ENTRY_READS_KEY_HELD_HEADER`.
+ */
+export const LANE_ENTRY_READS_RUNNING_HEADER = "x-gray-entry-reads-running";
+
+/**
  * The answer header of a bridge that serves `account.raise` and whose operator turned narrowed holds on
  * (GRAY_HOLD_RAISE, workers/lane-bridge/src/hold-raise.ts), with the value `1`. An entry holds only the price of the
- * route it tries first while the last answer it read said so; without the header it holds for the dearest route, as an
- * entry of a build before does. Unsigned: it chooses how much an entry holds and grants nothing. A bridge serves
+ * route it tries first once every answer of the last three minutes said so (gateway lane/remote/narrowing-word.ts); at the
+ * first one without the header it holds for the dearest route, as an entry of a build before does. Unsigned: it chooses how much an entry holds and grants nothing. A bridge serves
  * `account.raise` whether or not it sends the header, so a request admitted before the switch went off still ends.
  */
 export const LANE_BRIDGE_READS_HOLD_RAISE_HEADER = "x-gray-bridge-reads-hold-raise";
@@ -215,7 +222,9 @@ const admitRefusalSchema = z.union([
   z.object({ ok: z.literal(false), code: z.literal("free_disconnect_throttled"), retry_after_ms: uintSchema }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["revoked", "unknown_key"]) }).strict(),
   z.object({ ok: z.literal(false), code: z.literal("frozen"), reason: message, debt: uintSchema }).strict(),
-  z.object({ ok: z.literal(false), code: z.enum(["duplicate", "conflict"]), message }).strict(),
+  // `running`: the request that has the key has not ended (AdmitRefusal `running`), sent only to an entry whose admit said
+  // it reads it (LANE_ENTRY_READS_RUNNING_HEADER).
+  z.object({ ok: z.literal(false), code: z.enum(["duplicate", "conflict"]), message, running: z.literal(true).optional() }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["unavailable", "bad_request"]), message }).strict(),
 ]);
 
@@ -574,7 +583,7 @@ export function admitResultOf(dto: AdmitResultDto): AdmitResult {
       return { ok: false, code: "frozen", reason: dto.reason, debt: asNumber(dto.debt, "debt") };
     case "duplicate":
     case "conflict":
-      return { ok: false, code: dto.code, message: dto.message };
+      return { ok: false, code: dto.code, message: dto.message, ...(dto.running === undefined ? {} : { running: dto.running }) };
     case "unavailable":
     case "bad_request":
       return { ok: false, code: dto.code, message: dto.message };
@@ -598,11 +607,12 @@ export function exposureRoomFor(input: Pick<AdmitInput, "expectedCost">): boolea
  * `insufficient` refusal carry the shard's discount room; without it the member is left out, which every lane parses.
  * `options.readsKeyHeld`: the admit carried LANE_ENTRY_READS_KEY_HELD_HEADER, so a `key_limit` refusal carries its
  * `held`; without it the refusal is the one every entry parsed before the member. `options.readsLimitReason`, the same for
- * a `key_rate_limit` refusal's `limit_reason` and LANE_ENTRY_READS_LIMIT_REASON_HEADER.
+ * a `key_rate_limit` refusal's `limit_reason` and LANE_ENTRY_READS_LIMIT_REASON_HEADER; `options.readsRunning`, for a
+ * `duplicate` refusal's `running` and LANE_ENTRY_READS_RUNNING_HEADER.
  */
 export function admitResultDtoOf(
   result: AdmitResult,
-  options: { readonly exposureRoom?: boolean; readonly readsKeyHeld?: boolean; readonly readsLimitReason?: boolean } = {},
+  options: { readonly exposureRoom?: boolean; readonly readsKeyHeld?: boolean; readonly readsLimitReason?: boolean; readonly readsRunning?: boolean } = {},
 ): AdmitResultDto {
   if (result.ok) {
     return {
@@ -650,7 +660,7 @@ export function admitResultDtoOf(
       return { ok: false, code: "frozen", reason: refusal.reason, debt: asBigint(refusal.debt, "debt") };
     case "duplicate":
     case "conflict":
-      return { ok: false, code: refusal.code, message: refusal.message };
+      return { ok: false, code: refusal.code, message: refusal.message, ...(options.readsRunning === true && refusal.running === true ? { running: true } : {}) };
     case "unavailable":
     case "bad_request":
       return { ok: false, code: refusal.code, message: refusal.message };

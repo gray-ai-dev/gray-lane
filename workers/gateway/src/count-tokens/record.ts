@@ -202,6 +202,7 @@ export function buildRecord(run: CountRunCore, finishedAt: number): RequestRecor
     toolNames: null,
     reasoningTokens: null,
     responseReasoning: null,
+    responseModel: null,
     isolateInFlight: run.isolateInFlight,
     heldBytes: 0,
     trustMode: run.deps.gate.mode,

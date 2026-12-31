@@ -29,16 +29,17 @@ import {
   requestModifiedEvent,
   type ReceiptBuilder,
 } from "@gray/attest";
-import { passedClientHeaders } from "@gray/lane-wire";
+import { BRIDGE_METHODS, LANE_RESPONSE_MODEL, LANE_RESPONSE_MODEL_UNLISTED, passedClientHeaders } from "@gray/lane-wire";
 import { openAiFamily, PROTOCOLS, withDefaultAccept, type BodyLayout, type Protocol } from "@gray/protocol";
 import { REWRITE_CONTROL_KEYS, readTopLevelRewriteView } from "../parse.ts";
 import { FIDES_CACHE_SALT_MEMBER, fidesForward, type FidesScopeInput } from "./fides-forward.ts";
 import { isAllowedRefusalParam } from "../refusal-log.ts";
 import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
 import type { RequestRecord } from "../sinks.ts";
-import type { RouteRecord } from "../snapshot.ts";
+import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import type { LaneAttestedUpstreams, LaneContinuationExpanded, LaneEgress, LanePolicyOutcome, LaneReceiptDraft, LaneReceiptUpstream, LaneTiming, RewritePlan } from "./types.ts";
 import { planOps, rewritePolicyOf } from "./plan.ts";
+import { HEAVY_STEPS } from "./heavy-turns.ts";
 import { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS } from "./lane-codes.ts";
 
 export { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS };
@@ -774,7 +775,7 @@ export function laneUsage(usage: Readonly<Record<string, number>> | null): { rea
 }
 
 /** How `laneSafeRecord` handles each field of `RequestRecord`. */
-export type LaneRecordFieldPolicy = "keep" | "null" | "empty_array" | "confidential_routing" | "lane_error_code" | "lane_retry";
+export type LaneRecordFieldPolicy = "keep" | "null" | "empty_array" | "confidential_routing" | "lane_error_code" | "lane_retry" | "known_model";
 
 /**
  * Compile-time exhaustive policy for every field of `RequestRecord` (`sinks.ts`): adding a new
@@ -843,6 +844,8 @@ export const LANE_RECORD_POLICY = Object.freeze({
   toolNames: "empty_array",
   reasoningTokens: "keep",
   responseReasoning: "keep",
+  // Written by the relay's software, which could put a customer's words there: only a name Gray knows leaves.
+  responseModel: "known_model",
   isolateInFlight: "keep",
   heldBytes: "keep",
   trustMode: "keep",
@@ -912,14 +915,28 @@ function redactLaneRetry(value: unknown): unknown {
   };
 }
 
+/** The model names of a snapshot: the ids customers ask for and the names its routes send upstream. */
+export type KnownModels = Pick<GatewaySnapshot, "models" | "routes">;
+
+/** A name and the date many vendors add to it: `-20261120`, `-2026-11-20`. */
+const DATED_MODEL = /^(.+)-20[0-9]{2}(-?)(?:0[1-9]|1[0-2])\2(?:0[1-9]|[12][0-9]|3[01])$/;
+
+/** `name` when `snapshot` knows it, with or without a date, else `unlisted`: no text of the answer's own leaves the lane. */
+export function laneKnownModel(name: unknown, snapshot: KnownModels | null): string {
+  if (typeof name !== "string" || snapshot === null || !LANE_RESPONSE_MODEL.test(name)) return LANE_RESPONSE_MODEL_UNLISTED;
+  const known = (id: string): boolean => Object.hasOwn(snapshot.models, id) || snapshot.routes.some((route) => route.upstreamModel === id || route.model === id);
+  const base = DATED_MODEL.exec(name)?.[1];
+  return known(name) || (base !== undefined && known(base)) ? name : LANE_RESPONSE_MODEL_UNLISTED;
+}
+
 /**
  * `value` sanitized by `LANE_RECORD_POLICY`: `"null"` fields become `null`, `"empty_array"` fields
  * become `[]` when array-valued (`null` otherwise), `"confidential_routing"` becomes the confidential
  * entry's projection, `"lane_error_code"` and `"lane_retry"` redact `client_not_accepted` to generic
- * `route_ineligible` (M13), `"keep"` fields are preserved, and any key not listed in `LANE_RECORD_POLICY`
- * is dropped fail-closed.
+ * `route_ineligible` (M13), `"known_model"` is a name `snapshot` knows or `unlisted`, `"keep"` fields are preserved, and any
+ * key not listed in `LANE_RECORD_POLICY` is dropped fail-closed.
  */
-export function laneSafeRecord<T extends object>(value: T): T {
+export function laneSafeRecord<T extends object>(value: T, snapshot: KnownModels | null = null): T {
   const out: Record<string, unknown> = {};
   for (const [name, fieldValue] of Object.entries(value as Record<string, unknown>)) {
     if (!Object.hasOwn(LANE_RECORD_POLICY, name)) continue;
@@ -929,6 +946,7 @@ export function laneSafeRecord<T extends object>(value: T): T {
     else if (policy === "confidential_routing") out[name] = fieldValue === null || fieldValue === undefined ? fieldValue : confidentialRouting(fieldValue as RequestRoutingRecord);
     else if (policy === "lane_error_code") out[name] = redactLaneClientCode(fieldValue);
     else if (policy === "lane_retry") out[name] = redactLaneRetry(fieldValue);
+    else if (policy === "known_model") out[name] = fieldValue === null || fieldValue === undefined ? fieldValue : laneKnownModel(fieldValue, snapshot);
     else out[name] = fieldValue;
   }
   return out as T;
@@ -946,6 +964,13 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "endpoint",
   "endpoint_id",
   "upstream_id",
+  "limit",
+  "used",
+  "max",
+  "percent",
+  "mrtd",
+  "rtmr1",
+  "rtmr2",
   "source",
   "relay",
   "code",
@@ -965,6 +990,18 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "acquire_ms",
   "pick_ms",
   "threshold_ms",
+  // A large body's wait for its place at the entry (large-body-line.ts): how long, and how it ended.
+  "waited_ms",
+  "wait_end",
+  // A step that kept the isolate busy, or waited long for its turn (inference/heavy-step.ts): which, and how long it took.
+  "heavy_step",
+  "busy_ms",
+  // A slow call to the bridge (bridge-budgets.ts `warnSlowBridgeCall`): which, and where its time went.
+  "bridge_op",
+  "took_ms",
+  "own_ms",
+  "bridge_ms",
+  "bridge_work_ms",
   "charged_microusd",
   "clamped_microusd",
   // An answer above its narrowed hold whose raise did not come (`settle_raise_failed`): what was not collected.
@@ -1039,6 +1076,10 @@ const LANE_LOG_VERIFIER_DETAIL_PATTERN = /^[\x20-\x7e]{1,200}$/;
 const LANE_LOG_CONTAINERS: ReadonlySet<string> = new Set(["mp4", "mov", "webm", "mp3", "wav", "m4a", "ogg", "flac"]);
 /** A reference clip's request field: a field name, and an array index for an array field (`reference_videos[1]`). */
 const LANE_LOG_CLIP_PATTERN = /^[A-Za-z0-9_.-]{1,40}(\[[0-9]{1,3}\])?$/;
+/** The limits of an attested upstream's log and journal (`attested_upstream_limit_near`). */
+const LANE_LOG_LIMITS: ReadonlySet<string> = new Set(["log_pages", "log_entries", "measured_policies"]);
+/** One TDX register of a published machine image: 48 bytes in hex. */
+const LANE_LOG_MEASUREMENT_PATTERN = /^[0-9a-f]{96}$/;
 const LANE_LOG_OPAQUE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const LANE_LOG_KEY_SOURCES: ReadonlySet<string> = new Set(["app", "boot"]);
 const LANE_LOG_PROTOCOLS: ReadonlySet<string> = new Set(PROTOCOLS);
@@ -1056,6 +1097,8 @@ export const LANE_LOG_MISSING_CAPABILITIES = Object.freeze([
 ] as const);
 const LANE_LOG_MISSING_CAPABILITIES_SET: ReadonlySet<string> = new Set(LANE_LOG_MISSING_CAPABILITIES);
 const LANE_LOG_MISSING_CAPABILITIES_MAX = 10;
+/** The fields that hold a whole number of zero or more, and nothing else. */
+const LANE_LOG_COUNTS: ReadonlySet<string> = new Set(["used", "max", "percent", "waited_ms", "busy_ms", "took_ms", "own_ms", "bridge_ms", "bridge_work_ms"]);
 const LANE_LOG_DROPPED_SET: ReadonlySet<string> = new Set(LANE_LOG_DROPPED);
 const LANE_LOG_DISPATCH_STEPS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_SKIP_STEPS);
 const LANE_LOG_DISPATCH_PERMIT_REASONS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_PERMIT_REASONS);
@@ -1084,6 +1127,18 @@ export function laneSafeLog<T extends object>(event: T): T {
       if (typeof value !== "string" || !LANE_LOG_DISPATCH_STEPS.has(value)) continue;
     } else if (name === "upstream_id") {
       if (typeof value !== "string" || !LANE_LOG_OPAQUE_ID_PATTERN.test(value)) continue;
+    } else if (name === "limit") {
+      if (typeof value !== "string" || !LANE_LOG_LIMITS.has(value)) continue;
+    } else if (name === "wait_end") {
+      if (value !== "placed" && value !== "timed_out" && value !== "client_left") continue;
+    } else if (name === "heavy_step") {
+      if (typeof value !== "string" || !HEAVY_STEPS.has(value)) continue;
+    } else if (name === "bridge_op") {
+      if (typeof value !== "string" || !Object.hasOwn(BRIDGE_METHODS, value)) continue;
+    } else if (LANE_LOG_COUNTS.has(name)) {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) continue;
+    } else if (name === "mrtd" || name === "rtmr1" || name === "rtmr2") {
+      if (typeof value !== "string" || !LANE_LOG_MEASUREMENT_PATTERN.test(value)) continue;
     } else if (name === "source") {
       if (typeof value !== "string" || !LANE_LOG_KEY_SOURCES.has(value)) continue;
     } else if (name === "permit_reason") {

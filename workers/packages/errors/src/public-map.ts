@@ -80,6 +80,7 @@ const FOLDED: Readonly<Partial<Record<PublicErrorCodeName, readonly string[]>>> 
   no_available_provider: ["all_endpoints_in_recovery"],
   not_found: ["continuation_not_found", "video_not_found"],
   provider_at_capacity: ["provider_capacity_or_quote_unavailable"],
+  request_already_admitted: ["request_still_running", "video_still_creating"],
   request_exceeds_cost_ceiling: ["output_limit_exceeds_reservation", "request_exceeds_reservation", "reservation_cannot_cover_output"],
   request_refused_by_routes: ["provider_request_forbidden", "provider_request_rejected"],
   routing_invalid: ["routing_ambiguous", "routing_unknown_provider"],

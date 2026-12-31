@@ -12,7 +12,8 @@ import { DEFAULT_ROUTING_POLICY } from "@gray/routing";
 import { blockGates as accountBlockGates } from "../account-blocks.ts";
 import { Dispatcher, type BlockGates, type PassFacts } from "../dispatcher.ts";
 import { acquirePermit, settledWithin, type ShardChoice } from "../endpoints.ts";
-import { admissionUnavailable, admitRateRefusal, freeDisconnectRefusal } from "../key-rate.ts";
+import { admissionUnavailable, admitRateRefusal, freeDisconnectRefusal, keyTaken } from "../key-rate.ts";
+import { keyReturnsResult } from "../lane/standard-api.ts";
 import { maintenanceError } from "../maintenance-mode.ts";
 import { preferenceRefusedFacts, routingFactsOf as routingFactsOfRoutes, type RoutingFacts } from "../request-routing.ts";
 import { fileRest, rankKey, restConfigOf, restInForce, restRoots, restScopeId, restUntil } from "../rests.ts";
@@ -80,7 +81,7 @@ export function admitRefusal(run: ApiRunCore, result: AdmitRefusal, m: bigint, b
       return accountInDebt(BigInt(result.debt));
     case "duplicate":
     case "conflict":
-      return new ApiError(409, "request_already_admitted");
+      return keyTaken(result.running === true, keyReturnsResult(run.protocol));
     case "unavailable":
       // The lane bridge's maintenance refusal (GRAY_MAINTENANCE): the maintenance answer, as inference/sizing.ts's.
       if (isMaintenanceRefusal(result)) return maintenanceError();

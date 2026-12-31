@@ -1,9 +1,10 @@
 import { thinkingSent } from "@gray/control/opencode-thinking";
-import { SAMPLING_PARAMETERS, takesSampling } from "@gray/snapshot";
+import { takesSampling } from "@gray/snapshot";
 import { rustTrim } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { type CustomerRate, defaultMaxOutput } from "@gray/holds";
 import { billingUnit, endpointPath, geminiModelValue as geminiModel, isGeneration, modality, PROTOCOLS, SERVICE_TIER_NAMES, type Protocol } from "@gray/protocol";
+import { CHAT_PARAMETERS, type ChatParameter } from "@gray/protocol/chat-parameters";
 import { isNitroRouteTier } from "@gray/routing";
 import { CONFIDENTIAL_APIS, confidentialView } from "./confidential.ts";
 import type { LaneFidesUpstreams } from "./lane/types.ts";
@@ -440,21 +441,20 @@ export function outputModalities(facts: Facts, listed: Pick<Listed, "capabilitie
 }
 
 /**
- * `supported_parameters`: the OpenRouter parameter names its routes proved: the length control every generation
+ * `supported_parameters`: the OpenRouter parameter names its routes proved (@gray/protocol chat-parameters.ts): the length control every generation
  * route takes, the sampling controls the model takes (`facts.sampling`, the reference catalog's, which follows each
  * vendor's deprecation: Claude 5.5 takes no temperature), and tools, structured output and reasoning where a probe
  * report verified them; none for a model with no generation API.
  */
 export function supportedParameters(listed: Pick<Listed, "capabilities" | "protocols">, facts: Pick<Facts, "sampling" | "reasoning_levels"> = {}): string[] {
   if (![...listed.protocols].some(isGeneration)) return [];
-  const out = ["max_tokens", ...SAMPLING_PARAMETERS.filter((p) => takesSampling(facts.sampling, p))];
-  const named: readonly (readonly [string, readonly string[]])[] = [
-    ["tools", ["tools", "tool_choice"]],
-    ["structured_output", ["response_format", "structured_outputs"]],
-    ["reasoning", (facts.reasoning_levels?.length ?? 0) > 0 ? ["reasoning", "include_reasoning", "reasoning_effort"] : ["reasoning", "include_reasoning"]],
-  ];
-  for (const [capability, names] of named) if (listed.capabilities.has(capability)) out.push(...names);
-  return out.sort(compareUtf8);
+  const lists = (p: ChatParameter): boolean => {
+    if (p.needs === null) return true;
+    if (p.needs === "sampling") return takesSampling(facts.sampling, p.name);
+    if (p.needs === "reasoning_levels") return listed.capabilities.has("reasoning") && (facts.reasoning_levels?.length ?? 0) > 0;
+    return listed.capabilities.has(p.needs);
+  };
+  return CHAT_PARAMETERS.filter(lists).map((p) => p.name).sort(compareUtf8);
 }
 
 /** A JSON value of the listings: objects are written with their keys in byte order, as serde_json's `Map` (a BTreeMap) writes them. */

@@ -27,16 +27,36 @@ import { entryPeers, laneEndpointRoute, stackRoute } from "./stack-routes.ts";
 import { type StackPeerRun, eligiblePeersForBody, maxPeerBodyLimit, peerHopBody } from "./stack-peer.ts";
 import { laneAppendsFor, laneCodexRoute, laneStoreOffRoute } from "./lane-attempt.ts";
 import { overlayFor } from "./attempt.ts";
+import { heavyTurn } from "./heavy-step.ts";
 import { spoolOpener } from "./request-body.ts";
 
 /** What body-limits.ts needs of the run beyond its state: the steps of other sections it calls. */
 export interface BodyLimitsRun extends StackPeerRun {}
 
+const leftUncomposed = (): Forwarded => ({ ok: false, error: new ApiError(499, "client_cancelled") });
+
+/** `compose`, whose wait for its turn ends when the client leaves or the time for an answer is over: the request holds credit by now. */
+async function composedBy<T>(run: BodyLimitsRun, answerDeadline: number, compose: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const { clock, timers } = run.deps;
+  const over = (): void => controller.abort();
+  const left = Math.max(0, answerDeadline - clock());
+  const timer = timers === undefined ? setTimeout(over, left) : timers.setTimeout(over, left);
+  const unsubscribe = run.presence.onLeave(over);
+  try {
+    return await compose(controller.signal);
+  } finally {
+    unsubscribe();
+    if (timers === undefined) clearTimeout(timer as ReturnType<typeof setTimeout>);
+    else timers.clearTimeout(timer);
+  }
+}
+
 /**
  * Whether an attempt at `candidate` would be sent a body past its API's request limit, the originals
  * of the client's tool-call handles in it (`Attempts::admits`), measured on the bytes it is made of.
  */
-export async function overRequestLimit(run: BodyLimitsRun, o: Dispatch, prepared: Prepared, candidate: Route): Promise<boolean> {
+export async function overRequestLimit(run: BodyLimitsRun, o: Dispatch, prepared: Prepared, candidate: Route, answerDeadline: number): Promise<boolean> {
   // A lane route forwards the bytes its declared ops and the relay's appends make (design v2 §C.7,
   // M4): the client's body is never sent as it is, so the length checked is that body's. The bytes
   // are the same object `send` sends, out of the one cache, so the check and the Content-Length
@@ -54,7 +74,7 @@ export async function overRequestLimit(run: BodyLimitsRun, o: Dispatch, prepared
       return true;
     }
   }
-  const laneForwards = run.lane === null || (candidate.record.auth !== "lane_relay" && !laneEndpointRoute(run, candidate.record)) ? null : await laneForwardedFor(run, candidate, prepared, o);
+  const laneForwards = run.lane === null || (candidate.record.auth !== "lane_relay" && !laneEndpointRoute(run, candidate.record)) ? null : await composedBy(run, answerDeadline, (signal) => laneForwardedFor(run, candidate, prepared, o, undefined, signal));
   if (laneForwards !== null) {
     if (!laneForwards.ok) {
       if (laneForwards.error.code !== "request_body_limit") return false;
@@ -143,8 +163,12 @@ export function overVmLimit(run: BodyLimitsRun, protocol: Protocol, limitBytes: 
  *
  * A refusal is Gray's own (a duplicate-key body, a `stream_options` that is not an object): the
  * route is passed over and the request ends with that error when no route is left, never sent.
+ *
+ * A body not composed yet waits for its turn (heavy-step.ts), which for an ordinary attempt is before the attempt starts:
+ * `overRequestLimit` weighs it first, and `send` finds it composed. Once `signal` (the client's, or the attempt's) is
+ * aborted nothing is composed, and the refusal is `client_cancelled`: the caller's own look at the signal ends it.
  */
-export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepared: Prepared, o: Dispatch, fides?: FidesTarget): Promise<Forwarded | null> {
+export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepared: Prepared, o: Dispatch, fides?: FidesTarget, signal?: AbortSignal): Promise<Forwarded | null> {
   const relayId = relayOf(route);
   const received = run.laneRelays.laneReceived;
   const decisions = run.laneRelays.laneDecisions;
@@ -156,7 +180,7 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
   // request may take it was the decision table's to say, in openAttempt.
   if (fides !== undefined && prepared.protocol !== "open_ai_chat") return { ok: false, error: fidesRefused("not_chat") };
   // A translated request (`entryRules`: endpoint routes alone) forwards the declared translation of the client's bytes.
-  if (run.facts.translation !== null) return endpoint ? laneTranslatedFor(run, route, received, o, fides) : null;
+  if (run.facts.translation !== null) return endpoint ? await laneTranslatedFor(run, route, received, o, fides, signal) : null;
   // A Gemini body goes as it came: the rewrite policy declares no Gemini op, and the request is refused at admission
   // when Gray would have to write its cap (`geminiCapRequired`). Its model is in the URL, never in the body.
   if (endpoint && prepared.protocol === "gemini") return { ok: true, bytes: received, events: [], applied: [] };
@@ -185,6 +209,7 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
   const key = `${fidesKey}${relayId ?? "\u0001endpoint"}\u0000${route.record.upstreamModel}\u0000${plan.codex ? "codex" : ""}\u0000${plan.storeOff ? "store_off" : ""}\u0000${plan.stripServiceTier === true ? "strip_service_tier" : ""}\u0000${plan.cap === null ? "" : `${plan.cap.field}=${plan.cap.value}`}\u0000${expansion?.changed ? expansion.expandedBodySha256 : ""}\u0000${appends.map((a) => `${a.templateId}:${a.position}:${a.text}`).join("\u0001")}`;
   let forwarded = run.laneRelays.laneForwarded.get(key);
   if (forwarded === undefined) {
+    if (!(await heavyTurn(run, "compose", signal))) return leftUncomposed();
     const composed = forwardedBody(baseBytes, prepared.protocol, plan, appends, expansion?.changed ? null : o.parsed.layout, fides);
     forwarded =
       composed.ok && expansion?.changed
@@ -223,7 +248,7 @@ export async function laneForwardedFor(run: BodyLimitsRun, route: Route, prepare
  * To a `fides-cvm/v1` upstream the translation is always declared as `gray-lane-translation-v10`, whose policy alone
  * allows the workspace's salt on the translated body, and the salt goes in last, as on a native one (`fidesForward`).
  */
-export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Uint8Array, o: Dispatch, fides?: FidesTarget): Forwarded {
+export async function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Uint8Array, o: Dispatch, fides?: FidesTarget, signal?: AbortSignal): Promise<Forwarded> {
   const t = run.facts.translation!;
   const model = route.record.upstreamModel;
   const expansion = run.zdr.laneTranslatedExpansion;
@@ -231,6 +256,7 @@ export function laneTranslatedFor(run: BodyLimitsRun, route: Route, received: Ui
   const key = `${fidesCacheKey(fides)}\u0002translated\u0000${t.upstream}\u0000${run.facts.translationCap ?? ""}\u0000${model}\u0000${expansion?.changed ? expansion.expandedBodySha256 : ""}`;
   const cached = run.laneRelays.laneForwarded.get(key);
   if (cached !== undefined) return cached;
+  if (!(await heavyTurn(run, "compose", signal))) return leftUncomposed();
   let client: Json;
   try {
     client = readSerdeBytes(baseBytes).value;

@@ -217,7 +217,10 @@ export async function coverRoute(run: CoverRun, route: Route, untilMs: number): 
 function skipReasonOf(result: RaiseResult | RaiseUnanswered): Pick<HoldRaiseSkip, "reason" | "left"> {
   if (!result.ok && (result.code === "insufficient" || result.code === "account_closed")) return { reason: "balance", left: BigInt(result.available) };
   if (!result.ok && result.code === "key_limit") return { reason: "key_limit", left: BigInt(result.remaining) };
-  return { reason: "unconfirmed", left: null };
+  // No answer, or a shard whose root gave none, says nothing of the hold; every other code is the shard's own refusal.
+  // Raised, but the request was settled or released meanwhile: the shard refused nothing.
+  const unknown = result.ok || result.code === "unanswered" || result.code === "unavailable";
+  return { reason: unknown ? "unconfirmed" : "refused", left: null };
 }
 
 // ---------------------------------------------------------------- the settlement
@@ -364,6 +367,8 @@ export function withHoldRaiseNote(error: ApiError, cover: HoldCover | null): Api
       ? `your balance could not cover the ${needs} hold it needs`
       : skip.reason === "key_limit"
         ? `this API key's spend limit had no room for the ${needs} hold it needs`
-        : `the ${needs} hold it needs could not be confirmed in time`;
+        : skip.reason === "refused"
+          ? `Gray could not raise this request's hold to the ${needs} it needs`
+          : `the ${needs} hold it needs could not be confirmed in time`;
   return error.note(`A higher-priced provider was available, but ${why}.`);
 }

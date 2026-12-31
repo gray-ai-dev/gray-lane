@@ -641,6 +641,8 @@ export interface RequestRecord {
   readonly reasoningTokens: number | null;
   /** Whether the upstream's answer carried the model's reasoning or a count of it: one bit, nothing of the reasoning. Null: no answer read to its end. */
   readonly responseReasoning: boolean | null;
+  /** The model name the upstream's answer gave, in a model id's form, for the record alone. Null: none was read, or it has another form. */
+  readonly responseModel: string | null;
   /** Requests in flight in this isolate when this one started, itself included (docs/cloudflare-native.md section 3, 监测). */
   readonly isolateInFlight: number;
   /** The most answer bytes the relay held back at once (the gated or final frames). */
@@ -2126,6 +2128,7 @@ export function wideEvent(
     request_tools: r.toolCount,
     response_tool_calls: r.toolCalls,
     response_reasoning: r.responseReasoning,
+    response_model: r.responseModel,
     usage_reasoning_tokens: r.reasoningTokens,
     // The tool gate (wide_event/request.rs `trust_outcome`): off, rejected, flagged when it found
     // anything it let through, else pass.

@@ -2,7 +2,7 @@ import { ApiError, CLIENT_RETRY_AFTER_MAX_SECONDS } from "@gray/errors";
 import { requestLimit } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
 import type { BodyLimits } from "../body.ts";
-import type { AnswerShare, JsonPoolReserve } from "../retained.ts";
+import type { AnswerShare, JsonPoolReserve, LargeBodyLimits } from "../retained.ts";
 import { JsonValueCount } from "./json-values.ts";
 import {
   LANE_BODY_RAW_MAX_BYTES,
@@ -10,6 +10,7 @@ import {
   parseObservedRelayMaxBodyBytes,
   parsePeerMaxBodyBytes,
 } from "./peer-model.ts";
+import { placeLargeBody, type LargeBodyBlock, type LargeBodyWait } from "./large-body-line.ts";
 
 export { LANE_BODY_RAW_MAX_BYTES, PEER_DEFAULT_MAX_BODY_BYTES, parseObservedRelayMaxBodyBytes, parsePeerMaxBodyBytes };
 
@@ -48,9 +49,9 @@ export const CF_COUNT_TOKENS_MAX_BYTES = 32 * MIB;
 
 /**
  * Isolate-wide held JSON request-body cap on a 128 MiB CF Worker isolate (64 MiB), one pool for every body the Worker
- * reads (model requests and `count_tokens`). m0/memory.md measured an isolate reset after 33-36 parsed 4 MB bodies; 64 MiB
- * of held bodies is at most 16 of them, and a body of unknown length up to the default BODY_RAW_MAX_BYTES (24 MiB) still
- * fits its join (twice its length, body.ts) when it is alone.
+ * reads (model requests and `count_tokens`). It leaves
+ * the isolate room to parse them (m0/memory.md), and a body of unknown length up to the default BODY_RAW_MAX_BYTES (24 MiB)
+ * still fits its join (twice its length, body.ts) when it is alone.
  */
 export const CF_JSON_HELD_MAX_BYTES = 64 * MIB;
 
@@ -59,7 +60,8 @@ export const CF_JSON_HELD_MAX_BYTES = 64 * MIB;
  * path that reads one. REQUEST_BODY_MS (up to 10 min) bounds the whole upload and this bounds each stall in it: it cuts a
  * connection that stopped, not a slow one, since every byte starts it again. An agent client sends a body it already
  * holds; a 15 s pause in one is a stalled connection. A slow drip that keeps a large-body slot is bounded by
- * LARGE_BODY_PROGRESS instead.
+ * LARGE_BODY_PROGRESS instead. This, SLOW_BODY_MS and LARGE_BODY_PROGRESS count the time the isolate runs (body.ts
+ * `afterRunning`), at most BODY_BUSY_MAX_MS longer by the clock.
  */
 export const BODY_IDLE_MS = 15_000;
 
@@ -92,18 +94,14 @@ export const LARGE_BODY_THRESHOLD_BYTES = 4 * MIB;
  *
  * 32 KiB/s is about 256 kbit/s: at it a 5 MiB body is in within 30 + 160 s, and a 32 MiB one would take 1,024 s, so on
  * a link that slow REQUEST_BODY_MS (600 s) is the bound a 32 MiB body meets first, as before. A 1 Mbit/s uplink (about
- * 122 KiB/s) sends 32 MiB in about 270 s, far ahead of the floor. A client that drips is cut at the first check, 45 s
- * after it took the slot, whatever length it declared. Keeping all 4 of an entry's slots takes 4 x 32 KiB/s = 128 KiB/s
- * for as long as it lasts, where a byte every 14 s did before.
+ * 122 KiB/s) sends 32 MiB in about 270 s, far ahead of the floor. The first check is 45 s after the read took the slot.
  */
 export const LARGE_BODY_PROGRESS = { graceMs: 30_000, everyMs: 15_000, minBytesPerSecond: 32 * 1024 } as const;
 
 /**
  * How long a body may take to arrive before it counts as slow: 10 s. A 4 MiB body is in by then at 3.4 Mbit/s, and an
  * agent client sends one it already holds. A slow body is not refused for being slow; it only shares the slow bodies'
- * part of its pool (`slowBodyLimits`). BODY_IDLE_MS alone let a body that brought a byte every 14 s hold its memory for
- * REQUEST_BODY_MS, and one at or under LARGE_BODY_THRESHOLD_BYTES has no LARGE_BODY_PROGRESS: 32 of them, from two
- * workspaces without a balance, kept an entry's JSON pool full for ten minutes at a time.
+ * part of its pool (`slowBodyLimits`), whatever its size.
  */
 export const SLOW_BODY_MS = 10_000;
 
@@ -127,8 +125,8 @@ export const LARGE_BODY_RETRY_AFTER_SECONDS = 2;
 
 /**
  * Maximum concurrent >4 MiB held JSON bodies per confidential entry CVM isolate, when the entry's compose sets no
- * `LANE_LARGE_BODY_MAX_CONCURRENT`, as deploy/tee/compose.yaml does not: production's entries have 4 GiB (app-compose.mjs
- * holds egress to the same number). A relay stack VM takes no such setting.
+ * `LANE_LARGE_BODY_MAX_CONCURRENT`, as deploy/tee/compose.yaml does not (app-compose.mjs holds egress to the same
+ * number). A relay stack VM takes no such setting.
  */
 export const LANE_LARGE_BODY_MAX_CONCURRENT = 4;
 
@@ -304,9 +302,7 @@ export type LargeBodyRefusal = "isolate_full" | "workspace_reading";
 /**
  * How many of an isolate's `maxConcurrent` large-body slots one workspace may hold with bodies still being read: half,
  * at least one (2 of an entry's 4, 1 of a Worker isolate's 2). A slot whose body is in no longer counts, so a workspace
- * whose uploads finish can have as many large requests waiting on upstreams as the isolate has slots. The progress floor
- * (LARGE_BODY_PROGRESS) cuts a drip at 45 s, but a client that re-opens each cut connection at once kept every slot of an
- * entry from one workspace (R10 staging, 2026-12-15); with this cap that workspace holds at most half, and the rest stay
+ * whose uploads finish can have as many large requests waiting on upstreams as the isolate has slots. The other half stays
  * open to every other workspace.
  */
 export function largeBodyOwnerReadingMax(maxConcurrent: number): number {
@@ -357,7 +353,7 @@ export function entryFormOwnerMaxBytes(pooledBytes: number, formBytes: number): 
 /**
  * Total concurrent in-flight JSON request body bytes an entry isolate holds: 128 MiB, the
  * `ENTRY_OTHER_BODY_BYTES` that `deploy/tee/app-compose.mjs` keeps at egress beside the 256 MiB multipart form pool.
- * Sized for production's 4 GiB entries and together with the pool of parsed size (LANE_JSON_PARSED_HELD_MAX_BYTES): raise
+ * Sized for a machine with 4 GiB and together with the pool of parsed size (LANE_JSON_PARSED_HELD_MAX_BYTES): raise
  * neither without a measurement on the machine that runs it.
  */
 export const LANE_JSON_HELD_MAX_BYTES = 128 * 1024 * 1024;
@@ -374,15 +370,41 @@ export const STACK_JSON_HELD_MAX_BYTES = 128 * 1024 * 1024;
 export const LANE_JSON_OWNER_SHARE = 0.5;
 
 /**
- * The part of the parsed pool of held JSON kept for workspaces that hold little of it (16 MiB of 160 MiB), and what such a
- * workspace holds at most, the new body included (4 MiB). Two workspaces can take the rest between them. The pool of raw
- * bytes keeps no such part: all of it is any workspace's, up to LANE_JSON_OWNER_SHARE.
+ * The part of an entry's pools of held JSON kept for workspaces that hold little of them, and what such a workspace holds
+ * at most, the new body included: of the parsed pool 16 MiB of 160 MiB and 4 MiB; of the raw bytes, when the pool is larger
+ * than LANE_JSON_AS_ARRIVED_BYTES, 25.6 MiB of 256 MiB and 6.4 MiB.
  */
 export const LANE_JSON_RESERVE_SHARE = 0.1;
 export const LANE_JSON_RESERVE_OWNER_SHARE = 0.025;
 
+/**
+ * What an entry's bodies above 4 MiB may take of a JSON pool larger than LANE_JSON_AS_ARRIVED_BYTES together: three quarters
+ * (192 MiB of 256 MiB). There they reserve what they state before it arrives; the other quarter is for smaller bodies, 16 of
+ * 4 MiB or 64 of 1 MiB. One customer's large bodies take the same share of its own part (96 MiB of 128 MiB).
+ */
+export const LANE_JSON_LARGE_SHARE = 0.75;
+
+/**
+ * Up to here every body in an entry's pool of raw bytes holds what has come of it, and nothing is set aside. What a pool has
+ * above this is where the reserve and LANE_JSON_LARGE_SHARE take from, and a large body in such a pool has the room for what
+ * it states from its start. deploy/tee/release (`largeBodyLineProblem`) reads this line.
+ */
+export const LANE_JSON_AS_ARRIVED_BYTES = 128 * MIB;
+
 function laneJsonReserve(pooledBytes: number): JsonPoolReserve {
   return { bytes: Math.floor(pooledBytes * LANE_JSON_RESERVE_SHARE), ownerBytes: Math.floor(pooledBytes * LANE_JSON_RESERVE_OWNER_SHARE) };
+}
+
+/** The reserve of an entry's raw bytes; undefined for a pool that sets nothing aside (LANE_JSON_AS_ARRIVED_BYTES). */
+function laneRawReserve(pooledBytes: number, unsharedBytes: number): JsonPoolReserve | undefined {
+  const { bytes, ownerBytes } = laneJsonReserve(pooledBytes);
+  const above = Math.min(bytes, pooledBytes - unsharedBytes);
+  return above > 0 ? { bytes: above, ownerBytes } : undefined;
+}
+
+/** What bodies above 4 MiB may take of `bytes`, of which the first `unshared` are set aside for nobody. */
+function largeShareOf(bytes: number, unshared: number): number {
+  return Math.max(Math.floor(bytes * LANE_JSON_LARGE_SHARE), Math.min(bytes, unshared));
 }
 
 /**
@@ -415,6 +437,7 @@ export interface JsonParsedBounds {
 export interface LaneJsonPoolBounds {
   readonly pooledBytes: number;
   readonly ownerMaxBytes: number;
+  readonly reserve?: JsonPoolReserve;
   /** The same bounds for the bodies' parsed size, and one body's own. Absent on the CF Worker. */
   readonly parsed?: JsonParsedBounds;
 }
@@ -469,11 +492,14 @@ export function laneJsonOwnerMaxBytes(pooledBytes: number): number {
 }
 
 /** Global and per-owner JSON request-body pool bounds for an entry (`stack = false`) or stack VM (`stack = true`). */
-export function laneJsonPoolBounds(stack: boolean, overridePooledBytes?: number): LaneJsonPoolBounds {
+export function laneJsonPoolBounds(stack: boolean, overridePooledBytes?: number, unsharedBytes: number = LANE_JSON_AS_ARRIVED_BYTES): LaneJsonPoolBounds {
   const pooledBytes = overridePooledBytes ?? (stack ? STACK_JSON_HELD_MAX_BYTES : LANE_JSON_HELD_MAX_BYTES);
+  const reserve = stack ? undefined : laneRawReserve(pooledBytes, unsharedBytes);
   return {
     pooledBytes,
     ownerMaxBytes: laneJsonOwnerMaxBytes(pooledBytes),
+    // A stack VM's bodies are all the entries': it knows no workspace to keep room for.
+    ...(reserve === undefined ? {} : { reserve }),
     parsed: LANE_JSON_PARSED_BOUNDS,
   };
 }
@@ -481,7 +507,7 @@ export function laneJsonPoolBounds(stack: boolean, overridePooledBytes?: number)
 /** Monotonic read-time reservation handle for one confidential-lane JSON request body. */
 export interface LaneJsonReservation {
   /** Passed to `readBody` as `limits.reserve`: grows reservation monotonically and fails closed when capped. */
-  readonly reserve: (needed: number) => boolean;
+  readonly reserve: (needed: number, transient?: number) => boolean;
   /**
    * Passed to `readBody` as `limits.weigh`: holds what the body read so far counts as once parsed, and refuses it with 413
    * when it is above one body's bound, 429 when the pool or the workspace's part of it has no room.
@@ -506,9 +532,9 @@ export function laneJsonBodyReservation(
   let reserved = 0;
   const ownerLimit = owner === undefined ? undefined : bounds.ownerMaxBytes;
   const count = new JsonValueCount();
-  const hold = (bytes: number): boolean => {
-    const refusal = onReject === undefined ? null : share.jsonBodyRefusal(bytes, bounds.pooledBytes, owner, ownerLimit);
-    if (share.holdJsonBody(bytes, bounds.pooledBytes, owner, ownerLimit)) return true;
+  const hold = (bytes: number, transient = 0): boolean => {
+    const refusal = onReject === undefined ? null : share.jsonBodyRefusal(bytes, bounds.pooledBytes, owner, ownerLimit, { transient, reserve: bounds.reserve });
+    if (share.holdJsonBody(bytes, bounds.pooledBytes, owner, ownerLimit, { transient, reserve: bounds.reserve })) return true;
     if (refusal !== null) onReject?.(refusal);
     return false;
   };
@@ -516,9 +542,9 @@ export function laneJsonBodyReservation(
     weigh(chunk: Uint8Array): ApiError | null {
       return bounds.parsed === undefined ? null : holdJsonParsed(share, count.push(chunk) * JSON_VALUE_PARSED_BYTES, owner, bounds.parsed, onReject);
     },
-    reserve(needed: number): boolean {
+    reserve(needed: number, transient = 0): boolean {
       const target = Math.max(reserved, needed);
-      if (!hold(target)) return false;
+      if (!hold(target, transient)) return false;
       reserved = target;
       return true;
     },
@@ -544,9 +570,9 @@ export interface IntakeLane {
 export interface IntakeBodyBudget {
   readonly json: LaneJsonReservation;
   readonly limits: {
-    readonly reserve: (needed: number) => boolean;
+    readonly reserve: (needed: number, transient?: number) => boolean;
     readonly weigh: (chunk: Uint8Array) => ApiError | null;
-    readonly largeBody: ReturnType<typeof largeBodyGate>;
+    readonly largeBody: ReturnType<typeof largeBodyGate> & { readonly place?: (declaredBytes: number) => Promise<ApiError | null>; readonly placeHolds?: boolean };
     readonly idleMs: number;
     readonly slow: NonNullable<BodyLimits["slow"]>;
   };
@@ -558,9 +584,16 @@ export interface IntakeBodyBudget {
  * (at most half of them still reading for one workspace, `largeBodyOwnerReadingMax`),
  * and BODY_IDLE_MS between bytes. On a lane isolate (`lane`) the pool is the lane's, with the per-workspace share at an
  * entry; on the CF Worker (`null`) it is CF_JSON_HELD_MAX_BYTES, which one body alone always fits.
+ *
+ * With `wait`, an entry's body above 4 MiB with a stated length waits for its slot and its bytes before it is read
+ * (large-body-line.ts), and in a pool above LANE_JSON_AS_ARRIVED_BYTES has the room for all
+ * of its bytes from its start, so it is not refused halfway. An entry's
+ * large bodies take three quarters of a pool above LANE_JSON_AS_ARRIVED_BYTES at most (`LANE_JSON_LARGE_SHARE`); the rest is
+ * always there for the others.
+ * A stack VM and the CF Worker refuse at once.
  */
 export function intakeBodyBudget(
-  share: Pick<AnswerShare, "holdJsonBody" | "holdJsonParsed" | "releaseJsonBody" | "jsonBodyRefusal" | "jsonParsedRefusal" | "slowRead" | "acquireLargeBody" | "releaseLargeBody" | "largeBodyRead" | "largeBodyRefusal">,
+  share: Pick<AnswerShare, "holdJsonBody" | "holdJsonParsed" | "releaseJsonBody" | "jsonBodyRefusal" | "jsonParsedRefusal" | "slowRead" | "acquireLargeBody" | "releaseLargeBody" | "largeBodyRead" | "largeBodyRefusal" | "largeBodyBlock" | "countLargeBody" | "largeBodyLine" | "countLargeBodyRefusal">,
   input: {
     readonly lane: IntakeLane | null;
     readonly owner: string;
@@ -569,15 +602,59 @@ export function intakeBodyBudget(
     readonly workerLargeBodyMaxConcurrent?: number;
     readonly onLargeBodyRejected?: (reason: LargeBodyRefusal) => void;
     readonly onJsonBodyRejected?: (reason: JsonBodyRefusal) => void;
+    readonly wait?: LargeBodyWait;
+    /** LANE_JSON_AS_ARRIVED_BYTES; tests of the shares with a small pool set it to 0. */
+    readonly unsharedBytes?: number;
   },
 ): IntakeBodyBudget {
   const lane = input.lane;
   const stack = (lane?.stackConfig?.relayId ?? null) !== null;
-  const bounds = lane === null ? { pooledBytes: CF_JSON_HELD_MAX_BYTES, ownerMaxBytes: CF_JSON_HELD_MAX_BYTES } : laneJsonPoolBounds(stack, lane.timing.jsonBodyHeldMaxBytes);
+  const unshared = input.unsharedBytes ?? LANE_JSON_AS_ARRIVED_BYTES;
+  const bounds: LaneJsonPoolBounds = lane === null ? { pooledBytes: CF_JSON_HELD_MAX_BYTES, ownerMaxBytes: CF_JSON_HELD_MAX_BYTES } : laneJsonPoolBounds(stack, lane.timing.jsonBodyHeldMaxBytes, unshared);
   const maxLarge =
     lane === null
       ? (input.workerLargeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
       : (lane.timing.largeBodyMaxConcurrent ?? (stack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
   const json = laneJsonBodyReservation(share, bounds, input.owner, input.onJsonBodyRejected);
-  return { json, limits: { reserve: json.reserve, weigh: json.weigh, largeBody: largeBodyGate(share, maxLarge, input.onLargeBodyRejected, input.owner), idleMs: bodyIdleMs(input.waitMs), slow: slowBodyLimits(share, "json", bounds.pooledBytes, input.owner) } };
+  const gate = largeBodyGate(share, maxLarge, input.onLargeBodyRejected, input.owner);
+  const { wait } = input;
+  const largeBytes = largeShareOf(bounds.pooledBytes, unshared);
+  const limits: LargeBodyLimits = { owner: input.owner, slots: Math.floor(maxLarge), ownerReading: largeBodyOwnerReadingMax(maxLarge), pooledBytes: bounds.pooledBytes - (bounds.reserve?.bytes ?? 0), largeBytes, ownerBytes: bounds.ownerMaxBytes, ownerLargeBytes: largeShareOf(bounds.ownerMaxBytes, laneJsonOwnerMaxBytes(unshared)) };
+  const refuse = (block: LargeBodyBlock): ApiError => {
+    if (block === "json_pool_full" || block === "workspace_json_full") {
+      input.onJsonBodyRejected?.(block);
+      return gatewayMemoryCapacityError();
+    }
+    if (block === "isolate_full") share.countLargeBodyRefusal();
+    input.onLargeBodyRejected?.(block);
+    return largeBodyCapacityError();
+  };
+  // Room for what a large body states, from its start; else it holds its bytes as they come.
+  const placeHolds = bounds.pooledBytes > unshared;
+  const place = (bytes: number): Promise<ApiError | null> =>
+    placeLargeBody(share.largeBodyLine, { owner: input.owner, blocked: () => share.largeBodyBlock(bytes, limits) }, wait!, {
+      mayWait: limits.slots >= 1 && bytes <= Math.min(largeBytes, limits.ownerLargeBytes),
+      start: () => {
+        if (!gate.acquire()) return gate.error();
+        if (share.countLargeBody(limits) === null && (!placeHolds || json.reserve(bytes))) return null;
+        gate.release();
+        return gatewayMemoryCapacityError();
+      },
+      refuse,
+      left: () => new ApiError(499, "client_cancelled"),
+    });
+  // A body without a stated length takes its slot when it grows past 4 MiB, and counts among the large ones from then on.
+  let noRoom = false;
+  const acquire = (): boolean => {
+    if (!gate.acquire()) return false;
+    const full = share.countLargeBody(limits);
+    if (full === null) return true;
+    gate.release();
+    input.onJsonBodyRejected?.(full);
+    noRoom = true;
+    return false;
+  };
+  const error = (): ApiError => (noRoom ? gatewayMemoryCapacityError() : gate.error());
+  const largeBody = wait === undefined || lane === null || stack ? gate : { ...gate, acquire, error, place, placeHolds };
+  return { json, limits: { reserve: json.reserve, weigh: json.weigh, largeBody, idleMs: bodyIdleMs(input.waitMs), slow: slowBodyLimits(share, "json", bounds.pooledBytes, input.owner) } };
 }

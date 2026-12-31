@@ -18,6 +18,8 @@ export interface StatusRow {
   readonly retry: boolean;
   /** Codes of the row that say `x-should-retry: false` although the row retries. */
   readonly noRetry?: readonly string[];
+  /** Codes of the row that say `x-should-retry: true` although the row does not retry. */
+  readonly retries?: readonly string[];
   readonly headers?: readonly StatusHeader[];
 }
 
@@ -28,12 +30,16 @@ export interface StatusRow {
  */
 const NOT_RETRYABLE: ReadonlySet<string> = new Set(["key_spend_limit", "request_already_admitted", "gateway_memory_insufficient", "routing_default_invalid"]);
 
+/** A code whose repeat can pass although its status says no: once the video is created, its key answers with the job. */
+const RETRYABLE: ReadonlySet<string> = new Set(["video_still_creating"]);
+
 /**
  * Whether repeating the same request can succeed (`x-should-retry`) when the gateway says nothing else (`ApiError.noRetry`):
  * rate limits, a body that timed out and gateway or provider failures yes, everything the caller must change no.
  */
 export function retryable(status: number, code: string): boolean {
   if (NOT_RETRYABLE.has(code)) return false;
+  if (RETRYABLE.has(code)) return true;
   return status === 408 || status === 429 || (status >= 500 && status <= 599);
 }
 
@@ -68,7 +74,7 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
     { status: 403, codes: ["lane_entry_required", "relay_policy_refused"], retry: false },
     { status: 404, codes: ["model_not_found", "video_not_found"], retry: false },
     { status: 405, codes: ["unsupported_protocol"], retry: false },
-    { status: 409, codes: ["request_already_admitted", "video_not_ready"], retry: false },
+    { status: 409, codes: ["request_already_admitted", "video_not_ready"], retry: false, retries: ["video_still_creating"], headers: ["retry-after"] },
     { status: 410, codes: ["served_at_lane"], retry: false },
     { status: 413, codes: ["request_body_limit"], retry: false },
     { status: 415, codes: ["unsupported_content_encoding"], retry: false },
@@ -97,20 +103,21 @@ export const ERROR_STATUS_TABLE: Readonly<Record<ErrorCategory, readonly StatusR
 /**
  * A row as a customer reads it: its example codes under their public names (public-map.ts), once each. `noRetry` names
  * the public codes whose every detailed code says `x-should-retry: false`; `someNoRetry` those where only some do, so the
- * header, not the code, says whether a repeat can pass.
+ * header, not the code, says whether a repeat can pass. `someRetry` names the public codes of a row that does not retry
+ * where some detailed code does.
  */
-export function publicRow(row: StatusRow): { codes: string[]; noRetry: string[]; someNoRetry: string[] } {
+export function publicRow(row: StatusRow): { codes: string[]; noRetry: string[]; someNoRetry: string[]; someRetry: string[] } {
   const codes = [...new Set(row.codes.map(publicCode))];
   const named = [...new Set((row.noRetry ?? []).map(publicCode))];
   const all = (code: string) => detailedCodesOf(code).every((member) => (row.noRetry ?? []).includes(member));
-  return { codes, noRetry: named.filter(all), someNoRetry: named.filter((code) => !all(code)) };
+  return { codes, noRetry: named.filter(all), someNoRetry: named.filter((code) => !all(code)), someRetry: [...new Set((row.retries ?? []).map(publicCode))] };
 }
 
 /** The retry cell of a row in docs/api-errors.md. */
 function retryCell(row: StatusRow): string {
-  if (!row.retry) return "no";
-  const { noRetry, someNoRetry } = publicRow(row);
+  const { noRetry, someNoRetry, someRetry } = publicRow(row);
   const list = (codes: string[]) => codes.map((c) => `\`${c}\``).join(", ");
+  if (!row.retry) return someRetry.length ? `no, but some ${list(someRetry)} say \`x-should-retry: true\`` : "no";
   const parts = [noRetry.length ? `not ${list(noRetry)}` : "", someNoRetry.length ? `some ${list(someNoRetry)} say \`x-should-retry: false\`` : ""];
   return parts.some(Boolean) ? `yes, but ${parts.filter(Boolean).join("; ")}` : "yes";
 }

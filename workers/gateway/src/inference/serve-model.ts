@@ -30,6 +30,7 @@ import { shardRestView } from "../rests.ts";
 import { CHAT_CAP_FIELD_MISMATCH, CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, ROUTE_AVAILABILITY_DOWN, type PriceGuardContext, type Route, type UtilityAsk, capable, constraintsExcludeAll, modelPriceFloorAnchors, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated, trafficLimitSkipReason } from "../routes.ts";
 import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, namesOnly, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryMixedTranslationTargets, entryRulesWithout, mixedModelCandidateRoutes, translationPolicy, translationRules } from "../translate.ts";
+import { heavyTurn } from "./heavy-step.ts";
 import { type AdmissionRun, type PriceOverflowFallback, admit, applyPriceOverflowGuard, priceOverflowAllowedContext } from "./admission.ts";
 import { poolRefusedFactsOf, preferenceRefusedFactsOf, rankedParams } from "./ranking.ts";
 import { settleHeld } from "./attempt.ts";
@@ -504,6 +505,7 @@ async function serveTranslation(
       }
       return ignoreNarrowedToSingleSupplier(preference, preIgnoreAll, refsOf);
     })();
+  if (!(await heavyTurn(run, "translate"))) return { kind: "response", response: refuse(run, new ApiError(499, "client_cancelled"), "translation") };
   const selected = await selectTranslation<RouteRecord, { routes: Route[]; bound: RateBound; toolReserve: bigint; features: RequestedPricingFeatures; overflowExcluded: readonly RouteRecord[]; priceOverflowGuarded: boolean; priceGuard: PriceGuardContext | null; capacityFallback?: { readonly excludedRoutes: readonly Route[]; readonly floorCostByMeter: ReadonlyMap<PriceMeter, number> } }>({
     client: protocol,
     // The translation reads what the client's composed ids carry (and any entry TEE continuation expansion / `store: true` normalization).
@@ -1230,7 +1232,7 @@ export async function serveModel(run: ServeModelRun, given: GatewaySnapshot, key
               if (refused !== null) return { kind: "response", response: refuse(run, toldAfter(run.log.attempts, refused), "continuation") };
             }
             try {
-              const expUnits = PromptUnits.ofModel("open_ai_responses", expandedForSizing, canonical.model);
+              const expUnits = PromptUnits.measure("open_ai_responses", expandedForSizing, canonical.model);
               const expCanonical = parseRequest("open_ai_responses", canonical.model, expandedForSizing);
               const expBilled = billedInputOf(expCanonical, expandedForSizing);
               run.zdr.laneTranslatedCanonical = expCanonical;

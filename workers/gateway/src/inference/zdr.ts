@@ -601,7 +601,7 @@ export function laneZdrExpansionFor(run: ZdrRun, route: RouteRecord, parsedBody:
 }
 
 /**
- * Measures `PromptUnits.ofModel` and `billedInputOf` directly on the zero-retention expanded body
+ * Takes `PromptUnits.measure` and `billedInputOf` directly on the zero-retention expanded body
  * when every candidate route is a ZDR OpenAI Responses route (`store: false`) and the sealed
  * continuation state expands cleanly into a self-contained body (no remaining `previous_response_id`,
  * `conversation`, `prompt`, or unresolved `item_reference`). Returns `null` on any guard miss or
@@ -640,7 +640,7 @@ export function laneZdrSizingFor(
     });
     if (!expanded.previousResponseIdExpanded && expanded.itemReferencesExpanded === 0) return null;
     const expandedForSizing: JsonObject = { ...expanded.expandedValue, model: canonical.model };
-    const units = PromptUnits.ofModel("open_ai_responses", expandedForSizing, canonical.model);
+    const units = PromptUnits.measure("open_ai_responses", expandedForSizing, canonical.model);
     const expandedCanonical = parseRequest("open_ai_responses", canonical.model, expandedForSizing);
     const billed = billedInputOf(expandedCanonical, expandedForSizing);
     return { units, billed, estimatedInputTokens: estimateCanonicalRequestInputTokens(expandedCanonical) };

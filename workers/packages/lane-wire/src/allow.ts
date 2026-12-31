@@ -39,6 +39,8 @@ import { asBigint } from "./ints.ts";
  *   entry sets on its own `account.admit` calls; never copied from the client's request. Unsigned too.
  * - `x-gray-entry-reads-limit-reason` (`LANE_ENTRY_READS_LIMIT_REASON_HEADER`, `account.ts`): the same, for a rate refusal's
  *   `limit_reason`.
+ * - `x-gray-entry-reads-running` (`LANE_ENTRY_READS_RUNNING_HEADER`, `account.ts`): the same, for a `duplicate` refusal's
+ *   `running`.
  */
 
 /** A string that is one fixed code: lower-case, no space, at most 64 characters. Never free text. */

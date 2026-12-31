@@ -204,6 +204,8 @@ export interface RequestFacts {
   reasoningTokens: number | null;
 /** Whether the upstream's answer carried the model's reasoning or a count of it (@gray/protocol reasoning-signal.ts); null until an answer is read. */
   responseReasoning: boolean | null;
+/** The model name the upstream's answer gives (answer-model.ts), for the record alone; null until an answer names one. */
+  responseModel: string | null;
 /** The translation the request is served through, when it has no native route or wins a mixed-protocol pool. */
   translation: Translation | null;
 /**
@@ -243,6 +245,8 @@ export interface RequestFacts {
  * pass, never holding either whole.
  */
   content: RequestContent | null;
+/** Nothing of the request is stored, by design (intake.ts `keepsNoContent`): `content` stays null and its row is no failure. */
+  contentWithheld: boolean;
 /** A tier C body's object in the content bucket. */
   spooled: string | null;
 /** When the body's REQUEST_BODY_MS ends, on the request's clock: a tier C body's read-backs end by it (`spoolRead`). */
@@ -950,6 +954,7 @@ export function newRequestFacts(): RequestFacts {
     toolNames: null,
     reasoningTokens: null,
     responseReasoning: null,
+    responseModel: null,
     translation: null,
     mixedPool: null,
     translationCap: null,
@@ -959,6 +964,7 @@ export function newRequestFacts(): RequestFacts {
     mayHoldHandles: false,
     issuedRoutes: new Set(),
     content: null,
+    contentWithheld: false,
     spooled: null,
     bodyDeadline: Number.POSITIVE_INFINITY,
     bodyReadMs: null,

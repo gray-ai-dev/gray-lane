@@ -73,12 +73,15 @@ export interface VerifiedPublishedChain {
   readonly seq: number;
   readonly caKeySpki: Uint8Array;
   readonly acceptedTaBuilds: readonly AcceptedTaBuild[];
-  readonly nodeImage: NodeImagePin;
+  /** The worker images in force, 1 to `C8S_LIMITS.MAX_NODE_IMAGES`, each with its own launch binding. */
+  readonly nodeImages: readonly NodeImagePin[];
   readonly routeDigest: string;
   readonly routeManifestBytes: Uint8Array;
   readonly activeAllowlistBytes: Uint8Array;
   readonly activeAllowlistSha256: string;
   readonly activeAllowlistWorkloads: ReadonlySet<string>;
+  /** Pages a read from genesis takes. */
+  readonly servedPages: number;
   /** All canonical `sha256:<64 hex>` allowlist digests permitted on this chain (seed + every policy entry). */
   readonly pinnedPolicyDigests: ReadonlySet<string>;
 }
@@ -479,94 +482,194 @@ export async function verifyGenesisEntry(
 }
 
 /**
- * Pure verification of the published Trust Authority chain (`logPages`) against caller-pinned
- * `operatorKeysPem` and optional anti-equivocation `chainFloor`.
+ * What the chain says up to its last verified entry. `extendPublishedChain` makes a new one for each page and leaves the
+ * old one as it was, so a reader can keep the last good state and read on from it. It holds the digests of all entries
+ * but only the allowlist and routes in force: its size follows the policy in force and not the length of the chain.
  */
-export async function verifyPublishedChain(
-  logPages: readonly (Uint8Array | string)[],
-  operatorKeysPem: string,
-  chainFloor?: C8sChainFloor,
-): Promise<VerifiedPublishedChain> {
+export interface C8sChainState {
+  readonly clusterId: string;
+  /** Hash of every entry, by seq; the last one is the head. */
+  readonly hashes: readonly string[];
+  /** Entry 0 as canonical `{"body","sig"}` JSON, which the bridge verifies again. */
+  readonly genesisEntryJson: string;
+  /** Heads that pages declared and the walk has not reached yet: seq to hash. */
+  readonly declaredHeads: ReadonlyMap<number, string>;
+  readonly endpointCount: number;
+  readonly memberPems: readonly string[];
+  readonly memberKeys: readonly ParsedEcPublicKey[];
+  readonly operatorKeys: readonly ParsedEcPublicKey[];
+  readonly caKeySpki: Uint8Array;
+  readonly acceptedTaBuilds: readonly AcceptedTaBuild[];
+  readonly nodes: readonly NodeImagePin[] | null;
+  readonly routeManifestBytes: Uint8Array | null;
+  readonly activePolicyBytes: Uint8Array | null;
+  readonly activePolicyWorkloads: ReadonlySet<string> | null;
+  readonly policyDigests: ReadonlySet<string>;
+  readonly secrets: ReadonlySet<string>;
+  readonly served: ServedPages;
+}
+
+/**
+ * The pages a front door cuts the chain into when it is read from genesis, with what is in the last of them. Counted from
+ * the entries, so it is the same however the chain was read: a reader that reads on sees one short page each time.
+ */
+interface ServedPages {
+  readonly pages: number;
+  readonly entries: number;
+  readonly bytes: number;
+}
+
+function withServedEntry(served: ServedPages, value: Json): ServedPages {
+  const bytes = utf8Bytes(JSON.stringify(value)).length;
+  return served.pages === 0 || served.entries === C8S_LIMITS.SERVED_PAGE_ENTRIES || served.bytes + bytes > C8S_LIMITS.SERVED_PAGE_BYTES
+    ? { pages: served.pages + 1, entries: 1, bytes }
+    : { pages: served.pages, entries: served.entries + 1, bytes: served.bytes + bytes };
+}
+
+/** The seq a reader asks for next: `GET /.well-known/c8s/log?from=<seq>`. */
+export function nextLogSeq(state: C8sChainState | null): number {
+  return state === null ? 0 : state.hashes.length;
+}
+
+async function parseTrustedOperatorKeys(operatorKeysPem: string): Promise<readonly ParsedEcPublicKey[]> {
   if (utf8Bytes(operatorKeysPem).length > C8S_LIMITS.MAX_OPERATOR_KEYS_BYTES) {
     fail("input_too_large", "operatorKeysPem exceeds maximum allowed size");
   }
-  const trustedOperatorKeys = await parseEcPublicKeysPem(
-    operatorKeysPem,
-    "trust_anchor_invalid",
-    "trustAnchorSet.operatorKeysPem",
-  );
-  if (chainFloor !== undefined) validateChainFloor(chainFloor);
-  if (logPages.length === 0) {
-    fail("invalid_schema", "logPages must contain at least one page starting at genesis");
-  }
-  if (logPages.length > C8S_LIMITS.MAX_LOG_PAGES) {
-    fail("input_too_large", `logPages count ${logPages.length} exceeds maximum ${C8S_LIMITS.MAX_LOG_PAGES}`);
-  }
-  let totalLogBytes = 0;
-  for (let p = 0; p < logPages.length; p += 1) {
-    const page = logPages[p]!;
-    if (typeof page === "string" && page.length > C8S_LIMITS.MAX_LOG_TOTAL_BYTES - totalLogBytes) {
-      fail("input_too_large", `cumulative logPages size exceeds maximum ${C8S_LIMITS.MAX_LOG_TOTAL_BYTES} bytes`);
-    }
-    const pageLen = typeof page === "string" ? utf8Bytes(page).length : page.byteLength;
-    totalLogBytes += pageLen;
-    if (totalLogBytes > C8S_LIMITS.MAX_LOG_TOTAL_BYTES) {
-      fail("input_too_large", `cumulative logPages size ${totalLogBytes} exceeds maximum ${C8S_LIMITS.MAX_LOG_TOTAL_BYTES} bytes`);
-    }
-  }
+  return parseEcPublicKeysPem(operatorKeysPem, "trust_anchor_invalid", "trustAnchorSet.operatorKeysPem");
+}
 
-  const allEntries: SignedLogEntry[] = [];
-  let declaredHead: { readonly cluster: string; readonly seq: number; readonly hash: string } | null = null;
+/**
+ * Verifies one log page as the continuation of `state` (null: the page starts at genesis) and answers the new state,
+ * with `complete` once the page's declared head is reached.
+ *
+ * A page shows what is missing: an entry left out, repeated or out of order breaks the seq and `prev` of the next one; a
+ * page that ends early leaves `complete` false, and an empty one below the declared head is refused. So is a head behind
+ * what was verified before, and one that names another hash for the same seq.
+ *
+ * The declared head is not signed: a server that cuts the log and lowers the head to match gets `complete`. What refuses
+ * that is the head inside the Trust Authority's quoted evidence (`verifyTaEvidence`), and the caller's floor.
+ *
+ * `label` begins every message about the page itself.
+ */
+export async function extendPublishedChain(
+  state: C8sChainState | null,
+  page: Uint8Array | string,
+  operatorKeysPem: string,
+  label = "logPages[0]",
+): Promise<{ readonly state: C8sChainState; readonly complete: boolean }> {
+  const { value } = parseStrictJsonCapped(page, C8S_LIMITS.MAX_LOG_PAGE_BYTES, label);
+  const pageObj = readStrictObject(value, label, ["entries", "head"]);
+  const entriesVal = get(pageObj, "entries");
+  if (!Array.isArray(entriesVal)) fail("invalid_schema", `${label}.entries must be an array`);
+  if (nextLogSeq(state) + entriesVal.length > C8S_LIMITS.MAX_LOG_ENTRIES) {
+    fail("input_too_large", `total log entries exceed maximum ${C8S_LIMITS.MAX_LOG_ENTRIES}`);
+  }
+  const headObj = readStrictObject(get(pageObj, "head"), `${label}.head`, ["v", "cluster", "seq", "hash"]);
+  if (readSafeInt(get(headObj, "v"), `${label}.head.v`, 1, 1) !== 1) {
+    fail("invalid_schema", `${label}.head.v must be 1`);
+  }
+  const head = {
+    cluster: readNonEmptyString(get(headObj, "cluster"), `${label}.head.cluster`),
+    seq: readSafeInt(get(headObj, "seq"), `${label}.head.seq`, 0),
+    hash: readHex64(get(headObj, "hash"), `${label}.head.hash`),
+  };
 
-  for (let p = 0; p < logPages.length; p += 1) {
-    const { value } = parseStrictJsonCapped(logPages[p]!, C8S_LIMITS.MAX_LOG_PAGE_BYTES, `logPages[${p}]`);
-    const pageObj = readStrictObject(value, `logPages[${p}]`, ["entries"], ["head", "next"]);
-    const entriesVal = get(pageObj, "entries");
-    if (!Array.isArray(entriesVal)) fail("invalid_schema", `logPages[${p}].entries must be an array`);
-    if (allEntries.length + entriesVal.length > C8S_LIMITS.MAX_LOG_ENTRIES) {
-      fail("input_too_large", `total log entries exceed maximum ${C8S_LIMITS.MAX_LOG_ENTRIES}`);
-    }
-    for (let i = 0; i < entriesVal.length; i += 1) {
-      allEntries.push(
-        parseSignedLogEntryObject(entriesVal[i], `logPages[${p}].entries[${i}]`, C8S_LIMITS.MAX_LOG_ENTRY_BYTES),
-      );
-    }
-    const headVal = get(pageObj, "head");
-    if (headVal !== undefined && headVal !== null) {
-      const headObj = readStrictObject(headVal, `logPages[${p}].head`, ["v", "cluster", "seq", "hash"]);
-      if (readSafeInt(get(headObj, "v"), `logPages[${p}].head.v`, 1, 1) !== 1) {
-        fail("invalid_schema", `logPages[${p}].head.v must be 1`);
-      }
-      declaredHead = {
-        cluster: readNonEmptyString(get(headObj, "cluster"), `logPages[${p}].head.cluster`),
-        seq: readSafeInt(get(headObj, "seq"), `logPages[${p}].head.seq`, 0),
-        hash: readHex64(get(headObj, "hash"), `logPages[${p}].head.hash`),
-      };
-    }
+  let rest: readonly Json[] = entriesVal;
+  let from = state;
+  if (from === null) {
+    if (entriesVal.length === 0) fail("invalid_schema", `${label}: log contains zero entries`);
+    from = await startChain(entriesVal[0]!, await parseTrustedOperatorKeys(operatorKeysPem), label);
+    rest = entriesVal.slice(1);
+  }
+  if (head.cluster !== from.clusterId) {
+    fail("log_equivocation", `${label}.head names cluster "${head.cluster}", not "${from.clusterId}"`);
   }
 
-  if (allEntries.length === 0) {
-    fail("invalid_schema", "log contains zero entries");
+  const next = await applyEntries(from, rest, label, from === state ? 0 : 1);
+  const headSeq = next.hashes.length - 1;
+  if (head.seq < headSeq) {
+    fail("log_equivocation", `${label}: declared log head ${head.seq} is behind verified seq ${headSeq}`);
   }
+  // A head stays declared until the walk reaches it; a later page may name a later one, never an earlier one.
+  const declaredHeads = new Map(next.declaredHeads);
+  for (const seq of declaredHeads.keys()) {
+    if (head.seq < seq) fail("log_equivocation", `${label}: declared log head went back from ${seq} to ${head.seq}`);
+  }
+  const before = declaredHeads.get(head.seq);
+  if (before !== undefined && before !== head.hash) {
+    fail("log_equivocation", `${label}: two hashes declared for log head ${head.seq}`);
+  }
+  declaredHeads.set(head.seq, head.hash);
+  for (const [seq, hash] of declaredHeads) {
+    if (seq > headSeq) continue;
+    if (next.hashes[seq] !== hash) {
+      fail("log_equivocation", `declared log head (${seq}, ${hash}) does not match verified chain (${seq}, ${next.hashes[seq]})`);
+    }
+    declaredHeads.delete(seq);
+  }
+  const complete = head.seq === headSeq;
+  if (!complete && entriesVal.length === 0) {
+    fail("log_equivocation", `${label} is empty at seq ${headSeq + 1}, below declared log head ${head.seq}`);
+  }
+  return { state: { ...next, declaredHeads }, complete };
+}
 
-  const genesis = await verifySignedGenesisEntry(allEntries[0]!, trustedOperatorKeys);
-  const clusterId = genesis.clusterId;
-  const hashes: string[] = [genesis.genesisHash];
-  const endpointCount = genesis.endpointCount;
-  const memberPems: string[] = [...genesis.memberPems];
-  const memberKeys: ParsedEcPublicKey[] = [...genesis.memberKeys];
-  let operatorKeys: ParsedEcPublicKey[] = [...genesis.operatorKeys];
-  const caKeySpki: Uint8Array = genesis.caKeySpki;
-  let acceptedTaBuilds: AcceptedTaBuild[] = [...genesis.acceptedTaBuilds];
-  let nodes: NodeImagePin[] | null = null;
-  let routeManifestBytes: Uint8Array | null = null;
-  let activePolicyBytes: Uint8Array | null = null;
-  let activePolicyWorkloads: ReadonlySet<string> | null = null;
-  const policyDigests = new Set<string>();
-  const secrets = new Set<string>();
+async function startChain(
+  value: Json,
+  trustedOperatorKeys: readonly ParsedEcPublicKey[],
+  label: string,
+): Promise<C8sChainState> {
+  const entry = parseSignedLogEntryObject(value, `${label}.entries[0]`, C8S_LIMITS.MAX_LOG_ENTRY_BYTES);
+  const genesis = await verifySignedGenesisEntry(entry, trustedOperatorKeys);
+  return {
+    clusterId: genesis.clusterId,
+    hashes: [genesis.genesisHash],
+    genesisEntryJson: JSON.stringify({
+      body: readString(get(value as { readonly [k: string]: Json }, "body"), `${label}.entries[0].body`),
+      sig: entry.sig,
+    }),
+    declaredHeads: new Map(),
+    endpointCount: genesis.endpointCount,
+    memberPems: genesis.memberPems,
+    memberKeys: genesis.memberKeys,
+    operatorKeys: genesis.operatorKeys,
+    caKeySpki: genesis.caKeySpki,
+    acceptedTaBuilds: genesis.acceptedTaBuilds,
+    nodes: null,
+    routeManifestBytes: null,
+    activePolicyBytes: null,
+    activePolicyWorkloads: null,
+    policyDigests: new Set(),
+    secrets: new Set(),
+    served: withServedEntry({ pages: 0, entries: 0, bytes: 0 }, value),
+  };
+}
 
-  for (let idx = 1; idx < allEntries.length; idx += 1) {
-    const entry = allEntries[idx]!;
+/** Applies the entries after `state`'s head. One entry's bytes are decoded at a time. */
+async function applyEntries(
+  state: C8sChainState,
+  values: readonly Json[],
+  label: string,
+  offset: number,
+): Promise<C8sChainState> {
+  const { clusterId, endpointCount } = state;
+  const hashes = [...state.hashes];
+  const memberPems = [...state.memberPems];
+  const memberKeys = [...state.memberKeys];
+  let operatorKeys = state.operatorKeys;
+  let acceptedTaBuilds = state.acceptedTaBuilds;
+  let nodes = state.nodes;
+  let routeManifestBytes = state.routeManifestBytes;
+  let activePolicyBytes = state.activePolicyBytes;
+  let activePolicyWorkloads = state.activePolicyWorkloads;
+  const policyDigests = new Set(state.policyDigests);
+  const secrets = new Set(state.secrets);
+  let served = state.served;
+
+  for (let i = 0; i < values.length; i += 1) {
+    const idx = hashes.length;
+    const entry = parseSignedLogEntryObject(values[i], `${label}.entries[${i + offset}]`, C8S_LIMITS.MAX_LOG_ENTRY_BYTES);
+    served = withServedEntry(served, values[i]!);
     const byOperator = await verifiedByAnyKey(operatorKeys, entry);
     if (!byOperator && !(await verifiedByAnyKey(memberKeys, entry))) {
       fail("log_signature_invalid", `log entry ${idx}: signature does not verify against operator or member keys`);
@@ -705,18 +808,32 @@ export async function verifyPublishedChain(
     }
   }
 
-  const headSeq = hashes.length - 1;
-  const headHash = hashes[headSeq]!;
-  if (declaredHead !== null) {
-    if (declaredHead.cluster !== clusterId || declaredHead.seq !== headSeq || declaredHead.hash !== headHash) {
-      fail(
-        "log_equivocation",
-        `declared log head (${declaredHead.seq}, ${declaredHead.hash}) does not match verified chain head (${headSeq}, ${headHash})`,
-      );
-    }
-  }
+  return {
+    ...state,
+    hashes,
+    memberPems,
+    memberKeys,
+    operatorKeys,
+    acceptedTaBuilds,
+    nodes,
+    routeManifestBytes,
+    activePolicyBytes,
+    activePolicyWorkloads,
+    policyDigests,
+    secrets,
+    served,
+  };
+}
 
+/** What a completely read chain has in force, held against an optional anti-equivocation `chainFloor`. */
+export function publishedChainInForce(state: C8sChainState, chainFloor?: C8sChainFloor): VerifiedPublishedChain {
+  const { hashes, nodes, routeManifestBytes, acceptedTaBuilds } = state;
+  const headSeq = hashes.length - 1;
+  for (const seq of state.declaredHeads.keys()) {
+    fail("log_equivocation", `log ends at seq ${headSeq}, below declared log head ${seq}`);
+  }
   if (chainFloor !== undefined) {
+    validateChainFloor(chainFloor);
     if (hashes[0] !== chainFloor.genesis) {
       fail("log_equivocation", `chain genesis ${hashes[0]} does not match floor genesis ${chainFloor.genesis}`);
     }
@@ -731,8 +848,11 @@ export async function verifyPublishedChain(
     }
   }
 
-  if (nodes === null || nodes.length !== 1) {
-    fail("invalid_schema", `chain must pin exactly 1 node image, found ${nodes === null ? 0 : nodes.length}`);
+  if (nodes === null || nodes.length === 0 || nodes.length > C8S_LIMITS.MAX_NODE_IMAGES) {
+    fail(
+      "invalid_schema",
+      `log entry nodes: chain must pin 1 to ${C8S_LIMITS.MAX_NODE_IMAGES} node images, found ${nodes === null ? 0 : nodes.length}`,
+    );
   }
   if (routeManifestBytes === null) {
     fail("invalid_schema", "chain contains no routes entry");
@@ -742,24 +862,42 @@ export async function verifyPublishedChain(
   }
 
   const seedAllowlist = extractSeedAllowlist(acceptedTaBuilds[0]!.launchFile);
-  policyDigests.add(`sha256:${seedAllowlist.sha256Hex}`);
-
-  const activeBytes = activePolicyBytes ?? seedAllowlist.bytes;
-  const activeWorkloads = activePolicyWorkloads ?? seedAllowlist.workloadNames;
+  const pinnedPolicyDigests = new Set(state.policyDigests);
+  pinnedPolicyDigests.add(`sha256:${seedAllowlist.sha256Hex}`);
+  const activeBytes = state.activePolicyBytes ?? seedAllowlist.bytes;
 
   return {
-    clusterId,
+    clusterId: state.clusterId,
     genesisHash: hashes[0]!,
     hashes,
     seq: headSeq,
-    caKeySpki,
+    caKeySpki: state.caKeySpki,
     acceptedTaBuilds,
-    nodeImage: nodes[0]!,
+    nodeImages: nodes,
     routeDigest: sha256BareHex(routeManifestBytes),
     routeManifestBytes,
     activeAllowlistBytes: activeBytes,
     activeAllowlistSha256: sha256BareHex(activeBytes),
-    activeAllowlistWorkloads: activeWorkloads,
-    pinnedPolicyDigests: policyDigests,
+    activeAllowlistWorkloads: state.activePolicyWorkloads ?? seedAllowlist.workloadNames,
+    pinnedPolicyDigests,
+    servedPages: state.served.pages,
   };
+}
+
+/** Verifies a whole chain given as its pages in order, from genesis to the declared head. */
+export async function verifyPublishedChain(
+  logPages: readonly (Uint8Array | string)[],
+  operatorKeysPem: string,
+  chainFloor?: C8sChainFloor,
+): Promise<VerifiedPublishedChain> {
+  await parseTrustedOperatorKeys(operatorKeysPem);
+  if (logPages.length > C8S_LIMITS.MAX_LOG_PAGES) {
+    fail("input_too_large", `logPages count ${logPages.length} exceeds maximum ${C8S_LIMITS.MAX_LOG_PAGES}`);
+  }
+  let state: C8sChainState | null = null;
+  for (let p = 0; p < logPages.length; p += 1) {
+    ({ state } = await extendPublishedChain(state, logPages[p]!, operatorKeysPem, `logPages[${p}]`));
+  }
+  if (state === null) fail("invalid_schema", "logPages must contain at least one page starting at genesis");
+  return publishedChainInForce(state, chainFloor);
 }

@@ -372,6 +372,7 @@ export function record(
     toolNames: run.facts.toolNames,
     reasoningTokens: run.facts.reasoningTokens,
     responseReasoning: answerReasoning(run, outcome),
+    responseModel: run.facts.responseModel,
     isolateInFlight: run.isolateInFlight,
     heldBytes: run.answer.heldBytes,
     trustMode: run.deps.gate.mode,
@@ -441,7 +442,7 @@ export function record(
   };
   // A lane record carries no client fingerprint (design v2 §D, M13, M20): the bridge's sink and the
   // tables behind it are Gray's, and the lane's promise is that Gray learns nothing of the client.
-  const safe = run.lane === null ? record : laneSafeRecord(record);
+  const safe = run.lane === null ? record : laneSafeRecord(record, run.routing.snapshot);
   const content = run.facts.content;
   // The content's deadline: the end of the answer plus the platform's 30 s for waitUntil, less what
   // the record itself needs to go out (content.md 3.6). Past it the content is failed, the row sent.
@@ -508,6 +509,9 @@ export function record(
     if (run.lane !== null) {
       // The confidential entry opens no writer (`openContent`): its row says the content was not kept, by design.
       result = confidentialContent();
+    } else if (run.facts.contentWithheld) {
+      // Nothing of it is stored, by design (intake.ts `keepsNoContent`), so its row says no failure.
+      result = notWritten("withheld", null);
     } else if (content === null) {
       result = notWritten("failed", "no_recipient");
     } else if (content.placement.kind === "anonymous" && run.deps.keyless !== null && !(await keylessAllowed(run, run.deps.keyless))) {

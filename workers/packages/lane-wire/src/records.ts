@@ -87,6 +87,10 @@ import { fitStackTrace, stackTraceDtoOf, stackTraceOf, stackTraceSchema, type St
  *   wide-event column at all (it lives in the content's attempt records, which the lane never
  *   writes); the strict event schema refuses it if a caller adds it.
  *
+ * The bridge goes out before an entry that writes a new event column: the event schema is strict, so a bridge that does not
+ * know one refuses the document, and nothing strips it. So it was with `response_reasoning` and the routing preference's
+ * columns, and so it is with `response_model`.
+ *
  * Every integer is a `bigint` on the wire (ints.ts) and a safe `number` in the row/event.
  *
  * `laneIndexMessageOf`, `laneEventsOf` and `lanePointsOf` are the bridge side; `laneIndexMessageDtoOf`,
@@ -357,8 +361,8 @@ export const LANE_DISPATCH_SKIP_REASON = /^[a-z][a-z0-9_]{0,63}(?::[a-z][a-z0-9_
 /** Opaque `<region>/<index>` shard label pattern for `dispatch_skip.shard` (3..39 chars; parity-tested against `@gray/routing`). */
 export const LANE_DISPATCH_SHARD = /^[A-Za-z0-9._:-]{1,32}\/(?:0|[1-9][0-9]{0,5})$/;
 
-/** Closed reasons `hold_raise` is recorded with: the balance or the key's limit had no room, or nobody answered. */
-export const LANE_ROUTING_HOLD_RAISE_REASONS = ["balance", "key_limit", "unconfirmed"] as const;
+/** Closed reasons `hold_raise` is recorded with: the balance or the key's limit had no room, the account refused it for another reason, or nobody answered. */
+export const LANE_ROUTING_HOLD_RAISE_REASONS = ["balance", "key_limit", "refused", "unconfirmed"] as const;
 
 /**
  * `hold_raise`: a dearer route was passed over because the request's hold could not be raised to cover it (the last such
@@ -984,6 +988,13 @@ interface EventColumn {
 
 /** Dropped client field names (`routing_translation_dropped`): lower-case identifiers, matching `@gray/attest`'s vocabulary. */
 const DROPPED_FIELD_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+/**
+ * `response_model` as the confidential entry sends it: a model id's form (docs/api-contract.md, `requested_model`), and
+ * LANE_RESPONSE_MODEL_UNLISTED for a name Gray does not know. The relay's software writes the answer, so its words are never
+ * passed on as they are.
+ */
+export const LANE_RESPONSE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@+/-]{0,255}$/;
+export const LANE_RESPONSE_MODEL_UNLISTED = "unlisted";
 
 /**
  * `routing_policy` as the contract writes it (docs/utility-routing.md "Evidence"; sinks.ts `routingPolicyText`,
@@ -1077,6 +1088,8 @@ const EVENT_COLUMNS: readonly EventColumn[] = [
   // Whether the answer carried reasoning: one boolean, nothing of the reasoning. A bridge before it refuses the document
   // and nothing strips it, so the bridge goes out before an entry that writes it.
   { key: "response_reasoning", kind: "bool" },
+  // The model name the answer gave, one Gray knows or `unlisted`. The bridge goes out first, as above.
+  { key: "response_model", kind: "string", pattern: LANE_RESPONSE_MODEL },
   { key: "usage_reasoning_tokens", kind: "int" },
   { key: "trust_mode", kind: "string" },
   { key: "trust_request_violations", kind: "forbidden" },

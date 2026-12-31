@@ -9,6 +9,7 @@ import {
   type PartialProducedUsage,
   type Protocol,
   type Settlement,
+  type StreamDefect,
   type Usage,
   ProtocolError,
   ProtocolStreamDecoder,
@@ -24,6 +25,7 @@ import {
   keepAlive,
   rewriteSseFrame,
   sseData,
+  streamDefect,
   streamSettlement,
 } from "@gray/protocol";
 import { CODES as TOOL_ID_CODES, ToolIdFailure } from "@gray/tool-ids";
@@ -1425,6 +1427,8 @@ export interface Uncommitted {
   readonly upstreamMayStillWork: boolean;
   /** The trust gate's refusal, when it refused a held frame. */
   readonly violation?: string;
+  /** What was wrong with the frame that did not read (`streamDefect`). */
+  readonly defect?: StreamDefect;
   /**
    * The endpoint's outcome of the failure as the request path counts it now (@gray/endpoint's
    * supplier failure, or null for none of the supplier's doing), when the class alone does not say it:
@@ -1733,7 +1737,7 @@ export async function primeStream(input: PrimeInput): Promise<PrimeEnd> {
           forget();
           return { kind: "uncommitted", class: null, event: error.detail.body, code: "upstream_error", why: error.message, received, upstreamMayStillWork: false };
         }
-        return failed("answer_defect", "invalid_upstream_stream", String((error as Error).message ?? error), true);
+        return { ...failed("answer_defect", "invalid_upstream_stream", String((error as Error).message ?? error), true), defect: streamDefect(error) };
       }
       args.heard(events);
       const ended = take(events, frame, false);

@@ -54,7 +54,10 @@ export interface BodyLimits {
   readonly rawMax: number;
   /** REQUEST_BODY_MS. */
   readonly waitMs: number;
-  /** Optional inter-chunk upload idle timeout in ms: aborts stalled uploads before `waitMs` expires. */
+  /**
+   * Optional inter-chunk upload idle timeout in ms: aborts stalled uploads before `waitMs` expires. This bound, `slow` and
+   * `largeBody.progress` count the time the isolate runs (`afterRunning`); `waitMs` is the clock's.
+   */
   readonly idleMs?: number;
   /**
    * Optional incremental pool reservation check as held bytes grow; returning false cancels the read with 429
@@ -93,6 +96,13 @@ export interface BodyLimits {
   readonly largeBody?: {
     readonly thresholdBytes: number;
     readonly acquire: () => boolean;
+    /**
+     * For a body whose length is stated: takes the slot and the room for its bytes, waiting for them at an entry
+     * (lane/large-body-line.ts) before a byte is read. Null once it has them, else the answer. Absent: `acquire` alone.
+     */
+    readonly place?: (declaredBytes: number) => Promise<ApiError | null>;
+    /** Whether `place` took the room for the stated bytes; false: only the slot, and the read holds its bytes as they come. */
+    readonly placeHolds?: boolean;
     readonly release?: () => void;
     /** The body is in (or its read ended): the slot, kept for what comes after, no longer counts as reading. */
     readonly read?: () => void;
@@ -107,6 +117,42 @@ export interface BodyLimits {
 }
 
 const BYTES_PER_MIB = 1024 * 1024;
+
+/** The longest piece of a client's time counted at once (`afterRunning`). */
+export const BODY_RUN_SLICE_MS = 250;
+/** The most that counting the time the isolate runs (`afterRunning`) lengthens a client's time by the clock. */
+export const BODY_BUSY_MAX_MS = 30_000;
+
+/**
+ * Runs `fire` once the isolate has run for `ms`, or `ms` and BODY_BUSY_MAX_MS after the start by the clock, and returns
+ * what stops it. The time is counted in pieces, and a piece whose timer comes late counts as its own length.
+ */
+function afterRunning(timers: BodyLimits["timers"], ms: number, fire: () => void): () => void {
+  const set = (run: () => void, after: number): unknown => (timers === undefined ? setTimeout(run, after) : timers.setTimeout(run, after));
+  const clear = (handle: unknown): void => (timers === undefined ? clearTimeout(handle as ReturnType<typeof setTimeout>) : timers.clearTimeout(handle));
+  const slice = Math.min(BODY_RUN_SLICE_MS, Math.max(1, Math.ceil(ms / 8)));
+  let left = ms;
+  let piece: unknown = null;
+  const stop = (): void => {
+    clear(piece);
+    clear(latest);
+  };
+  const end = (): void => {
+    stop();
+    fire();
+  };
+  const arm = (): void => {
+    const step = Math.min(slice, left);
+    piece = set(() => {
+      left -= step;
+      if (left > 0) arm();
+      else end();
+    }, step);
+  };
+  const latest = set(end, ms + BODY_BUSY_MAX_MS);
+  arm();
+  return stop;
+}
 
 export function bodyTooLarge(protocol: Protocol, limit: number, limitSource?: string, actualBytes?: number): ApiError {
   const source = BigInt(limit) < requestLimit(protocol) ? (limitSource ?? "the gateway's configured limit") : requestLimitSource(protocol);
@@ -369,19 +415,18 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   }
   // Enforce large-body concurrency gate before allocating any buffer when Content-Length declares a >threshold held body.
   let largeAcquired = false;
+  // What `largeBody.place` reserved of the pool before the body came: the least the read holds of it.
+  let placedBytes = 0;
   const timers = limits.timers;
   // While the read holds a slot, it runs against the slot's progress floor too (`largeBody.progress`): a checkpoint
   // timer that resolves `slotExpired` when the bytes brought in since the slot was taken fall behind the floor.
   const progress = limits.largeBody?.progress;
-  let slotTimer: unknown = null;
+  let stopSlotTimer: (() => void) | null = null;
   let slotExpired: Promise<"timeout"> | null = null;
   let slotBytes = 0;
   const stopSlotClock = (): void => {
-    if (slotTimer !== null) {
-      if (timers === undefined) clearTimeout(slotTimer as ReturnType<typeof setTimeout>);
-      else timers.clearTimeout(slotTimer);
-    }
-    slotTimer = null;
+    stopSlotTimer?.();
+    stopSlotTimer = null;
     slotExpired = null;
   };
   const takeSlot = (): void => {
@@ -393,14 +438,13 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
       const check = (): void => {
         checkpoints++;
         if (slotBytes < (progress.minBytesPerSecond * progress.everyMs * checkpoints) / 1000) {
-          slotTimer = null;
+          stopSlotTimer = null;
           resolve("timeout");
           return;
         }
-        slotTimer = timers === undefined ? setTimeout(check, progress.everyMs) : timers.setTimeout(check, progress.everyMs);
+        stopSlotTimer = afterRunning(timers, progress.everyMs, check);
       };
-      const first = progress.graceMs + progress.everyMs;
-      slotTimer = timers === undefined ? setTimeout(check, first) : timers.setTimeout(check, first);
+      stopSlotTimer = afterRunning(timers, progress.graceMs + progress.everyMs, check);
     });
   };
   const releaseLarge = (): void => {
@@ -410,9 +454,11 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     limits.largeBody?.release?.();
   };
   if (limits.largeBody !== undefined && !encoded && declared !== null && declared <= limits.rawMax && declared > limits.largeBody.thresholdBytes) {
-    if (!limits.largeBody.acquire()) {
+    if (limits.largeBody.placeHolds === true) placedBytes = declared;
+    const refused = limits.largeBody.place !== undefined ? await limits.largeBody.place(declared) : limits.largeBody.acquire() ? null : limits.largeBody.error();
+    if (refused !== null) {
       await request.body.cancel().catch(() => {});
-      return { ok: false, error: limits.largeBody.error() };
+      return { ok: false, error: refused };
     }
     takeSlot();
   }
@@ -467,26 +513,23 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     timer = timers === undefined ? setTimeout(fire, limits.waitMs) : timers.setTimeout(fire, limits.waitMs);
   });
   // What the read reserved, and once it is slow, its part of the slow bodies' hold.
-  let reservedBytes = initialBufferSize ?? 0;
+  let reservedBytes = Math.max(placedBytes, initialBufferSize ?? 0);
   let slowRead: SlowRead | null = null;
-  let slowTimer: unknown = null;
+  let stopSlowTimer: (() => void) | null = null;
   const slowRefused =
     limits.slow === undefined
       ? null
       : new Promise<"timeout">((resolve) => {
           const fire = () => {
-            slowTimer = null;
+            stopSlowTimer = null;
             slowRead = limits.slow!.open();
             if (!slowRead.hold(reservedBytes)) resolve("timeout");
           };
-          slowTimer = timers === undefined ? setTimeout(fire, limits.slow!.afterMs) : timers.setTimeout(fire, limits.slow!.afterMs);
+          stopSlowTimer = afterRunning(timers, limits.slow!.afterMs, fire);
         });
   const endSlow = (): void => {
-    if (slowTimer !== null) {
-      if (timers === undefined) clearTimeout(slowTimer as ReturnType<typeof setTimeout>);
-      else timers.clearTimeout(slowTimer);
-      slowTimer = null;
-    }
+    stopSlowTimer?.();
+    stopSlowTimer = null;
     slowRead?.end();
   };
   // A spool's write, its completion and its abort, within what REQUEST_BODY_MS leaves: "timeout" past it,
@@ -510,7 +553,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
     if (limits.reserve !== undefined && !limits.reserve(bytes, transient)) {
       return await fail(gatewayMemoryCapacityError());
     }
-    reservedBytes = bytes - (transient ?? 0);
+    reservedBytes = Math.max(placedBytes, bytes - (transient ?? 0));
     if (slowRead !== null && !slowRead.hold(reservedBytes)) return await fail(new ApiError(408, "request_body_timeout"));
     return null;
   };
@@ -526,13 +569,12 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
   try {
     for (;;) {
       let next: ReadableStreamReadResult<Uint8Array> | "timeout" | "broken" | "wire_limit" | "bad_encoding";
-      let idleTimer: unknown = null;
+      let stopIdleTimer = (): void => {};
       const bounds = [timeout, ...(slotExpired === null ? [] : [slotExpired]), ...(slowRefused === null ? [] : [slowRefused])];
       try {
         if (limits.idleMs !== undefined) {
           const idle = new Promise<"timeout">((resolve) => {
-            const fire = () => resolve("timeout");
-            idleTimer = timers === undefined ? setTimeout(fire, limits.idleMs!) : timers.setTimeout(fire, limits.idleMs!);
+            stopIdleTimer = afterRunning(timers, limits.idleMs!, () => resolve("timeout"));
           });
           next = await Promise.race([reader.read(), idle, ...bounds]);
         } else {
@@ -544,10 +586,7 @@ export async function readBody(request: Request, limits: BodyLimits, spool: Cont
         else if (encoded) next = "bad_encoding";
         else next = "broken";
       } finally {
-        if (idleTimer !== null) {
-          if (timers === undefined) clearTimeout(idleTimer as ReturnType<typeof setTimeout>);
-          else timers.clearTimeout(idleTimer);
-        }
+        stopIdleTimer();
       }
       if (next === "timeout") return await fail(new ApiError(408, "request_body_timeout"));
       if (next === "wire_limit") return await fail(bodyTooLarge(limits.protocol, wireLimitReported, limits.limitSource));

@@ -321,6 +321,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
       sessionId: preparedAttested.sessionId,
       validFromMs: preparedAttested.validFromMs,
       validUntilMs: preparedAttested.validUntilMs,
+      withdrawn: preparedAttested.withdrawn,
       cacheScope,
     };
   }
@@ -426,8 +427,9 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   attempt.evidence = startEvidence(run, route, o.canonical);
   run.admitting.current = attempt;
   run.facts.toolIds?.startAttempt();
-  // A later attempt's record never says what an earlier one's answer carried.
+  // A later attempt's record never says what an earlier one's answer carried or which model it named.
   run.facts.responseReasoning = null;
+  run.facts.responseModel = null;
   attempt.issuer = await issuerOf(run, route.record, credential);
   if (run.lane !== null && !run.admitting.bridgePreWarned) {
     warnSlowBridgePreWork(run.requestId, run.budget.preSpent() + run.admitting.bridgePreExtraMs, "admitted", {
@@ -438,7 +440,9 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
   }
   const attemptUntil = attempt.peer !== undefined ? answerDeadline : (bound ?? answerDeadline);
   const peerBound = attempt.peer !== undefined ? bound : null;
-  let result = await send(run, o, activePrepared, attempt, attemptUntil, peerBound);
+  let result = await send(run, o, activePrepared, attempt, attemptUntil, peerBound, answerDeadline);
+  /** The attempt's bound as it moved with its start (`send`). */
+  const moved = (at: number): number => Math.min(answerDeadline, at + (attempt.composedMs ?? 0));
   let prefetchedStatusBody: Uint8Array | null = null;
   if (!run.zdr.zdrFallbackUsed && !run.answer.headersSent && !run.presence.gone && attempt.zdrExpansion !== undefined) {
     let fallbackStatus: number | null = null;
@@ -459,10 +463,10 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
     if (
       fallbackStatus !== null &&
       fallbackBody !== null &&
-      clock() < attemptUntil &&
+      clock() < moved(attemptUntil) &&
       activateZdrFallback(run, attempt, fallbackStatus, fallbackBody)
     ) {
-      const retried = await retryZdrFallback(run, attempt, route, o, activePrepared, attemptUntil, laneBefore);
+      const retried = await retryZdrFallback(run, attempt, route, o, activePrepared, moved(attemptUntil), laneBefore);
       if (retried !== null) {
         result = retried;
         prefetchedStatusBody = null;
@@ -482,7 +486,7 @@ export async function openAttempt(run: SendRun, d: Dispatcher, o: Dispatch, prep
         response: result.response,
         // A peer hop answers 200 only after its stack VM dialed the vendor and committed (`head`), so the
         // undialed attempt bound never cuts it after `head`.
-        firstBytesBy: attempt.peer !== undefined ? null : bound,
+        firstBytesBy: attempt.peer !== undefined || bound === null ? null : moved(bound),
         ...(run.facts.mixedPool === null ? {} : { prepared: activePrepared }),
       };
     case "status": {
@@ -864,7 +868,7 @@ export function laneTap(run: SendRun): ((bytes: Uint8Array) => void) | undefined
  * a request whose body was never read reached no upstream whole (`connect`); one that fails after is a
  * broken connection, whose work is unknown (`transport`).
  */
-export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attempt: Attempt, until: number, peerBound: number | null = null): Promise<SendResult> {
+export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attempt: Attempt, until: number, peerBound: number | null = null, latest = until): Promise<SendResult> {
   const { clock } = run.deps;
   const route = attempt.route.record;
   const protocol = prepared.protocol;
@@ -932,7 +936,9 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
   // a test drive it exactly instead of racing a loaded machine (F2 D43, as stream-timeouts.test.ts
   // does for the stream bounds). Production has no timers and keeps the platform's `setTimeout`.
   const timers = run.deps.timers;
-  const timer = timers === undefined ? setTimeout(deadlined, Math.max(0, until - clock())) : timers.setTimeout(deadlined, Math.max(0, until - clock()));
+  const armAt = (at: number): unknown => (timers === undefined ? setTimeout(deadlined, Math.max(0, at - clock())) : timers.setTimeout(deadlined, Math.max(0, at - clock())));
+  const disarm = (): void => (timers === undefined ? clearTimeout(timer as ReturnType<typeof setTimeout>) : timers.clearTimeout(timer));
+  let timer = armAt(until);
   // A client that leaves before its answer began ends the attempt at once, and nothing is charged (the owner's rule of
   // 2026-12-24); from the answer's first byte on it is read on (relay.ts `UpstreamReader`). One that has no connection
   // yet never left the gateway (`started`): no upstream works for it.
@@ -959,7 +965,20 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
               routeId: attempt.fides.prepared.pinId,
               scope: { key: run.lane?.state.cacheScopeKey, upstreamId: attempt.fides.prepared.anchorId, workspaceId: run.caller.key?.workspaceId },
             };
-      const composed = await laneForwardedFor(run, attempt.route, prepared, o, fidesTarget);
+      const asked = clock();
+      const composed = await laneForwardedFor(run, attempt.route, prepared, o, fidesTarget, attempt.controller.signal);
+      // The attempt ended while its body waited to be composed: as one whose call was never made, below.
+      if (attempt.controller.signal.aborted) throw new Error("the attempt ended before its body was composed");
+      // A body composed only now (a fides route's own) took Gray's time: the supplier's, which its speed and its bound are
+      // read from, begins here. Not for the second call of one attempt, whose first the supplier had.
+      const spent = clock() - asked;
+      if (spent > 0 && attempt.retriedInPlace !== true) {
+        attempt.composedMs = spent;
+        attempt.startedAt += spent;
+        attempt.timing = new AttemptTiming(attempt.startedAt);
+        disarm();
+        timer = armAt(Math.min(latest, until + spent));
+      }
       // F2 hooks-10: the composition's own refusal is the answer (a 403 for the relay's appends, a
       // fixed 400 for a body Gray cannot rewrite), never a bare `invalid_json`. Nothing left the
       // gateway: the recovery lease the attempt took over goes back, as below.
@@ -1082,15 +1101,20 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         : bedrockError(sent);
     if (attempt.attested !== undefined && sent.status >= 200 && sent.status <= 299) {
       const observedLeaf = sent.headers.get(ATTESTED_LEAF_HEADER)?.trim().toLowerCase() ?? null;
-      const nowMs = clock();
+      // This attempt's send moment. A fetch that answered without taking the body has none of its own: the headers'
+      // time, the later one.
+      const sentMs = sentAtMs ?? clock();
       const quarantined = run.lane?.attestedUpstreams?.isQuarantined(route.endpointId) === true;
-      // [validFromMs, validUntilMs] is verified when upstream response headers arrive (before
-      // admitting the response and committing `upstream.verified`), not at stream end.
+      // The window is judged at the send, as a receipt's reader judges it: the machine that took the text had its proof
+      // then, and an ordinary end of a certificate or of the anchor during the work changes nothing. Read again now is
+      // only what can have been taken back since: a quarantine, or what the proof rests on.
       const upstreamState: AttestedUpstreamState = quarantined
         ? "equivocated_quarantined"
-        : nowMs >= attempt.attested.validFromMs && nowMs < attempt.attested.validUntilMs
-          ? "verified_fresh"
-          : "stale";
+        : attempt.attested.withdrawn()
+          ? "unverified"
+          : sentMs >= attempt.attested.validFromMs && sentMs < attempt.attested.validUntilMs
+            ? "verified_fresh"
+            : "stale";
       const pinState: AttestedPinState =
         observedLeaf !== null && observedLeaf === attempt.attested.pinnedLeaf ? "matched" : "mismatched";
       const protocolMode: AttestedProtocolMode = run.facts.translation !== null ? "translated" : "native";
@@ -1111,7 +1135,7 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
             event: "attested_response_refused",
             reason: postDecision.outcome,
             endpoint_id: route.endpointId,
-            code: quarantined ? "equivocated_quarantined" : pinState,
+            code: quarantined ? "equivocated_quarantined" : upstreamState === "verified_fresh" ? pinState : upstreamState,
           }),
           { stream: "warn" },
         );
@@ -1163,9 +1187,7 @@ export async function send(run: SendRun, o: Dispatch, prepared: Prepared, attemp
         }
         return { kind: "attested_refused", outcome: CACHE_SCOPE_ECHO_MISMATCH };
       }
-      // This attempt's send moment. A fetch that answered without taking the body has none of its own: the headers'
-      // time, the later one, so a reader never sees an earlier second than the entry checked.
-      const sentAtSec = Math.floor((sentAtMs ?? nowMs) / 1000);
+      const sentAtSec = Math.floor(sentMs / 1000);
       const verifiedDraft: LaneReceiptDraft = {
         ...attempt.laneDraft!,
         upstream: {

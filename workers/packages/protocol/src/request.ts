@@ -24,6 +24,7 @@ import {
   readSerdeBytes,
   setMember,
 } from "@gray/json";
+import type { ReadChatParameter } from "./chat-parameters.ts";
 import { type Protocol, ProtocolError, invalidRequest, notGeneration } from "./types.ts";
 
 export type Role = "system" | "developer" | "user" | "assistant" | "tool";
@@ -86,6 +87,23 @@ export function reasoningRequested(config: ReasoningConfig): boolean {
   return config.budget_tokens !== 0;
 }
 
+/** A Chat request's parameter, by a name `GET /v1/models` lists (chat-parameters.ts). */
+const chatParameter = (o: Json, name: ReadChatParameter): Json | undefined => get(o, name);
+
+/**
+ * What a Chat request's `reasoning` object (`effort`, `max_tokens`, `enabled`) and `include_reasoning` say, undefined
+ * with neither. The object decides when both are there. A member of another shape asks nothing: the upstream judges it.
+ */
+function chatReasoning(o: Json): { readonly asks: boolean } | undefined {
+  const r = chatParameter(o, "reasoning") ?? null;
+  const include = chatParameter(o, "include_reasoning") ?? null;
+  if (r === null) return include === null ? undefined : { asks: include === true };
+  if (!isObject(r) || get(r, "enabled") === false) return { asks: false };
+  const effort = asStr(get(r, "effort")) ?? null;
+  const budget = asU64(get(r, "max_tokens"));
+  return { asks: reasoningRequested({ effort, budget_tokens: budget === 0n ? 0 : null }) };
+}
+
 export interface CacheHints {
   readonly read: boolean;
   readonly write: boolean;
@@ -102,6 +120,12 @@ export interface CanonicalRequest {
   readonly tool_choice: ToolChoice | null;
   readonly response_format: ResponseFormat | null;
   readonly reasoning: ReasoningConfig | null;
+  /**
+   * Present when a Chat request carries OpenRouter's `reasoning` object or `include_reasoning`, which `/v1/models` lists
+   * and a native route gets as sent. `asks`: whether they ask the model to reason. Kept apart from `reasoning`, which a
+   * route must have proved: these only prefer such a route (gateway routes.ts `reasoningFirst`).
+   */
+  readonly chat_reasoning?: { readonly asks: boolean };
   readonly stream: boolean;
   /** A u32. */
   readonly max_output_tokens: number | null;
@@ -644,6 +668,7 @@ export function parseRequest(protocol: Protocol, modelPath: string | null, body:
   const messages: CanonicalMessage[] = [];
   const tools: ToolDefinition[] = [];
   let hasHostedTools = false;
+  let chatReasoningAsked: { readonly asks: boolean } | undefined;
   let choice = toolChoice(get(o, "tool_choice"), p);
   let format: ResponseFormat | null = null;
   let reasoning: ReasoningConfig | null = null;
@@ -686,7 +711,7 @@ export function parseRequest(protocol: Protocol, modelPath: string | null, body:
         const name = get(m, "name");
         messages.push({ role, content, name: name === undefined ? null : string(name, "message.name", p) });
       }
-      const ts = get(o, "tools");
+      const ts = chatParameter(o, "tools");
       if (ts !== undefined && ts !== null) {
         for (const t of array(ts, "tools", p)) {
           object(t, p);
@@ -695,10 +720,11 @@ export function parseRequest(protocol: Protocol, modelPath: string | null, body:
           else if (typ !== undefined && typ !== "") hasHostedTools = true;
         }
       }
-      const f = get(o, "response_format");
+      const f = chatParameter(o, "response_format");
       if (f !== undefined && f !== null) format = responseFormat(f, p);
-      const e = get(o, "reasoning_effort");
+      const e = chatParameter(o, "reasoning_effort");
       if (e !== undefined && e !== null) reasoning = { effort: string(e, "reasoning_effort", p), budget_tokens: null };
+      chatReasoningAsked = chatReasoning(o);
       break;
     }
     case "open_ai_responses": {
@@ -884,6 +910,7 @@ export function parseRequest(protocol: Protocol, modelPath: string | null, body:
     tool_choice: choice,
     response_format: format,
     reasoning,
+    ...(chatReasoningAsked === undefined ? {} : { chat_reasoning: chatReasoningAsked }),
     stream,
     max_output_tokens: maxOutputTokens,
     cache_hints: cacheHints,

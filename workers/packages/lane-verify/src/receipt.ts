@@ -217,6 +217,7 @@ import {
   ATTESTED_SESSIONS_PER_RECEIPT_MAX,
   SESSION_ID_PATTERN,
   verifyAttestedSessionBytes,
+  earlierAnchorText,
   verifyAttestedUpstreamSession,
   type VerifiedAttestedUpstream,
   type VerifiedFidesUpstream,
@@ -3069,7 +3070,7 @@ async function verifyAttestedUpstreamsInReceipt(input: {
     checks.push(
       pass(
         entry.checkId,
-        `cluster=${verified.verified.providerCluster} anchor=${verified.verified.anchorId} model=${verified.verified.modelId} seq=${verified.verified.logSeq} session=${verified.verified.sessionId.slice(0, 12)}...${verified.verified.cacheScopeSha256 !== undefined ? ` cache_scope=${verified.verified.cacheScopeSha256.slice(0, 12)}...` : ""}`,
+        `cluster=${verified.verified.providerCluster} anchor=${verified.verified.anchorId} model=${verified.verified.modelId} seq=${verified.verified.logSeq} session=${verified.verified.sessionId.slice(0, 12)}...${verified.verified.cacheScopeSha256 !== undefined ? ` cache_scope=${verified.verified.cacheScopeSha256.slice(0, 12)}...` : ""}${verified.verified.earlierAnchor !== undefined ? `; ${earlierAnchorText(verified.verified.earlierAnchor)}` : ""}`,
       ),
     );
   }

@@ -29,7 +29,7 @@ import {
 import { DEFAULT_MAX_TOTAL_BYTES, type LaneProtocol } from "@gray/lane";
 import { type CanonicalRequest, PromptUnits, type Protocol, RESERVED_PROMPT_OVERHEAD_TOKENS, type RequestedPricingFeatures, SERVER_TOOL_INPUT_TOKENS_PER_USE } from "@gray/protocol";
 import { billedInputOf } from "../billed.ts";
-import { admissionUnavailable, admitRateRefusal, freeDisconnectRefusal } from "../key-rate.ts";
+import { admissionUnavailable, admitRateRefusal, freeDisconnectRefusal, keyTaken } from "../key-rate.ts";
 import { appendReserveTokens } from "../lane/hooks.ts";
 import { maintenanceError } from "../maintenance-mode.ts";
 import { stackCapOf } from "../lane/stack-document.ts";
@@ -638,7 +638,7 @@ export function admitRefusal(
       return { error: accountInDebt(BigInt(result.debt)), short: null };
     case "duplicate":
     case "conflict":
-      return { error: new ApiError(409, "request_already_admitted"), short: null };
+      return { error: keyTaken(result.running === true, false), short: null };
     case "unavailable":
       // The lane bridge's maintenance refusal (GRAY_MAINTENANCE): the maintenance answer, not a billing outage.
       if (isMaintenanceRefusal(result)) return { error: maintenanceError(), short: null };

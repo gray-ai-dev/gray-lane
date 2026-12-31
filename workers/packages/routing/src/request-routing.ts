@@ -263,8 +263,8 @@ export interface OpsRequestRouting {
   readonly hold_raise?: RoutingHoldRaise;
 }
 
-/** Closed reasons a hold was not raised (@gray/lane-wire `LANE_ROUTING_HOLD_RAISE_REASONS`): the balance or the key's limit had no room, or nobody answered. */
-export const ROUTING_HOLD_RAISE_REASONS = ["balance", "key_limit", "unconfirmed"] as const;
+/** Closed reasons a hold was not raised (@gray/lane-wire `LANE_ROUTING_HOLD_RAISE_REASONS`): the balance or the key's limit had no room, the shard refused for a reason of its own, or nobody answered. */
+export const ROUTING_HOLD_RAISE_REASONS = ["balance", "key_limit", "refused", "unconfirmed"] as const;
 export type RoutingHoldRaiseReason = (typeof ROUTING_HOLD_RAISE_REASONS)[number];
 
 /** The most a recorded bound may be: what one charge may be (@gray/holds `MAX_ENTRY_MICROUSD`, $100). */

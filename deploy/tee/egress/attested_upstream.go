@@ -72,7 +72,7 @@ const (
 	attestedPinMaxTTL = time.Hour
 	// attestedMaxIdlePerPin bounds idle keep-alive connections per pinned upstream transport.
 	attestedMaxIdlePerPin = 8
-	// attestedAttestMaxResponseBytes matches C8S_LIMITS.MAX_LOG_BYTES (8 MiB) so an unverified attest
+	// attestedAttestMaxResponseBytes matches C8S_LIMITS.MAX_LOG_PAGE_BYTES (8 MiB, one page of the log) so an unverified attest
 	// endpoint cannot stream unbounded bytes into egress or the entry.
 	attestedAttestMaxResponseBytes = int64(8 << 20)
 	// attestedMaxConcurrentAttests caps simultaneous unpooled attest-mode fetches.
@@ -82,6 +82,7 @@ const (
 var (
 	errAttestedLeafMismatch = errors.New("attested upstream TLS leaf certificate does not match pinned SHA-256")
 	errAttestedNoLeaf       = errors.New("attested upstream presented no TLS leaf certificate")
+	errAttestedReplay       = errors.New("part of the attested request already went out: it is not sent again")
 	errAttestedPinExpired   = errors.New("attested upstream pin expired before TLS handshake completed")
 )
 
@@ -310,6 +311,9 @@ func (c *attestedConn) Write(p []byte) (int, error) {
 }
 
 type attestedTrace struct {
+	// answered: the first byte of an answer came.
+	answered atomic.Bool
+
 	mu    sync.Mutex
 	conns []*attestedConn
 	bases []int64
@@ -317,6 +321,7 @@ type attestedTrace struct {
 
 func (t *attestedTrace) clientTrace() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
+		GotFirstResponseByte: func() { t.answered.Store(true) },
 		GotConn: func(info httptrace.GotConnInfo) {
 			conn, ok := info.Conn.(*attestedConn)
 			if !ok {
@@ -588,40 +593,18 @@ func validBase64URLNonceQuery(query string) bool {
 	return true
 }
 
-// validC8sLogQuery accepts only optional non-negative decimal integer `after` and `limit` query parameters,
-// each appearing at most once, with no unknown keys or empty segments.
+// validC8sLogQuery accepts exactly `from=<seq>`, a decimal of at most 19 digits: the first entry a log page should hold.
 func validC8sLogQuery(query string) bool {
-	var seenAfter, seenLimit bool
-	parts := strings.Split(query, "&")
-	if len(parts) == 0 || len(parts) > 2 {
+	seq, ok := strings.CutPrefix(query, "from=")
+	if !ok || len(seq) == 0 || len(seq) > 19 {
 		return false
 	}
-	for _, part := range parts {
-		k, v, ok := strings.Cut(part, "=")
-		if !ok || len(v) == 0 || len(v) > 19 {
-			return false
-		}
-		for i := 0; i < len(v); i++ {
-			if v[i] < '0' || v[i] > '9' {
-				return false
-			}
-		}
-		switch k {
-		case "after":
-			if seenAfter {
-				return false
-			}
-			seenAfter = true
-		case "limit":
-			if seenLimit {
-				return false
-			}
-			seenLimit = true
-		default:
+	for i := 0; i < len(seq); i++ {
+		if seq[i] < '0' || seq[i] > '9' {
 			return false
 		}
 	}
-	return seenAfter || seenLimit
+	return true
 }
 
 func (s *server) forwardAttested(
@@ -663,6 +646,17 @@ func (s *server) forwardAttested(
 	} else if letGo != nil {
 		sent = newSentBody(body, letGo)
 		sent.attach(outReq)
+		// net/http sends again by itself, on another connection, when a pooled one ends early; with an Idempotency-Key
+		// header also after bytes went out. Only a request of which nothing went may do that: anything else is a new
+		// request, which the entry judges by a proof of its own. (After an answer began, only the client's look at a
+		// redirect asks for the body; CheckRedirect ends that.)
+		again := outReq.GetBody
+		outReq.GetBody = func() (io.ReadCloser, error) {
+			if trace.sent() && !trace.answered.Load() {
+				return nil, errAttestedReplay
+			}
+			return again()
+		}
 		body = nil
 	}
 

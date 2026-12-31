@@ -96,15 +96,18 @@ export type CanonicalEvent =
   | { type: "reasoning_signature"; index: bigint; signature: string }
   | { type: "done" };
 
+/** Why a stream's frame did not read, as a name that carries nothing of the frame (`streamDefect`). */
+export type StreamDefect = "invalid_sse" | "invalid_json" | "done_marker" | "type_not_string" | "sse_event_mismatch" | "event_before_created" | "event_order" | "other";
+
 /** The variants of `ProtocolError`, with their fields. */
 export type ProtocolErrorDetail =
   | { readonly kind: "invalid_request"; readonly protocol: Protocol; readonly message: string }
-  | { readonly kind: "invalid_response"; readonly protocol: Protocol; readonly message: string }
+  | { readonly kind: "invalid_response"; readonly protocol: Protocol; readonly message: string; readonly defect?: StreamDefect }
   | { readonly kind: "invalid_usage"; readonly protocol: Protocol; readonly message: string }
   | { readonly kind: "invalid_sse"; readonly message: string }
   | { readonly kind: "incomplete_stream" }
   | { readonly kind: "unsupported_feature"; readonly protocol: Protocol; readonly feature: string }
-  | { readonly kind: "stream_state"; readonly protocol: Protocol; readonly message: string }
+  | { readonly kind: "stream_state"; readonly protocol: Protocol; readonly message: string; readonly defect?: StreamDefect }
   | {
       readonly kind: "provider";
       readonly protocol: Protocol;
@@ -149,8 +152,8 @@ export class ProtocolError extends Error {
   }
 }
 
-export function invalidResponse(protocol: Protocol, message: string): ProtocolError {
-  return new ProtocolError({ kind: "invalid_response", protocol, message });
+export function invalidResponse(protocol: Protocol, message: string, defect?: StreamDefect): ProtocolError {
+  return new ProtocolError({ kind: "invalid_response", protocol, message, ...(defect === undefined ? {} : { defect }) });
 }
 
 export function invalidRequest(protocol: Protocol, message: string): ProtocolError {
@@ -161,8 +164,17 @@ export function invalidUsage(protocol: Protocol, message: string): ProtocolError
   return new ProtocolError({ kind: "invalid_usage", protocol, message });
 }
 
-export function streamState(protocol: Protocol, message: string): ProtocolError {
-  return new ProtocolError({ kind: "stream_state", protocol, message });
+export function streamState(protocol: Protocol, message: string, defect?: StreamDefect): ProtocolError {
+  return new ProtocolError({ kind: "stream_state", protocol, message, ...(defect === undefined ? {} : { defect }) });
+}
+
+/** The name of what was wrong with the frame `error` refused. */
+export function streamDefect(error: unknown): StreamDefect {
+  if (!(error instanceof ProtocolError)) return "other";
+  const { detail } = error;
+  if (detail.kind === "invalid_sse") return "invalid_sse";
+  if (detail.kind === "stream_state") return detail.defect ?? "event_order";
+  return detail.kind === "invalid_response" ? (detail.defect ?? "other") : "other";
 }
 
 /** `not_generation`: canonical projection covers chat-style generation only. */

@@ -365,6 +365,8 @@ const INVALID_REQUEST_CODES: ReadonlySet<string> = new Set([
   "unsupported_content_encoding",
   "invalid_content_encoding",
   "request_already_admitted",
+  "request_still_running",
+  "video_still_creating",
   "invalid_idempotency_key",
   "request_trust_policy_rejected",
   "invalid_continuation_reference",

@@ -130,6 +130,26 @@ export function capable(route: Pick<RouteRecord, "capabilities">, request: Canon
   );
 }
 
+/** Whether a Chat request asks for reasoning by the `reasoning` object or `include_reasoning` alone, which prefers a route and requires none. */
+export const prefersReasoning = (request: CanonicalRequest): boolean => request.chat_reasoning?.asks === true && request.reasoning === null;
+
+export const provesReasoning = (route: Pick<RouteRecord, "capabilities">, stream: boolean): boolean => chatFor(route.capabilities, stream).reasoning;
+
+/**
+ * `ordered`, a ranking's order, with the routes that proved reasoning in the request's mode first, when the request
+ * prefers them (`prefersReasoning`). Both parts keep their order and no route is left out: the others stay the
+ * failover, and the price cap, the price guard and capacity have judged every route before.
+ * With `reasoning_effort` too, `capable` has already kept only the routes that proved it.
+ */
+export function reasoningFirst<T>(ordered: readonly T[], request: CanonicalRequest, routeOf: (item: T) => Pick<RouteRecord, "capabilities"> | undefined): T[] {
+  if (!prefersReasoning(request)) return [...ordered];
+  const proved = new Set(ordered.filter((item) => {
+    const route = routeOf(item);
+    return route !== undefined && provesReasoning(route, request.stream);
+  }));
+  return [...ordered.filter((item) => proved.has(item)), ...ordered.filter((item) => !proved.has(item))];
+}
+
 /**
  * The live public routes of `model` under `protocol` that can carry `request`. A route reserved for a group
  * (`reservedFor`) is never one: one met here is a snapshot fault, dropped with an error line (the second line of

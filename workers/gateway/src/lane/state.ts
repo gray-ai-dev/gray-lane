@@ -945,7 +945,7 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
   const vaultSettings = options.vault !== undefined && options.stack !== undefined && options.kmsLease === true ? options.vault : null;
   const now = options.now ?? (() => Date.now());
   const bridgeLiveness = new BridgeLiveness(now);
-  const bridgeReads = new BridgeAdmitReads();
+  const bridgeReads = new BridgeAdmitReads(now);
   const debtMode = new LaneDebtMode();
   const refusals = new EntryRefusalTracker();
   const dispatchNoAttempt = new DispatchNoAttemptTracker();

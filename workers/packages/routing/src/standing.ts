@@ -4,9 +4,10 @@
 // area's vectors. Wire shapes in snake_case: the console passes them on as the API carries them.
 
 import { tauOf } from "./policy.ts";
-import { band, bandCongestionOf, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, exploreCandidates, explorePool, failureMultiplier, judged, meterGroups, prepare, unselectedChance, weightBelow } from "./utility.ts";
+import { band, bandCongestionOf, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, effectiveWorkloadForRoute, exploreCandidates, explorePool, failureMultiplier, judged, meterGroups, prepare, routePreferenceOf, TPS_FLOOR, TTFT_FLOOR_MS, unselectedChance, weightBelow } from "./utility.ts";
 import type { Band, Check, Facts, Scored } from "./utility.ts";
-import type { Constraint as RoutingRequirementName, EstimateState, MetricSource, Preset, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute } from "./utility-types.ts";
+import { isNitroRouteTier, NITRO_MIN_FAILURE_KAPPA, TRANSLATION_PENALTY_LN_U } from "./utility-types.ts";
+import type { Constraint as RoutingRequirementName, EstimateState, MetricSource, Preset, RoutePrice, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute, Workload } from "./utility-types.ts";
 
 /** What routing reads of one route, the same for its provider and an operator. */
 export interface RoutingRecordView {
@@ -52,6 +53,21 @@ export interface StandingExclusion {
   readonly limit: number;
 }
 
+/** Why a route stands `behind` under a preset: unit-priced behind passing token-priced routes, or scored below the draw band. */
+export type BehindReason = "meter_group_priority" | "score";
+
+/** A score term with a strictly positive log-utility gap against the band leader, never naming another route or figure. */
+export type ScoreDriver = "price" | "cache_price" | "availability" | "ttft" | "tps" | "cold_start" | "preference";
+
+/** Canonical order of `ScoreDriver` values, also used for deterministic tie-breaks when two positive gaps match. */
+export const SCORE_DRIVERS: readonly ScoreDriver[] = ["price", "cache_price", "availability", "ttft", "tps", "cold_start", "preference"];
+
+/** Exact per-driver signed log-utility decomposition of `ln U_best − ln U_own` (internal verification only; never sent on the wire). */
+export interface ScoreGapBreakdown {
+  readonly total: number;
+  readonly deltas: Readonly<Record<ScoreDriver, number>>;
+}
+
 /** `preset_standing`'s answer (no `probe`: the caller sets it for an operator when the route's circuit is open). */
 export interface StandingResult {
   readonly state: "draw" | "behind" | "excluded";
@@ -65,6 +81,10 @@ export interface StandingResult {
   readonly price_cut_to_enter: number | null;
   readonly share_on_entry: number | null;
   readonly excluded_by: StandingExclusion | null;
+  /** Behind only (else null): whether it waits behind a token-priced group or scored below the draw band. */
+  readonly behind_reason: BehindReason | null;
+  /** Behind by score only (else null): closed-enum lagging factors ordered from largest to smallest log-utility deficit. */
+  readonly score_drivers: readonly ScoreDriver[] | null;
 }
 
 /** One preset's standing as the reads answer it. */
@@ -148,11 +168,30 @@ export function presetStanding(input: UtilityInput, subject: string): StandingRe
   if (outcome.kind === "no_reference") return excluded({ requirement: "max_price_multiple", value: null, limit: modeled.params.maxPriceMultiple ?? 0 });
   if (outcome.kind === "emptied") return excluded(exclusion(outcome.check, own.facts));
   const [tokens, units] = meterGroups(outcome.alive, scored);
-  const unscored: StandingResult = { state: "behind", share: 0, behind: null, price_cut_to_enter: null, share_on_entry: null, excluded_by: null };
   // Never first while a token-priced route passes, whatever its price, and not compared with that group.
-  if (own.facts.unit && tokens.length > 0) return unscored;
+  if (own.facts.unit && tokens.length > 0) {
+    return {
+      state: "behind",
+      share: 0,
+      behind: null,
+      price_cut_to_enter: null,
+      share_on_entry: null,
+      excluded_by: null,
+      behind_reason: "meter_group_priority",
+      score_drivers: null,
+    };
+  }
   const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol, modeled.nitro === true);
-  const base: StandingResult = { ...unscored, behind: Math.exp(groupBand.lnMax - own.lnU) - 1 };
+  const base: StandingResult = {
+    state: "behind",
+    share: 0,
+    behind: Math.exp(groupBand.lnMax - own.lnU) - 1,
+    price_cut_to_enter: null,
+    share_on_entry: null,
+    excluded_by: null,
+    behind_reason: null,
+    score_drivers: null,
+  };
   const shares = groupFirstChoiceShares(groupBand, scored, modeled.policy, pastFloor, modeled.clientProtocol);
   const ownShare = shares.get(s) ?? 0;
   const drawn = groupBand.window.find(([i]) => i === s);
@@ -163,7 +202,202 @@ export function presetStanding(input: UtilityInput, subject: string): StandingRe
     share: ownShare,
     price_cut_to_enter: cut,
     share_on_entry: cut === null ? null : entryShare(groupBand, s, own, own.facts.cost * (1 - cut), scored, modeled.policy, pastFloor, modeled.clientProtocol),
+    behind_reason: "score",
+    score_drivers: scoreDriversOf(groupBand, s, scored, modeled),
   };
+}
+
+/** Minimum positive log-utility gap (nat) for a factor to count toward total positive deficit, filtering floating-point noise. */
+const DRIVER_EPSILON = 1e-9;
+
+/** Minimum share of total positive log-utility deficit (5%) required for a factor to be emitted in `score_drivers`. */
+const DRIVER_MIN_SHARE = 0.05;
+
+function isColdStartBasis(source: MetricSource): boolean {
+  return source === "start" || source === "fixed";
+}
+
+function hasMixedProtocols(scored: readonly Scored[], clientProtocol: string | undefined): boolean {
+  if (clientProtocol === undefined) return false;
+  let hasNative = false;
+  let hasTranslated = false;
+  for (let i = 0; i < scored.length; i += 1) {
+    if (scored[i]!.route.protocol === clientProtocol) hasNative = true;
+    else hasTranslated = true;
+    if (hasNative && hasTranslated) return true;
+  }
+  return false;
+}
+
+/** Non-cache (uncached input + output) and cached-input sticker USD costs matching `utility.ts` `tokenCost`. */
+function tokenStickerParts(price: Extract<RoutePrice, { readonly meter: "tokens" }>, workload: Workload): readonly [nonCache: number, cache: number] {
+  const tokensIn = workload.avgInputTokens;
+  const hit = workload.cacheHitRatio;
+  const inputUsd = Number(price.input) / 1e12;
+  const outputUsd = Number(price.output) / 1e12;
+  const cacheUsd = Number(price.cacheRead ?? price.input) / 1e12;
+  return [tokensIn * (1 - hit) * inputUsd + workload.avgOutputTokens * outputUsd, tokensIn * hit * cacheUsd];
+}
+
+/** Leader in `groupBand.window` achieving the highest `lnU` (first in canonical order on an exact tie). */
+function bestInWindow(groupBand: Band, scored: readonly Scored[]): number {
+  let bestIdx = -1;
+  let bestLnU = -Infinity;
+  for (const [i] of groupBand.window) {
+    const lnU = scored[i]!.lnU;
+    if (lnU > bestLnU) {
+      bestLnU = lnU;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+/**
+ * Exact additive decomposition of `best.lnU - own.lnU` into the seven `ScoreDriver` buckets, term-for-term faithful to
+ * `utility.ts` `score` (`lnUtility` / `lnNitroUtility`, `routePreferenceOf`, and `TRANSLATION_PENALTY_LN_U`):
+ * - `price` + `cache_price` + `availability` equals `ln(c_eff(own)) - ln(c_eff(best))` (symmetric Shapley split of
+ *   sticker cost vs failure-cost penalty so a route at or below `best.cost` never gets positive price blame and a route
+ *   at or above `best.availability` never gets positive availability blame);
+ * - positive token sticker cost deficits split proportionally across non-cache (`price`) and cache-read (`cache_price`)
+ *   excess when either route sets `cacheRead`;
+ * - positive TPS or TTFT gaps where `own`'s figure comes from a `start` or `fixed` cold-start basis attribute to
+ *   `cold_start`, while `own` / `estimated` figures attribute to `tps` / `ttft`;
+ * - `preference` captures `route_preference` log-weight differences and mixed-protocol translation penalty.
+ * Every bucket sums exactly to `best.lnU - own.lnU`.
+ */
+function decomposeScoreGap(own: Scored, best: Scored, input: UtilityInput, penalizeTranslated: boolean): ScoreGapBreakdown {
+  const params = input.params;
+  const kappa = input.policy.failureCostKappa;
+  const nitroTokenGen = input.nitro === true && input.generative && !own.facts.unit;
+
+  let costDelta = 0;
+  let availDelta = 0;
+  if (own.facts.unit) {
+    costDelta = Math.log(Math.max(own.facts.cost, COST_FLOOR_USD)) - Math.log(Math.max(best.facts.cost, COST_FLOOR_USD));
+  } else {
+    const logEffCost = (cost: number, avail: number): number =>
+      Math.log(Math.max(cost * failureMultiplier(avail, kappa) + (1 - avail) * params.failureCostUsd, COST_FLOOR_USD));
+    const cOwn = own.facts.cost;
+    const aOwn = own.facts.metrics.availability;
+    const cBest = best.facts.cost;
+    const aBest = best.facts.metrics.availability;
+    const shapleyCost = 0.5 * (logEffCost(cOwn, aBest) - logEffCost(cBest, aBest) + (logEffCost(cOwn, aOwn) - logEffCost(cBest, aOwn)));
+    const shapleyAvail = 0.5 * (logEffCost(cOwn, aOwn) - logEffCost(cOwn, aBest) + (logEffCost(cBest, aOwn) - logEffCost(cBest, aBest)));
+    if (nitroTokenGen) {
+      const nitroKappa = Math.max(kappa, NITRO_MIN_FAILURE_KAPPA);
+      costDelta = 0.01 * shapleyCost;
+      availDelta = Math.log(failureMultiplier(aOwn, nitroKappa)) - Math.log(failureMultiplier(aBest, nitroKappa)) + 0.01 * shapleyAvail;
+    } else {
+      costDelta = shapleyCost;
+      availDelta = shapleyAvail;
+    }
+  }
+
+  let priceDelta = costDelta;
+  let cachePriceDelta = 0;
+  if (costDelta > 0 && own.route.price.meter === "tokens" && best.route.price.meter === "tokens" && (own.route.price.cacheRead !== null || best.route.price.cacheRead !== null)) {
+    const [ownNonCache, ownCache] = tokenStickerParts(own.route.price, effectiveWorkloadForRoute(params.workload, own.route.protocol, input.clientProtocol));
+    const [bestNonCache, bestCache] = tokenStickerParts(best.route.price, effectiveWorkloadForRoute(params.workload, best.route.protocol, input.clientProtocol));
+    const posNonCache = Math.max(0, ownNonCache - bestNonCache);
+    const posCache = Math.max(0, ownCache - bestCache);
+    const posTotal = posNonCache + posCache;
+    if (posTotal > 0) {
+      priceDelta = costDelta * (posNonCache / posTotal);
+      cachePriceDelta = costDelta * (posCache / posTotal);
+    }
+  }
+
+  let rawTps = 0;
+  if (nitroTokenGen) {
+    rawTps = Math.log(Math.max(best.facts.metrics.tps, TPS_FLOOR)) - Math.log(Math.max(own.facts.metrics.tps, TPS_FLOOR));
+  } else if (!own.facts.unit && input.generative && params.alpha !== 0) {
+    const ownTps = params.maxUsefulTps === null ? own.facts.metrics.tps : Math.min(own.facts.metrics.tps, params.maxUsefulTps);
+    const bestTps = params.maxUsefulTps === null ? best.facts.metrics.tps : Math.min(best.facts.metrics.tps, params.maxUsefulTps);
+    rawTps = params.alpha * (Math.log(Math.max(bestTps, TPS_FLOOR)) - Math.log(Math.max(ownTps, TPS_FLOOR)));
+  }
+
+  let rawTtft = 0;
+  if (!own.facts.unit && input.generative && params.beta !== 0) {
+    const ownTtft = own.facts.metrics.ttftMs[params.ttftPercentile];
+    const bestTtft = best.facts.metrics.ttftMs[params.ttftPercentile];
+    rawTtft = params.beta * (Math.log(Math.max(ownTtft, TTFT_FLOOR_MS)) - Math.log(Math.max(bestTtft, TTFT_FLOOR_MS)));
+  }
+
+  let tpsDelta = 0;
+  let ttftDelta = 0;
+  let coldStartDelta = 0;
+  if (rawTps > 0 && isColdStartBasis(own.facts.metrics.source.tps)) coldStartDelta += rawTps;
+  else tpsDelta = rawTps;
+  const ownTtftSource = params.ttftPercentile === "p99" ? own.facts.metrics.source.ttftP99 : own.facts.metrics.source.ttft;
+  if (rawTtft > 0 && isColdStartBasis(ownTtftSource)) coldStartDelta += rawTtft;
+  else ttftDelta = rawTtft;
+
+  const wOwn = routePreferenceOf(input.policy, own.route, input.nowMs);
+  const wBest = routePreferenceOf(input.policy, best.route, input.nowMs);
+  const prefOwn = wOwn === 1 ? 0 : Math.log(wOwn);
+  const prefBest = wBest === 1 ? 0 : Math.log(wBest);
+  const transOwn = penalizeTranslated && own.route.protocol !== input.clientProtocol ? -TRANSLATION_PENALTY_LN_U : 0;
+  const transBest = penalizeTranslated && best.route.protocol !== input.clientProtocol ? -TRANSLATION_PENALTY_LN_U : 0;
+  const prefDelta = prefBest - prefOwn + (transBest - transOwn);
+
+  return {
+    total: best.lnU - own.lnU,
+    deltas: {
+      price: priceDelta,
+      cache_price: cachePriceDelta,
+      availability: availDelta,
+      ttft: ttftDelta,
+      tps: tpsDelta,
+      cold_start: coldStartDelta,
+      preference: prefDelta,
+    },
+  };
+}
+
+/** Material positive causal score drivers for a route standing behind the draw band, ordered largest deficit first. */
+function scoreDriversOf(groupBand: Band, subjectIndex: number, scored: readonly Scored[], input: UtilityInput): readonly ScoreDriver[] | null {
+  const bestIdx = bestInWindow(groupBand, scored);
+  if (bestIdx < 0) return null;
+  const own = scored[subjectIndex]!;
+  const breakdown = decomposeScoreGap(own, scored[bestIdx]!, input, hasMixedProtocols(scored, input.clientProtocol));
+  const positive: [ScoreDriver, number][] = [];
+  let totalPositive = 0;
+  for (const driver of SCORE_DRIVERS) {
+    const delta = breakdown.deltas[driver];
+    if (delta > DRIVER_EPSILON) {
+      positive.push([driver, delta]);
+      totalPositive += delta;
+    }
+  }
+  positive.sort((a, b) => b[1] - a[1] || SCORE_DRIVERS.indexOf(a[0]) - SCORE_DRIVERS.indexOf(b[0]));
+  const threshold = totalPositive * DRIVER_MIN_SHARE;
+  const drivers = positive.filter(([, delta], idx) => idx === 0 || delta >= threshold).map(([driver]) => driver);
+  const policyExcludedFromWindow =
+    own.lnU >= groupBand.lnMax - input.policy.delta &&
+    ((groupBand.acceleratedLed === true && !isNitroRouteTier(own.route.tier)) || (groupBand.nativeLed === true && own.route.protocol !== input.clientProtocol));
+  if (policyExcludedFromWindow && !drivers.includes("preference")) drivers.unshift("preference");
+  return drivers.length > 0 ? drivers : null;
+}
+
+/**
+ * Exact per-driver signed log-utility breakdown of `subject` against its meter group's band leader (same modeled input
+ * as `presetStanding`), or null when excluded or unit-priced behind a passing token-priced group. Pure helper for
+ * verifying the additive sum invariant (`Σ deltas === total`); never exposed on provider wire responses.
+ */
+export function scoreGapBreakdown(input: UtilityInput, subject: string): ScoreGapBreakdown | null {
+  const modeled: UtilityInput = { ...input, sessionHit: false, candidates: closed(input.candidates, subject), population: closed(input.population, subject) };
+  const { scored, excluded: exclusions, outcome } = prepare(modeled);
+  const s = scored.findIndex((candidate) => candidate.route.key === subject);
+  if (s < 0) throw new Error("scoreGapBreakdown: the subject is a candidate");
+  const own = scored[s]!;
+  if ((exclusions[s] ?? null) !== null || outcome.kind !== "passed") return null;
+  const [tokens, units] = meterGroups(outcome.alive, scored);
+  if (own.facts.unit && tokens.length > 0) return null;
+  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol, modeled.nitro === true);
+  const bestIdx = bestInWindow(groupBand, scored);
+  if (bestIdx < 0) return null;
+  return decomposeScoreGap(own, scored[bestIdx]!, modeled, hasMixedProtocols(scored, modeled.clientProtocol));
 }
 
 /** `routes` with the subject's circuit taken as closed. */
@@ -174,7 +408,7 @@ function closed(routes: readonly UtilityRoute[], subject: string): readonly Util
 
 /** Excluded, with the exploration share a route has that only the preset's own floor leaves out. */
 function excluded(by: StandingExclusion, share = 0): StandingResult {
-  return { state: "excluded", share, behind: null, price_cut_to_enter: null, share_on_entry: null, excluded_by: by };
+  return { state: "excluded", share, behind: null, price_cut_to_enter: null, share_on_entry: null, excluded_by: by, behind_reason: null, score_drivers: null };
 }
 
 /**

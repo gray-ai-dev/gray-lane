@@ -1525,6 +1525,9 @@ export class Dispatcher {
         this.passRoute(env, route, admits);
         continue;
       }
+      // Weighing a large body may have waited for its turn (inference/heavy-step.ts).
+      if (env.clientGone()) return { kind: "stop", stop: "client_left" };
+      if (env.now() >= env.answerDeadline) return { kind: "stop", stop: "deadline" };
       const policy = await env.policy(route);
       if (policy.kind === "pass") {
         this.passRoute(env, route, policy.label);

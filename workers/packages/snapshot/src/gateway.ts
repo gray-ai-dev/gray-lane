@@ -710,14 +710,15 @@ export function laneServedKey(model: string, protocol: Protocol): string {
  * with when the last of them stops getting traffic (ms): a route the lane routes (priced, on an API the lane serves,
  * `LANE_PROTOCOLS`) until its `GatewayRouteRecord.expiresAt` or its traffic limit, whichever is first (expiry.ts
  * `trafficEnds`, the rule the lane's own routing and lists read); one that only names its relay never gets any and is
- * left out. These are the verifiable routes (the `verifiable` preference); the main view carries the pairs alone, never
- * the routes (inference.rs `Snapshot.lane_served`).
+ * left out, and so is one its model check holds (`modelCheckHeld`), whose requests the entry refuses whatever
+ * ROUTE_AVAILABILITY_ENFORCE says. These are the verifiable routes (the `verifiable` preference); the main view carries
+ * the pairs alone, never the routes (inference.rs `Snapshot.lane_served`).
  */
 export function laneServedOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRoutes" | "routeAvailabilityEnforce">): Record<string, number> {
   const enforceAvailability = routeAvailabilityEnforced(snapshot);
   const served: Record<string, number> = {};
   for (const r of snapshotRoutes(snapshot)) {
-    if (r.config.auth !== "lane_relay" || r.offer === null || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || (enforceAvailability && r.availabilityDown === true)) continue;
+    if (r.config.auth !== "lane_relay" || r.offer === null || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || r.modelCheckHeld === true || (enforceAvailability && r.availabilityDown === true)) continue;
     const key = laneServedKey(r.mapping.requested_model, r.mapping.protocol);
     served[key] = Math.max(served[key] ?? 0, trafficEnds(Math.min(r.expires, r.offer.eligible_until) * 1000, r.trafficUntilMs));
   }
@@ -736,7 +737,7 @@ export function laneOffersOf(snapshot: Pick<Snapshot, "routes" | "streamedOnlyRo
   const enforceAvailability = routeAvailabilityEnforced(snapshot);
   const offers: GatewayLaneOffer[] = [];
   for (const r of snapshotRoutes(snapshot)) {
-    if (r.config.auth !== "lane_relay" || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || (enforceAvailability && r.availabilityDown === true) || !listsRoute(r) || routeTierOf(r) !== null) continue;
+    if (r.config.auth !== "lane_relay" || !LANE_PROTOCOLS.includes(r.mapping.protocol) || stackRouteNamesOnly(r) || r.modelCheckHeld === true || (enforceAvailability && r.availabilityDown === true) || !listsRoute(r) || routeTierOf(r) !== null) continue;
     const record = routeRecord(r, enforceAvailability);
     if (record === null) continue;
     offers.push({

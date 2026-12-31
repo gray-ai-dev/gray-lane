@@ -46,9 +46,11 @@ export const PRESENCE_HEARTBEAT_MS = 60_000;
 /** The public catalog's reason for a model with no route (catalog.rs `Reason`), in its declaration order. */
 /**
  * Why a model listed lately has no route now, in the server's order. `declining`: its route's relay declined every request
- * for it (@gray/snapshot declining.ts); the listing alone drops such a route, routing still tries it.
+ * for it (@gray/snapshot declining.ts); the listing alone drops such a route, routing still tries it. `model_check_held`: a model
+ * check holds its route back from customers. gray-jobs never writes it in the catalog's text (standing.ts `reasons`): the
+ * console says it of a route whose checks operators publish, and `provider_suspended` of any other.
  */
-export const CATALOG_REASONS = ["verification_expired", "verification_failed", "no_approved_price", "price_expired", "provider_paused", "provider_suspended", "provider_withdrawn", "recovering", "declining"] as const;
+export const CATALOG_REASONS = ["verification_expired", "verification_failed", "no_approved_price", "price_expired", "provider_paused", "provider_suspended", "model_check_held", "provider_withdrawn", "recovering", "declining"] as const;
 export type CatalogReason = (typeof CATALOG_REASONS)[number];
 
 /** Native service-tier token rates on an approved offer (`OfferServiceTierTerms`). */
@@ -157,6 +159,8 @@ export interface CatalogDownRoute {
   readonly offer: { readonly eligible_until: number; readonly terms: CatalogTerms };
   /** A confidential-lane relay's route (`CatalogRoute.confidential`). */
   readonly confidential?: boolean;
+  /** On an attested upstream (`CatalogRoute.attested_upstream`): Gray does not check it (`routeModelCheck`). The catalog's document does not say it of a route listed down. */
+  readonly attested_upstream?: true;
   /** Verification status for a down confidential stack route (`"not_passed"` after a failed daily check; `"not_checked"` otherwise). */
   readonly verification_status?: "not_passed" | "not_checked";
   /** The supplier's public handle, when its workspace chose to be named (`CatalogRoute.name`). */

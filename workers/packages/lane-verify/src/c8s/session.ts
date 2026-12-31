@@ -136,6 +136,19 @@ export interface VerifiedC8sUpstream {
   readonly anchorId: string;
   /** Optional per-request `upstream.verified.cache_scope_sha256` echo digest (64 lowercase hex); never in shared `c8s-session/1`. */
   readonly cacheScopeSha256?: string;
+  /** Present when the session was made under an earlier version of the anchor, before its last keys or images were added. */
+  readonly earlierAnchor?: EarlierAnchor;
+}
+
+/**
+ * The earlier version of an anchor a session was made under: the first `operatorKeys` of the keys listed now and the
+ * first `taImages` of the images. What was added since had no part in the session, and none in its check.
+ */
+export interface EarlierAnchor {
+  readonly operatorKeys: number;
+  readonly operatorKeysListed: number;
+  readonly taImages: number;
+  readonly taImagesListed: number;
 }
 
 /**
@@ -205,6 +218,37 @@ export function attestedUpstreamToTrustAnchor(anchor: {
       ...(img.launch_file_digest !== undefined ? { launchFileDigest: img.launch_file_digest } : {}),
     })),
   };
+}
+
+/** Says that a receipt was checked against an earlier version of its anchor, and which. */
+export function earlierAnchorText(earlier: EarlierAnchor): string {
+  return `checked against an earlier version of this trust anchor (${earlier.operatorKeys} of the ${earlier.operatorKeysListed} keys and ${earlier.taImages} of the ${earlier.taImagesListed} images listed now); what was added since was not used`;
+}
+
+/** How many of an anchor's last keys, and of its last images, are left off to find the version a session was made under. */
+export const EARLIER_ANCHOR_MAX_LEFT_OFF = 15;
+
+/**
+ * The version of `anchor` whose digest is `digest`: `"current"`, an earlier one, or null. An update only adds keys and
+ * images after the ones listed (deploy/tee/release/sign-release-list.mjs), so an earlier version is the anchor without
+ * some of its last ones. Every key and image of it is still listed: one taken out for a compromise is in no version found
+ * here, and a session made under it finds none. The keys are cut as text, as the digest is over the text.
+ */
+export function anchorVersionOf(anchor: C8sUpstreamAnchor, digest: string): "current" | EarlierAnchor | null {
+  const pem = anchor.operator_keys_pem;
+  const keyEnds = [...pem.matchAll(/-----END PUBLIC KEY-----/g)].map((m) => m.index + m[0].length);
+  const keysListed = keyEnds.length;
+  const imagesListed = anchor.ta_images.length;
+  for (let keysOff = 0; keysOff < keysListed && keysOff <= EARLIER_ANCHOR_MAX_LEFT_OFF; keysOff += 1) {
+    const operator_keys_pem = keysOff === 0 ? pem : pem.slice(0, keyEnds[keysListed - keysOff - 1]);
+    for (let imagesOff = 0; imagesOff < imagesListed && imagesOff <= EARLIER_ANCHOR_MAX_LEFT_OFF; imagesOff += 1) {
+      const ta_images = anchor.ta_images.slice(0, imagesListed - imagesOff);
+      if (trustAnchorSetDigestHex(attestedUpstreamToTrustAnchor({ operator_keys_pem, ta_images })) !== digest) continue;
+      if (keysOff === 0 && imagesOff === 0) return "current";
+      return { operatorKeys: keysListed - keysOff, operatorKeysListed: keysListed, taImages: ta_images.length, taImagesListed: imagesListed };
+    }
+  }
+  return null;
 }
 
 /** Computes the canonical content-addressed SHA-256 hex digest of a caller's C8s trust-anchor set. */
@@ -596,12 +640,12 @@ export async function verifyAttestedUpstreamSession(
     };
   }
 
-  const expectedDigest = trustAnchorSetDigestHex(attestedUpstreamToTrustAnchor(anchor));
-  if (doc.anchor_set_digest !== expectedDigest) {
+  const version = anchorVersionOf(anchor, doc.anchor_set_digest);
+  if (version === null) {
     return {
       ok: false,
       code: "anchor_set_digest_mismatch",
-      detail: `session anchor_set_digest ${doc.anchor_set_digest} does not match release-list anchor "${anchor.id}" digest ${expectedDigest}`,
+      detail: `session anchor_set_digest ${doc.anchor_set_digest} does not match release-list anchor "${anchor.id}" digest ${trustAnchorSetDigestHex(attestedUpstreamToTrustAnchor(anchor))}, nor an earlier version of it`,
     };
   }
 
@@ -625,6 +669,7 @@ export async function verifyAttestedUpstreamSession(
       notAfterMs: doc.not_after_ms,
       anchorId: anchor.id,
       ...(input.event.cacheScopeSha256 !== undefined ? { cacheScopeSha256: input.event.cacheScopeSha256 } : {}),
+      ...(version === "current" ? {} : { earlierAnchor: version }),
     },
   };
 }

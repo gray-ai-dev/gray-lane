@@ -65,6 +65,7 @@ import { BridgePeerVerifier, peerListKeys, type PeerVerifier } from "./peer.ts";
 import { PeerCall, PeerRegistry, peerTimingOf, reservedStackRelaysOf, stackRelayKeysOf } from "./peer-client.ts";
 import { PeerLink } from "./peer-link.ts";
 import { onceRefusalRecorder, type EntryRefusalRecorder } from "./observability.ts";
+import { warnSlowBridgeCall } from "./bridge-budgets.ts";
 import type { BridgeClientOptions } from "./remote/client.ts";
 import { isTunnelTicketPublicKey } from "./tunnel-ticket.ts";
 import { EntryLink } from "./entry-link.ts";
@@ -822,6 +823,7 @@ function bridgeOptionsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: Gate
     onOk: (at) => state.bridgeLiveness.recordOk(at),
     // Every answer says whether the bridge reads an admit's private pool (remote/account.ts `BridgeAdmitReads`).
     onHeaders: (headers) => state.bridgeReads.heard(headers),
+    onSlowCall: warnSlowBridgeCall,
   };
 }
 
@@ -1094,12 +1096,17 @@ function attestedUpstreamsOf(state: LaneProcessState, env: LaneGatewayEnv, cfg: 
   const bridgeOpts = bridgeOptionsOf(state, env, cfg);
   const verifier = new BridgePeerVerifier(new BackgroundClient(bridgeOpts), keys, state.now, "default");
   const bridge = remoteAttestedBridge(bridgeOpts);
+  // An alert line (a worker image nobody compared) goes to the bridge's lane.alert too: no router reads the VM's log.
+  const alerts = laneAlerts(bridgeOpts, (work) => void work.catch(() => undefined));
   const registry = new AttestedUpstreamRegistry({
     egress: (input, init) => egress.fetch(input, init),
     verifier,
     bridge,
     clock: state.now,
-    log: (line) => emitStructuredLog(laneSafeLog(line), { stream: "log" }),
+    log: (line) => {
+      emitStructuredLog(laneSafeLog(line), { stream: line.level === "alert" ? "error" : "log" });
+      if (line.level === "alert") alerts(line);
+    },
     onAnchorsVerified: (hosts) => endpointRoutesOf(state, env, cfg)?.setExcludedHosts(hosts),
     onExcludedHostsChange: (hosts) => endpointRoutesOf(state, env, cfg)?.setExcludedHosts(hosts),
   });

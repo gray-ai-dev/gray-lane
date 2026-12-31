@@ -75,6 +75,14 @@ const (
 	// peerAttestMaxResponseBytes bounds an unverified peer's response body in attest mode, matching
 	// peerlink/vm.go's maxAttestBodyBytes (1 MiB) so an unattested peer cannot stream unbounded bytes.
 	peerAttestMaxResponseBytes = int64(1 << 20)
+	// peerAskAboveBytes: a longer body is asked for first (`Expect: 100-continue`). It is the line above which a stack
+	// VM wants one of its few large-body places (LARGE_BODY_THRESHOLD_BYTES in the gateway's lane/body-limits.ts) and,
+	// with none free, answers 503 by the declared length without reading.
+	peerAskAboveBytes = 4 << 20
+	// peerContinueTimeout is how long the body waits for the VM's 100 or its answer; then it is sent as if nobody had
+	// asked. workerd sends the 100 when the lane starts to read, so the wait costs time only where the VM would not have
+	// read yet, or never sends one.
+	peerContinueTimeout = 3 * time.Second
 	// peerMaxConcurrentAttests bounds simultaneous unverified attest dials (each allocates an unpooled transport).
 	peerMaxConcurrentAttests = int64(64)
 )
@@ -82,6 +90,7 @@ const (
 var (
 	errPeerSPKIMismatch = errors.New("the peer's TLS key is not the pinned one")
 	errPeerNoLeaf       = errors.New("the peer sent no certificate")
+	errPeerReplay       = errors.New("a peer request of which a byte went out is not sent again")
 )
 
 // peerPin is one row of the pin table. Its fields never change: a new table makes new rows, and carries an
@@ -161,6 +170,21 @@ func peerClient(transport *http.Transport) *http.Client {
 	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+// answeredTransport tells the trace that the transport returned the peer's answer: a body asked for after that is
+// net/http's look at a redirect, which CheckRedirect ends, and no repeat.
+type answeredTransport struct {
+	http.RoundTripper
+	trace *peerTrace
+}
+
+func (t answeredTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err == nil {
+		t.trace.returned.Store(true)
+	}
+	return resp, err
+}
+
 // newPeerTransport is one peer's transport: HTTP/1.1 only (the stack VM's TLS ends in workerd, which speaks
 // nothing else), no proxy, no compression, an idle pool kept below the server's keep-alive time
 // (-peer-idle-timeout), and dialPeer for every connection. target.spki is nil for attest mode.
@@ -174,6 +198,9 @@ func (s *server) newPeerTransport(target peerTarget) *http.Transport {
 		MaxIdleConns:        peerMaxIdlePerPeer,
 		MaxIdleConnsPerHost: peerMaxIdlePerPeer,
 		TLSNextProto:        make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		// Only for a request that asks (peerAskAboveBytes). An answer that comes before the 100 and closes the
+		// connection, as workerd's does when the lane did not read, keeps the body from being sent at all.
+		ExpectContinueTimeout: peerContinueTimeout,
 	}
 }
 
@@ -272,11 +299,16 @@ func (c *peerConn) Write(p []byte) (int, error) {
 
 // peerTiming is a peer request's member of its log line (X1's check on staging, design §6.3): connect_ms is the
 // new session's TCP and TLS time (absent on a pooled one), head_ms the time from the request's start to the first
-// byte of the peer's answer (absent when none came), reused whether the session came from the pool.
+// byte of the peer's answer (absent when none came), reused whether the session came from the pool. For a body that
+// was asked for first, continue_ms is the time to the peer's 100 (absent when none came), and continue_timeout says
+// that the body went out unasked because neither a 100 nor an answer had come within peerContinueTimeout.
 type peerTiming struct {
 	ConnectMS *int64 `json:"connect_ms,omitempty"`
 	HeadMS    *int64 `json:"head_ms,omitempty"`
 	Reused    bool   `json:"reused"`
+
+	ContinueMS      *int64 `json:"continue_ms,omitempty"`
+	ContinueTimeout bool   `json:"continue_timeout,omitempty"`
 }
 
 // peerTrace follows one peer request: each session net/http gave it, with that session's written count when it
@@ -285,6 +317,8 @@ type peerTiming struct {
 type peerTrace struct {
 	start   time.Time
 	silence *peerSilence
+	// returned: the transport gave the peer's answer back (answeredTransport).
+	returned atomic.Bool
 
 	mu     sync.Mutex
 	conns  []*peerConn
@@ -319,7 +353,31 @@ func (t *peerTrace) clientTrace() *httptrace.ClientTrace {
 			head := time.Since(t.start).Milliseconds()
 			t.timing.HeadMS = &head
 		},
+		// The first byte was the 100's: the answer's head is still to come (answered).
+		Got100Continue: func() {
+			t.silence.touch()
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.timing.ContinueMS, t.timing.HeadMS = t.timing.HeadMS, nil
+		},
 	}
+}
+
+// answered marks the head of an answer that came after a 100, whose first byte net/http reports no more.
+func (t *peerTrace) answered() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.timing.HeadMS == nil {
+		head := time.Since(t.start).Milliseconds()
+		t.timing.HeadMS = &head
+	}
+}
+
+// bodyStarted is the first read of a body that was asked for.
+func (t *peerTrace) bodyStarted() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.timing.ContinueTimeout = t.timing.ContinueMS == nil && t.timing.HeadMS == nil
 }
 
 // sent reports whether a byte of the request may have reached the peer: some session it got took a byte.
@@ -553,6 +611,12 @@ func (s *server) forwardPeer(rec *responseRecorder, r *http.Request, entry *requ
 		outReq.Header["User-Agent"] = []string{""}
 	}
 	outReq.Host = target.Host
+	ask := len(body) > peerAskAboveBytes
+	if ask {
+		// Egress's own, for this hop: outboundHeader took out what the entry may have sent, and the stack VM's lane reads
+		// no header by this name.
+		outReq.Header.Set("Expect", "100-continue")
+	}
 	var sent *sentBody
 	if len(body) == 0 {
 		outReq.Body = http.NoBody
@@ -560,12 +624,25 @@ func (s *server) forwardPeer(rec *responseRecorder, r *http.Request, entry *requ
 	} else if letGo != nil {
 		// As forward's: the body is let go once the peer has it and its head came back (sentBody).
 		sent = newSentBody(body, letGo)
+		if ask {
+			sent.started = trace.bodyStarted
+		}
 		sent.attach(outReq)
+		// As on an attested route: net/http sends a request again by itself when a pooled connection ends early, with an
+		// Idempotency-Key header also after bytes went out. The VM may have called the vendor by then, so only a request
+		// of which nothing went is sent on another connection; the rest is the follow-up's to ask about.
+		again := outReq.GetBody
+		outReq.GetBody = func() (io.ReadCloser, error) {
+			if trace.sent() && !trace.returned.Load() {
+				return nil, errPeerReplay
+			}
+			return again()
+		}
 		body = nil
 	}
 
 	rec.sent = true
-	resp, err := client.Do(outReq)
+	resp, err := (&http.Client{Transport: answeredTransport{client.Transport, trace}, CheckRedirect: client.CheckRedirect}).Do(outReq)
 	if sent != nil {
 		sent.responded()
 		sent = nil
@@ -599,6 +676,7 @@ func (s *server) forwardPeer(rec *responseRecorder, r *http.Request, entry *requ
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	trace.answered()
 
 	for _, name := range []string{egressHeader, ownAnswerHeader, peerSPKIHeader, peerSessionHeader} {
 		resp.Header.Del(name)

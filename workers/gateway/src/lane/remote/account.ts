@@ -13,6 +13,7 @@ import {
   LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER,
   LANE_ENTRY_READS_KEY_HELD_HEADER,
   LANE_ENTRY_READS_LIMIT_REASON_HEADER,
+  LANE_ENTRY_READS_RUNNING_HEADER,
   countResultOf,
   keyRevokedInputDtoOf,
   keyRevokedResultOf,
@@ -26,6 +27,7 @@ import {
 import { UNANSWERED_DISCONNECT_CLASSES } from "@gray/account";
 import type { AdmitInput, AdmitResult, CountInput, CountResult, RaiseInput, RaiseResult, Region, ReleaseInput, ReleaseResult, SettleInput, SettleResult, ShardAddress, ShardLocator, ShardRaiseRpc, ShardRpc } from "@gray/account";
 import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./client.ts";
+import { hearNarrowing, mayNarrow, type NarrowingHeard } from "./narrowing-word.ts";
 
 /**
  * Release detail keys added for CASE-05 per-key free-disconnect throttling. An older lane-bridge
@@ -67,8 +69,13 @@ function isPlainBadRequest(error: unknown): error is BridgeCallError {
 export class BridgeAdmitReads {
   #pool = false;
   #bucket = false;
-  #holdRaise = false;
+  #narrowing: NarrowingHeard | null = null;
   #billedPrefix: BilledPrefixMode = "off";
+  readonly #now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
 
   /** Whether the next admit may carry its pool. */
   get pool(): boolean {
@@ -80,9 +87,12 @@ export class BridgeAdmitReads {
     return this.#bucket;
   }
 
-  /** Whether the bridge serves `account.raise` and its operator turned narrowed holds on (`LANE_BRIDGE_READS_HOLD_RAISE_HEADER`). */
+  /**
+   * Whether the bridge serves `account.raise` and its operator turned narrowed holds on (`LANE_BRIDGE_READS_HOLD_RAISE_HEADER`).
+   * Unlike the other members it does not go by the last answer alone (narrowing-word.ts).
+   */
   get holdRaise(): boolean {
-    return this.#holdRaise;
+    return mayNarrow(this.#narrowing, this.#now());
   }
 
   /** How the bridge says to bound a prompt's input (`LANE_BRIDGE_BILLED_PREFIX_HEADER`): off unless it says `shadow` or `on`. */
@@ -94,7 +104,8 @@ export class BridgeAdmitReads {
   heard(headers: Headers): void {
     this.#pool = headers.get(LANE_BRIDGE_READS_ADMIT_POOL_HEADER) === "1";
     this.#bucket = headers.get(LANE_BRIDGE_READS_LIMIT_BUCKET_HEADER) === "1";
-    this.#holdRaise = headers.get(LANE_BRIDGE_READS_HOLD_RAISE_HEADER) === "1";
+    // An answer without the pool header, which the bridge sets on every one of its own, is an error page from before the bridge.
+    if (this.#pool) this.#narrowing = hearNarrowing(this.#narrowing, headers.get(LANE_BRIDGE_READS_HOLD_RAISE_HEADER) === "1", this.#now());
     const prefix = headers.get(LANE_BRIDGE_BILLED_PREFIX_HEADER);
     this.#billedPrefix = prefix === "on" || prefix === "shadow" ? prefix : "off";
   }
@@ -189,14 +200,14 @@ export class AccountShardRpc extends BridgeClient implements ShardRpc, ShardRais
    * rollback) is sent again without them, once, as `release` does with its newer detail keys: the bridge refused the
    * document before it called the shard, so no hold was made.
    *
-   * Every admit says this entry reads a `key_limit` refusal's `held` and a `key_rate_limit` refusal's `limit_reason`
-   * (lane-wire `LANE_ENTRY_READS_KEY_HELD_HEADER`, `LANE_ENTRY_READS_LIMIT_REASON_HEADER`), the entry's own values on the
-   * request it builds; a bridge of a build before them ignores the headers.
+   * Every admit says this entry reads a `key_limit` refusal's `held`, a `key_rate_limit` refusal's `limit_reason` and a
+   * `duplicate` refusal's `running` (lane-wire `LANE_ENTRY_READS_KEY_HELD_HEADER`, `LANE_ENTRY_READS_LIMIT_REASON_HEADER`,
+   * `LANE_ENTRY_READS_RUNNING_HEADER`), the entry's own values on the request it builds; a bridge of a build before them ignores the headers.
    */
   async admit(input: AdmitInput): Promise<AdmitResult> {
     const target = accountTarget(this.#address);
     const send = without(input, newerMembersOf(input).filter((member) => (member === "bucket" ? !this.#reads.bucket : !this.#reads.pool)));
-    const headers = { [LANE_ENTRY_READS_KEY_HELD_HEADER]: "1", [LANE_ENTRY_READS_LIMIT_REASON_HEADER]: "1" };
+    const headers = { [LANE_ENTRY_READS_KEY_HELD_HEADER]: "1", [LANE_ENTRY_READS_LIMIT_REASON_HEADER]: "1", [LANE_ENTRY_READS_RUNNING_HEADER]: "1" };
     const call = (document: AdmitInput, readUnrecognized: boolean) =>
       this.call("account.admit", bridgeCall("account.admit", target), admitInputDtoOf({ ...document, waitMs: this.#wait(document.waitMs) }), readUnrecognized ? { headers, readUnrecognizedKeysOn400: true } : { headers });
     if (newerMembersOf(send).length === 0) return admitResultOf(await call(send, false));
@@ -293,8 +304,8 @@ export function remoteShardLocator(options: BridgeClientOptions, answerMarginMs 
 }
 
 /**
- * How the entry narrows and raises holds (inference/hold-cover.ts `HoldRaiser`): on while the last bridge answer said so,
- * and off before any. A hold narrowed while it was on is raised whatever later answers say.
+ * How the entry narrows and raises holds (inference/hold-cover.ts `HoldRaiser`): on while the bridge's answers say so
+ * (narrowing-word.ts), and off before any. A hold narrowed while it was on is raised whatever later answers say.
  */
 export function remoteHoldRaiser(options: BridgeClientOptions, answerMarginMs: number, reads: BridgeAdmitReads): { readonly on: () => boolean; readonly locate: (address: ShardAddress) => ShardRaiseRpc } {
   return { on: () => reads.holdRaise, locate: (address) => new AccountShardRpc(options, address, answerMarginMs, reads) };

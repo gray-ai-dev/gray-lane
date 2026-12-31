@@ -10,12 +10,14 @@ import {
   bridgeResponseMaxBytes,
   BridgeWireError,
   LANE_BRIDGE_CALL_MS,
+  LANE_BRIDGE_TOOK_HEADER,
   encodeBridgeRequest,
   parseBridgeErrorCodeHeader,
   parseBridgeErrorFlagHeader,
   parseBridgeRequest,
   parseBridgeRequestIdHeader,
   parseBridgeResponse,
+  parseBridgeTookHeader,
   signBridgeRequest,
   type BridgeCall,
   type BridgeOp,
@@ -373,6 +375,8 @@ export interface BridgeClientOptions {
   readonly onOk?: (atMs: number) => void;
   /** Shown the headers of every answer the bridge sends (2xx or not), before its body is read (`BridgeAdmitReads`). */
   readonly onHeaders?: (headers: Headers) => void;
+  /** Told of a call for a hold or a permit that took LANE_BRIDGE_CALL_WARN_MS or more, answered or not. */
+  readonly onSlowCall?: (call: SlowBridgeCall) => void;
   /** Optional public request id (`x-request-id`) or getter attached to outbound bridge calls for trace correlation. */
   readonly requestId?: string | (() => string | undefined);
 }
@@ -386,6 +390,7 @@ interface BridgeBase {
   readonly timeoutMs: number;
   readonly onOk?: (atMs: number) => void;
   readonly onHeaders?: (headers: Headers) => void;
+  readonly onSlowCall?: (call: SlowBridgeCall) => void;
   readonly requestId?: string | (() => string | undefined);
 }
 
@@ -404,6 +409,7 @@ function normalize(options: BridgeClientOptions): BridgeBase {
     timeoutMs: options.timeoutMs ?? LANE_BRIDGE_CALL_MS,
     ...(options.onOk === undefined ? {} : { onOk: options.onOk }),
     ...(options.onHeaders === undefined ? {} : { onHeaders: options.onHeaders }),
+    ...(options.onSlowCall === undefined ? {} : { onSlowCall: options.onSlowCall }),
     ...(options.requestId === undefined ? {} : { requestId: options.requestId }),
   };
 }
@@ -411,6 +417,45 @@ function normalize(options: BridgeClientOptions): BridgeBase {
 function isLoopback(hostname: string): boolean {
   const host = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
   return host === "localhost" || host === "127.0.0.1" || host === "::1";
+}
+
+/** From here on a call a request waits for is told as slow: a third of a settlement's 3 s. */
+export const LANE_BRIDGE_CALL_WARN_MS = 1_000;
+
+/** The calls whose slowness is told: a request waits for them, for its hold or its permit. */
+export const tellsSlowBridgeCall = (op: BridgeOp): boolean => op.startsWith("account.") || op.startsWith("endpoint.");
+
+/**
+ * Where the time of one slow call went. `ownMs`: this process prepared the call, or was busy with other work so that its
+ * timers ran late. `took`: what the bridge said of its own time, undefined without an answer. What is left is the way
+ * there and back. `code` says how a call without a result ended.
+ */
+export interface SlowBridgeCall {
+  readonly requestId: string | undefined;
+  readonly op: BridgeOp;
+  readonly tookMs: number;
+  readonly ownMs: number;
+  readonly took: ReturnType<typeof parseBridgeTookHeader>;
+  readonly code: "bridge_transport" | "bridge_timeout" | "bridge_answer" | undefined;
+}
+
+const OWN_LATE_EVERY_MS = 100;
+
+/** How late this process's timers run from now on: the time it was busy with other work. The answer ends the watch. */
+function watchOwnLateness(now: () => number): () => number {
+  let lateMs = 0;
+  let due = now() + OWN_LATE_EVERY_MS;
+  const late = (): number => Math.max(0, now() - due);
+  const tick = (): void => {
+    lateMs += late();
+    due = now() + OWN_LATE_EVERY_MS;
+    timer = setTimeout(tick, OWN_LATE_EVERY_MS);
+  };
+  let timer = setTimeout(tick, OWN_LATE_EVERY_MS);
+  return () => {
+    clearTimeout(timer);
+    return lateMs + late();
+  };
 }
 
 /** A remote client over `options`; each subclass maps one gateway-local interface. */
@@ -448,6 +493,7 @@ export abstract class BridgeClient {
       readonly readStackReportDowngradesOn400?: boolean;
     } = {},
   ): Promise<BridgeResponseOf<O>> {
+    const startedAt = this.inner.now();
     const timeoutMs = options.timeoutMs ?? this.inner.timeoutMs;
     const parsed = parseBridgeRequest(op, request);
     const body = encodeBridgeRequest(op, parsed);
@@ -489,6 +535,10 @@ export abstract class BridgeClient {
       if (outer.aborted) onAbort();
       else outer.addEventListener("abort", onAbort, { once: true });
     }
+    let took: ReturnType<typeof parseBridgeTookHeader>;
+    let failed: SlowBridgeCall["code"];
+    const sentAt = this.inner.now();
+    const ownLateness = this.inner.onSlowCall !== undefined && tellsSlowBridgeCall(op) ? watchOwnLateness(this.inner.now) : null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -509,6 +559,7 @@ export abstract class BridgeClient {
         }),
         deadline,
       ]);
+      took = parseBridgeTookHeader(response.headers.get(LANE_BRIDGE_TOOK_HEADER));
       this.inner.onHeaders?.(response.headers);
       // A non-2xx body is never read (bridge-5): read the closed error-code header (if present),
       // cancel the body unread, and report status + bridgeCode so a bridge error stream is never buffered.
@@ -582,6 +633,7 @@ export abstract class BridgeClient {
       this.inner.onOk?.(this.inner.now());
       return answer;
     } catch (error) {
+      failed = error instanceof BridgeCallError ? error.code : error instanceof BridgeWireError ? "bridge_answer" : "bridge_transport";
       if (error instanceof BridgeCallError) throw error;
       // A 2xx answer that is not the op's document is a wire fault, not a transport one: this class
       // is "transport or timeout, never a schema problem" (above). Keeping the `BridgeWireError`
@@ -592,6 +644,11 @@ export abstract class BridgeClient {
     } finally {
       outer?.removeEventListener("abort", onAbort);
       if (timer !== null) clearTimeout(timer);
+      if (ownLateness !== null) {
+        const ownMs = sentAt - startedAt + ownLateness();
+        const tookMs = this.inner.now() - startedAt;
+        if (tookMs >= LANE_BRIDGE_CALL_WARN_MS) this.inner.onSlowCall?.({ requestId: propagatedRequestId, op, tookMs, ownMs, took, code: failed });
+      }
     }
   }
 }

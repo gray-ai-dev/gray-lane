@@ -25,6 +25,7 @@ import { type LimitSource, type SettleCode, readAnswer } from "../relay.ts";
 import { ToolCallNames } from "../sinks.ts";
 import { AnswerIds, TOOL_ID_CODES, ToolIdFailure, releasesAny, clientBytes as toolIdClientBytes, upstreamValue } from "../tool-ids.ts";
 import { UPSTREAM_BODY_CHUNK_BYTES } from "../upstream.ts";
+import { answerModel } from "./answer-model.ts";
 import { type AnswerRun, answerFailed, defect, errorAnswer, recordCharged, streamFailure } from "./answer.ts";
 import type { AnswerFailureCode } from "./errors.ts";
 import { cutByDeadline, providerRef } from "./attempt-pure.ts";
@@ -260,6 +261,7 @@ export function nativeAnswer(run: BufferedAnswerRun, a: Answering, attempt: Atte
     run.facts.toolCalls = calls.count;
     run.facts.toolNames = calls.names;
     run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
+    run.facts.responseModel = answerModel(upstream, payload);
     // The answer's checks, of the same request and projection as the verdict (its text whole when its structured
     // output is checked, `keepsAnswerText`), whatever follows: read once the answer went out, or as the attempt
     // ends without it (`checksLater`), never before the answer's end.
@@ -568,6 +570,7 @@ export async function translatedAnswer(run: BufferedAnswerRun, a: Answering, att
   run.facts.toolCalls = calls.count;
   run.facts.toolNames = calls.names;
   run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
+  run.facts.responseModel = answerModel(upstream, payload);
   // The answer's checks, of the same request and whole answer as the verdict, whatever follows. Read here, with the
   // verdict, not once the answer went out: the answer is read whole and made ready before any of it goes, and reading
   // them after its delivery would keep its parse alive while the client reads, which the answer's weight no longer
@@ -849,6 +852,7 @@ export async function codexAnswer(run: BufferedAnswerRun, a: Answering, attempt:
   run.facts.toolCalls = calls.count;
   run.facts.toolNames = calls.names;
   run.facts.responseReasoning = reasoningEvidence(upstream, payload).reported;
+  run.facts.responseModel = answerModel(upstream, payload);
   // The answer's checks, of the same request and whole answer as the verdict, whatever follows. Read here, with the
   // verdict, not once the answer went out: the answer is read whole and made ready before any of it goes, and reading
   // them after its delivery would keep its parse alive while the client reads, which the answer's weight no longer

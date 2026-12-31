@@ -17,7 +17,7 @@ import { LARGE_BODY_RETRY_AFTER_SECONDS } from "../lane/body-limits.ts";
 import { warnJsonBodyRejected } from "../lane/bridge-budgets.ts";
 import { laneRoutingParamsInBody, laneSafeLog } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
-import { entryBodyHash, entryBodyRefusal, entryStandardApi, readEntryBody, statedModel } from "../lane/standard-api.ts";
+import { entryBodyHash, entryBodyRefusal, entryStandardApi, keyReturnsResult, readEntryBody, statedModel } from "../lane/standard-api.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { mediaRouteOf, mediaSettings } from "../media.ts";
 import { imageEditInputMediaTermsOf, inputMediaTermsOf, pricedQuoteOf, unmeasuredPricedClip } from "../money.ts";
@@ -158,7 +158,7 @@ export async function serveRequest(run: ApiRunCore): Promise<Response> {
   // needs the entry's job store (an entry without one, a relay stack VM, serves none).
   if (!entryStandardApi(run.protocol) || (run.protocol === "open_ai_videos" && videoIo(run) === null)) return refuse(run, new ApiError(404, "unsupported_protocol"), "auth");
   // 0. A repeated video create answers with the job its key made, before its body is read (section 2.7).
-  if (run.protocol === "open_ai_videos" && run.clientKey) {
+  if (keyReturnsResult(run.protocol) && run.clientKey) {
     if (run.presence.gone) return refuse(run, new ApiError(499, "client_cancelled"), "auth");
     const replayed = await replayEntryVideo(run, snapshot, key, auth.stale);
     if (replayed !== null) return replayed;

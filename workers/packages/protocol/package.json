@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./chat-parameters": "./src/chat-parameters.ts",
     "./translate-runtime": "./src/translate/runtime.ts",
     "./reasoning-signal": "./src/reasoning-signal.ts",
     "./usage-refusal": "./src/usage-refusal.ts"

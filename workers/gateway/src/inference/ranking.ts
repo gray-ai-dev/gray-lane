@@ -19,7 +19,7 @@ import { laneSafeLog } from "../lane/hooks.ts";
 import { isolateDeclines, isolateSoftCapacity, resolveCongestionMode } from "../declines.ts";
 import { type RoutingFacts, asksFeedChecks, formulaRefusal, poolRefusedFacts, preferenceRefusedFacts, routingFactsOf, sessionFactsOf, sharesOf } from "../request-routing.ts";
 import { REST_EGRESS_REGION, recoveryRefusal, shardRestView } from "../rests.ts";
-import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, nitroHasUpgradeLead, noteEstimates, orderedOf, passesConstraints, presetBandAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, routePrice, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance } from "../routes.ts";
+import { type Route, type UtilityAsk, type UtilityRoutes, feedAvailable, feedUnavailableReason, nitroHasUpgradeLead, noteEstimates, orderedOf, passesConstraints, presetBandAsk, presetFloorAlone, rankKeyOf, rankUtility, rankedFeed, rankedWith, rankingBaseAge, relaxedAsk, floorHidesRefusal, prefersReasoning, provesReasoning, reasoningFirst, routePrice, unflooredAsk, routeProbeLeases, unselectedOf, utilityRoutesOf, withPriceOverflowGuidance } from "../routes.ts";
 import { candidatesOf, constraintSkips, utilityCandidates } from "../sinks.ts";
 import { type GatewaySnapshot, type KeyRecord, routeServes } from "../snapshot.ts";
 import { agentThinking, opencodeAgent } from "../traffic-evidence.ts";
@@ -190,7 +190,7 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   // A previous session can have been lost to a constraint, not to the client's preference.
   // Keep the full evidence for that explanation, but only a sized route can win affinity.
   const last = goesLast(run, a, sizedRoutes, rankedAt);
-  const providerLast = record !== null && last.has(record.endpointId) && sizedRoutes.some((r) => !last.has(r.record.endpointId));
+  const behind = (endpointId: string) => last.has(endpointId) && sizedRoutes.some((r) => !last.has(r.record.endpointId));
   // If a `:nitro` session temporarily pinned a standard route while accelerated supply was down or degraded,
   // upgrade back to accelerated supply only when a non-open, non-resting accelerated candidate passes all
   // preset/request constraints AND the `:nitro` closeness bounds (shared `nitroHasUpgradeLead`).
@@ -199,8 +199,16 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     record !== null &&
     !isNitroRouteTier(routeTierOf(sizedRoutes.find((r) => r.record.endpointId === record.endpointId)?.record ?? {})) &&
     nitroHasUpgradeLead(sizedRoutes, utilityRoutes, ask, rests, rankedAt, stream, run.rankRegionOf);
-  const prior = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined || providerLast || nitroUpgrade);
-  const route = prior?.passes && !sizedRoutes.some((r) => r.record.endpointId === record?.endpointId) ? { ...prior, passes: false } : prior;
+  const prior = record === null ? null : sessionRoute(run, snapshot, canonical.model, record, routes, utilityRoutes, ask, rests, rankedAt, sessionDeclined || behind(record.endpointId) || nitroUpgrade);
+  // Nor does a session stay on a route that did not prove the reasoning its request asks for while one that did can serve: its
+  // circuit closed, not resting, within the constraints and the price cap (the price guard has left its routes out already),
+  // and not one the request tries last.
+  const canServe = new Set(utilityRoutes.routes.filter((u) => !u.open && rests(u.key, rankedAt) === undefined && passesConstraints(u, ask, utilityRoutes)).map((u) => u.endpointId));
+  const proves = (r: Route) => provesReasoning(r.record, stream) && canServe.has(r.record.endpointId) && !behind(r.record.endpointId);
+  // A `:nitro` request asked for speed itself, so that stands before this preference, as the customer's own order does.
+  const wantsReasoning = !run.routing.nitro && prefersReasoning(canonical);
+  const sessionServes = sizedRoutes.some((r) => r.record.endpointId === record?.endpointId && (!wantsReasoning || provesReasoning(r.record, stream) || !sizedRoutes.some(proves)));
+  const route = prior?.passes && !sessionServes ? { ...prior, passes: false } : prior;
   const hitTarget = record !== null && route !== null && sessionRedraw(record, route, run.routing.routingParams.workload) === null ? record.endpointId : null;
   // The session's provider goes back in the session's place (cache affinity's before r17); the steering skips it when
   // a block holds its supplier off, and the session then re-draws for that.
@@ -264,7 +272,9 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
   run.routing.ranked = rankedWith(snapshot, rankedAt, feedAt);
   // The head the formula's unselected share moved first is named so (review r17-gateway-5 finding 34).
   const formulaOrder = orderedOf(ranking.result);
-  const order = { ...formulaOrder, order: putLast(formulaOrder.order, last), unselected: unselectedOf(ranking.utility, utilityRoutes) };
+  // The customer's own order and `:nitro` stand before Gray's preference for reasoning, and the routes tried last stay last before it.
+  const preferred = preference.ordered || run.routing.nitro ? formulaOrder.order : reasoningFirst(formulaOrder.order, canonical, (id) => sizedRoutes.find((r) => r.record.endpointId === id)?.record);
+  const order = { ...formulaOrder, order: putLast(preferred, last), unselected: unselectedOf(ranking.utility, utilityRoutes) };
   // The group the dispatches' points name (`rankingPoints`): lane inference tags `lane-<env>`, as apis.ts does, so
   // the `route_refusal` and `ranking_dispatch` points tell lane traffic apart.
   const routingRegion = run.lane !== null ? `lane-${cfg.deployEnv}` : REST_EGRESS_REGION;

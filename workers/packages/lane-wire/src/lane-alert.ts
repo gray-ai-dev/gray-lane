@@ -26,6 +26,8 @@ const word = z.string().regex(WORD, "a lower-case word");
 /** A length of video: a float on the wire (ints.ts). */
 const seconds = z.number().nonnegative();
 const opaqueId = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/, "an opaque id");
+/** One TDX register of a machine image: 48 bytes in hex. */
+const register = z.string().regex(/^[0-9a-f]{96}$/, "a TDX register");
 /** The account shard without its workspace; a region this contract does not know is sent as null. */
 const shardRegion = regionSchema.nullable();
 const shardPlace = { shard_region: shardRegion, shard_index: uintSchema.nullable() };
@@ -54,6 +56,16 @@ const ENTRY_ALERTS = [
    * bridge, and a reboot forgets it).
    */
   z.object({ event: z.literal("fides_evidence_put_failed"), endpoint_id: opaqueId, error: word }).strict(),
+  /**
+   * A c8s operator pins a worker image that nobody at Gray has compared with a signed release (lane-verify
+   * c8s/known-images.ts). It is accepted. Said once per image by each entry, with the image's published measurements.
+   */
+  z.object({ event: z.literal("attested_unknown_worker_image"), upstream_id: opaqueId, endpoint_id: opaqueId, mrtd: register, rtmr1: register, rtmr2: register }).strict(),
+  /**
+   * A c8s upstream's log or a node's policy journal has used `percent` (70, then 90) of a limit past which the verifier
+   * refuses it. Said once at each step by each entry.
+   */
+  z.object({ event: z.literal("attested_upstream_limit_near"), upstream_id: opaqueId, endpoint_id: opaqueId, limit: word, used: uintSchema, max: uintSchema, percent: uintSchema }).strict(),
 ] as const;
 
 const STACK_ALERTS = [

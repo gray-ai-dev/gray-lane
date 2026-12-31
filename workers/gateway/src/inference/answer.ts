@@ -24,6 +24,7 @@ import type { ParsedRequest } from "../parse.ts";
 import { type LimitSource, type Primed as PrimedStream, type SettleOutcome, type StreamEnd, type Uncommitted as StreamUncommitted, primeStream, relayStream } from "../relay.ts";
 import { type RequestOutcome, ToolCallNames } from "../sinks.ts";
 import { StreamIds, TOOL_ID_CODES } from "../tool-ids.ts";
+import { answerModel } from "./answer-model.ts";
 import { cutByDeadline } from "./attempt-pure.ts";
 import { type AnswerFailureCode, ownLimitError } from "./errors.ts";
 import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
@@ -37,7 +38,7 @@ import { binding, laneBindState, settledContinuationBounds } from "./zdr.ts";
 import { laneCodexRoute } from "./lane-attempt.ts";
 import { type StackPeerRun, stackCut } from "./stack-peer.ts";
 import { classifyContext, committedFailureEvidence, endAttempt, lateChecks, leftDetail, noteAgentRefusal, recordPastOutputLimit, settleAmbiguousForbiddens } from "./attempt.ts";
-import { answerLimitCut, endStream, errorFrameOf, failedBeforeBytes, heldLimitAlert, told, type StreamRun } from "./stream.ts";
+import { answerLimitCut, endStream, errorFrameOf, failedBeforeBytes, heldLimitAlert, streamUnread, told, type StreamRun } from "./stream.ts";
 import { continuationStoreTiming, releaseHold } from "./hold.ts";
 import { droppedNull, errorResponse, inspected, record } from "./record.ts";
 import { attemptIds, holdToolIds } from "./tool-call-ids.ts";
@@ -133,6 +134,7 @@ export function streamFailure(run: AnswerRun, a: Answering, attempt: Attempt, fa
     return { outcome: classified.outcome, error: classified.error, code: "upstream_error", upstreamMayStillWork: failure.upstreamMayStillWork };
   }
   if (failure.cutByDeadline === true) cutByDeadline(attempt);
+  if (failure.defect !== undefined) streamUnread(run, attempt.route, failure.defect, failure.received);
   return { outcome: bareOutcome(failure.class ?? "answer_defect", elapsed), error: new ApiError(502, failure.code satisfies AnswerFailureCode), code: failure.code, upstreamMayStillWork: failure.upstreamMayStillWork };
 }
 
@@ -351,7 +353,10 @@ export async function relay(run: AnswerRun, a: Answering, attempt: Attempt, resp
             if (reasoning.shown) run.facts.responseReasoning = true;
             if (run.traffic !== null) attempt.evidence?.observeEvents(events);
             for (const event of events) {
-              if (event.type === "native") answerEnd.observe(event.payload);
+              if (event.type === "native") {
+                answerEnd.observe(event.payload);
+                run.facts.responseModel ??= answerModel(a.protocol, event.payload);
+              }
               if (event.type === "tool_call_complete") calls.add(event.name);
               else if (event.type === "native") {
                 // A generated image in any candidate of a Gemini event, read where its usage is read.

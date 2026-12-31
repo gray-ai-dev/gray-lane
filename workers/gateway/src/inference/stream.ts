@@ -6,6 +6,7 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, publicCode, shapeOf } from "@gray/errors";
 import type { EvidenceServiceTier } from "@gray/ledger-keys";
+import type { StreamDefect } from "@gray/protocol";
 import { isNitroRouteTier } from "@gray/routing";
 import { routeTierOf } from "@gray/snapshot";
 import type { ClientStream } from "../client.ts";
@@ -162,6 +163,12 @@ export function answerLimitCut(run: StreamRun, route: Route, code: string, limit
   // `bodyPastOutputLimit`). A real answer of the cap that passes it means the bound is too small for that API's
   // answers (docs/limits.md section 6): a warning with what it read, so a bound to raise is seen.
   const line = { level: "warn", event: "answer_limit_cut", request_id: run.requestId, code, limit_bytes: limitBytes, bytes_received: received, endpoint: route.record.endpointId };
+  emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "warn" });
+}
+
+/** An attempt whose stream did not read before its first content: the frame's defect by name, never its text. */
+export function streamUnread(run: StreamRun, route: Route, defect: StreamDefect, received: number): void {
+  const line = { level: "warn", event: "upstream_stream_unread", request_id: run.requestId, reason: defect, bytes_received: received, endpoint: route.record.endpointId };
   emitStructuredLog(run.lane === null ? line : laneSafeLog(line), { stream: "warn" });
 }
 

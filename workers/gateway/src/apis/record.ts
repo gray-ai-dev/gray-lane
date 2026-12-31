@@ -128,6 +128,7 @@ export function record(
     toolNames: null,
     reasoningTokens: null,
     responseReasoning: null,
+    responseModel: null,
     isolateInFlight: run.isolateInFlight,
     heldBytes: run.heldBytes,
     trustMode: run.deps.gate.mode,

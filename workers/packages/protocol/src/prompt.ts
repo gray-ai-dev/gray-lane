@@ -6,6 +6,7 @@
  */
 import { sha256 } from "@noble/hashes/sha2.js";
 import { type Json, type JsonObject, asStr, compareUtf8, get, isArray, isObject, toJsonString } from "@gray/json";
+import { utf8Length } from "./text.ts";
 import type { Protocol } from "./types.ts";
 import { type Counting, type UnitMedia, scan, scanFields } from "./images.ts";
 import { anthropicBlockBreakpoint, geminiField } from "./request.ts";
@@ -167,8 +168,8 @@ export class PromptBlock {
     return kind !== "thinking" && kind !== "redacted_thinking" && !(kind === "text" && text === "");
   }
 
-  /** The bytes the unit is hashed and counted as: `[place, unit]`, compact, keys in order. */
-  serialized(): Uint8Array {
+  /** The text the unit is hashed and counted as, in pieces: `[place, unit]`, compact, keys in order. */
+  private pieces(): string[] {
     const out: string[] = ["["];
     writeUnit(out, this.place, "kept");
     out.push(",");
@@ -188,11 +189,18 @@ export class PromptBlock {
         break;
     }
     out.push("]");
-    return encoder.encode(out.join(""));
+    return out;
+  }
+
+  /** The unit's length in bytes as `digest` counts it, without hashing it. */
+  length(): number {
+    let length = 0;
+    for (const piece of this.pieces()) length += utf8Length(piece);
+    return length;
   }
 
   digest(): UnitDigest {
-    const bytes = this.serialized();
+    const bytes = encoder.encode(this.pieces().join(""));
     return { len: bytes.length, sha256: sha256(bytes) };
   }
 }

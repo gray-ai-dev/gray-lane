@@ -1,33 +1,25 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
-import type { StreamTimers } from "../client.ts";
 import type { JsonBodyRefusal, LargeBodyRefusal } from "./body-limits.ts";
+import type { LargeBodyBlock, LargeBodyWaitEnd } from "./large-body-line.ts";
 import { laneSafeLog } from "./hooks.ts";
+import type { SlowBridgeCall } from "./remote/client.ts";
 
 /** Warn threshold for bridge pre-work time before first upstream dial on a confidential lane request. */
 export const LANE_BRIDGE_PRE_WORK_WARN_MS = 2_000;
 
-/**
- * Sleeps for `ms` on the injected request timers when present (or platform `setTimeout`), waking early with `false` if
- * `signal` aborts. Shared by video-store and continuation retry loops so fake-clock tests stay deterministic.
- */
-export function pauseMs(timers: Pick<StreamTimers, "setTimeout" | "clearTimeout"> | undefined, ms: number, signal?: AbortSignal): Promise<boolean> {
-  if (signal?.aborted) return Promise.resolve(false);
-  if (ms <= 0) return Promise.resolve(true);
-  return new Promise<boolean>((resolve) => {
-    let handle: unknown = null;
-    const onAbort = (): void => {
-      if (handle !== null) {
-        if (timers !== undefined) timers.clearTimeout(handle);
-        else clearTimeout(handle as ReturnType<typeof setTimeout>);
-      }
-      resolve(false);
-    };
-    const done = (): void => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve(true);
-    };
-    if (signal !== undefined) signal.addEventListener("abort", onAbort, { once: true });
-    handle = timers !== undefined ? timers.setTimeout(done, ms) : setTimeout(done, ms);
+export { pauseMs } from "./pause.ts";
+
+/** One line for a slow call to the bridge that a request waited for (remote/client.ts `SlowBridgeCall`). */
+export function warnSlowBridgeCall(call: SlowBridgeCall): void {
+  emitLaneSafeWarn({
+    level: "warn",
+    event: "lane_bridge_call_slow",
+    ...(call.requestId === undefined ? {} : { request_id: call.requestId }),
+    bridge_op: call.op,
+    ...(call.code === undefined ? {} : { code: call.code }),
+    took_ms: Math.round(call.tookMs),
+    own_ms: Math.round(call.ownMs),
+    ...(call.took === undefined ? {} : { bridge_ms: call.took.bridgeMs, bridge_work_ms: call.took.workMs }),
   });
 }
 
@@ -52,6 +44,14 @@ export function warnLargeBodyConcurrencyRejected(retryAfterS: number, requestId?
     status: 503,
     retry_after_s: retryAfterS,
   });
+}
+
+/**
+ * One `large_body_waited` line for a large body that waited for its place (large-body-line.ts): how long, how it ended
+ * (`placed`, `timed_out`, `client_left`) and the limit it met when it came. A refusal after it has its own line too.
+ */
+export function noteLargeBodyWaited(requestId: string, end: LargeBodyWaitEnd, waitedMs: number, block: LargeBodyBlock): void {
+  emitLaneSafeWarn({ level: end === "placed" ? "info" : "warn", event: "large_body_waited", request_id: requestId, reason: block, wait_end: end, waited_ms: Math.round(waitedMs), stage: "body" });
 }
 
 /**

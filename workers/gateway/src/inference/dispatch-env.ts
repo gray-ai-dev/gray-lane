@@ -500,7 +500,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         const prevT = run.facts.translation;
         const prevCap = run.facts.translationCap;
         pool.activateForAttempt(run, built.state);
-        const over = await overRequestLimit(run, o, built.state.prepared, route);
+        const over = await overRequestLimit(run, o, built.state.prepared, route, answerDeadline);
         if (over) {
           run.facts.translation = prevT;
           run.facts.translationCap = prevCap;
@@ -508,7 +508,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         }
         return null;
       }
-      return (await overRequestLimit(run, o, prepared, route)) ? "request_body_limit" : null;
+      return (await overRequestLimit(run, o, prepared, route, answerDeadline)) ? "request_body_limit" : null;
     },
     // The confidential lane's relay policy runs after the route is chosen and before its permit (design v2 §C.5,
     // B7). A relay without an accepted policy is passed over, exactly like one whose scheduler has no account (F2

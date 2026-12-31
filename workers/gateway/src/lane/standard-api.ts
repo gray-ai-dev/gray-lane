@@ -538,3 +538,11 @@ export function applyGeminiCountModelRewrite(
 ) {
   return applyApiChanges(received, "gemini", { kind: "json" }, { ops: [op] });
 }
+
+/**
+ * Whether a repeat of a client's Idempotency-Key gets what its first request made: a video create answers with the job the
+ * key made (apis/video.ts `replayEntryVideo`). Every other API that takes the key, generation included, replays no answer.
+ */
+export function keyReturnsResult(protocol: Protocol): boolean {
+  return protocol === "open_ai_videos";
+}

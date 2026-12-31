@@ -98,6 +98,15 @@ import {
   signReleaseFreshnessDocument,
   type ReleaseFreshness,
 } from "./release-freshness.ts";
+import {
+  checkReleaseKeyGrant,
+  mergeReleaseListMemory,
+  releaseGrantMinimum,
+  type ReleaseGrantFacts,
+  type ReleaseGrantInput,
+  type ReleaseGrantRefusalCode,
+  type ReleaseListMemory,
+} from "./release-grant.ts";
 
 export const RELEASE_LIST_SCHEMA = "gray-lane-release-list/1";
 
@@ -1158,7 +1167,19 @@ export type ReleaseListRefusalCode =
   | "os_image_dev"
   | "expired"
   | "stale"
-  | "future";
+  | "future"
+  | ReleaseGrantRefusalCode
+  /** A list signed under a key grant counts only with a freshness document for its exact bytes. */
+  | "grant_needs_freshness"
+  /** The reader has accepted a newer list, or another one of the same second. */
+  | "list_older_than_seen";
+
+/** Codes that time or a missing document explains: the check could not be made, and nothing is shown to be false. */
+const UNCHECKED_LIST_CODES: ReadonlySet<string> = new Set<ReleaseListRefusalCode>(["grant_not_begun", "grant_ended", "grant_replaced", "grant_needs_freshness", "list_older_than_seen"]);
+
+export function isUncheckedReleaseList(code: string): boolean {
+  return UNCHECKED_LIST_CODES.has(code);
+}
 
 /** What made a verified list current (D137): its own `issued_at`, or a freshness document for its bytes. */
 export type ReleaseListCurrentBy = "issued_at" | "freshness";
@@ -1210,6 +1231,10 @@ export type VerifyReleaseListResult =
       readonly keyId: string;
       readonly signature: string;
       readonly signedBytes: Uint8Array;
+      /** The grant whose key signed the list, or null when the release key did. Never read from `key_id`. */
+      readonly grant: ReleaseGrantFacts | null;
+      /** What the reader now knows, to be kept for its next read (`remembered`). */
+      readonly memory: ReleaseListMemory;
     }
   | {
       readonly ok: false;
@@ -1265,6 +1290,18 @@ export interface ReleaseFreshnessInput {
 export interface VerifyReleaseListTextOptions extends VerifyReleaseListOptions {
   /** Without it a list is current for `maxAgeSeconds` after its `issued_at`, as before D137. */
   readonly freshness?: ReleaseFreshnessInput;
+  /**
+   * Take a list signed under a key grant (release-grant.ts). Only for the entry's own list, never for the list of the
+   * providers' machines. Without it such a list is refused as `bad_signature`.
+   */
+  readonly grants?: ReleaseGrantOptions;
+  /** What the reader kept of the newest list it accepted; an older one is refused. */
+  readonly remembered?: ReleaseListMemory | null;
+}
+
+export interface ReleaseGrantOptions {
+  /** The environment the reader knows it reads (`production`), or null. */
+  readonly environment: string | null;
 }
 
 /** The bytes a release list's signature covers: JCS of the document with `signature` removed. */
@@ -1352,16 +1389,22 @@ interface ReleaseListEnvelope {
   readonly keyId: string;
   readonly signature: string;
   readonly signedBytes: Uint8Array;
+  readonly grant: ReleaseGrantFacts | null;
+  readonly grantMinimum: bigint | null;
 }
+
+/** What a list signed under a key grant is checked against, when the reader takes grants. */
+type GrantContext = Pick<ReleaseGrantInput, "text" | "freshnessKey" | "environment" | "now" | "maxFuture" | "remembered">;
 
 type EnvelopeResult = { readonly ok: true; readonly envelope: ReleaseListEnvelope } | { readonly ok: false; readonly code: ReleaseListRefusalCode; readonly message: string };
 
 /**
  * The envelope's shape, the signature (a forged document is refused as `bad_signature` even if its
  * timestamps are also wrong), the list's rules and its horizon (D135). No clock: `verifyReleaseList`
- * adds the currency check, `signReleaseFreshness` its own.
+ * adds the currency check, `signReleaseFreshness` its own. With `grants`, a list the release key did not sign
+ * may be signed under a grant of it; that check does read the clock.
  */
-async function verifyReleaseListEnvelope(value: Json, publicKey: Uint8Array): Promise<EnvelopeResult> {
+async function verifyReleaseListEnvelope(value: Json, publicKey: Uint8Array, grants: GrantContext | null = null): Promise<EnvelopeResult> {
   if (!isObject(value)) return { ok: false, code: "malformed", message: "a signed release list is a JSON object" };
   const signatureValue = get(value, "signature");
   if (!isObject(signatureValue)) return { ok: false, code: "missing_signature", message: "the release list carries no signature object" };
@@ -1394,7 +1437,13 @@ async function verifyReleaseListEnvelope(value: Json, publicKey: Uint8Array): Pr
   const signatureBytes = lowerHexBytes(signatureHex);
   if (signatureBytes === null) return { ok: false, code: "bad_signature", message: "the signature is not hex" };
   const verified = await ed25519Verify(publicKey, signedBytes, signatureBytes);
-  if (!verified) return { ok: false, code: "bad_signature", message: "the signature does not verify over the canonical list bytes" };
+  let grant: ReleaseGrantFacts | null = null;
+  if (!verified) {
+    if (grants === null || get(value, "key_grant") === undefined) return { ok: false, code: "bad_signature", message: "the signature does not verify over the canonical list bytes" };
+    const granted = await checkReleaseKeyGrant({ ...grants, list: value, signedBytes, signature: signatureBytes, issuedAt, rootKey: publicKey });
+    if (!granted.ok) return granted;
+    grant = granted.grant;
+  }
   const expiresValue = get(value, "expires_at");
   const expiresAt = expiresValue === undefined ? null : issuedAtOf(expiresValue);
   if (expiresValue !== undefined && expiresAt === null) return { ok: false, code: "bad_expires_at", message: "expires_at is a non-negative integer of Unix seconds" };
@@ -1408,7 +1457,7 @@ async function verifyReleaseListEnvelope(value: Json, publicKey: Uint8Array): Pr
   // refused here too, not only at the signer and in `verifyAttestation`.
   const unmeasured = missingOsMeasurements(parsed.list);
   if (unmeasured !== null) return { ok: false, code: "missing_os_measurements", message: unmeasured };
-  return { ok: true, envelope: { list: parsed.list, issuedAt, expiresAt, keyId, signature: signatureHex, signedBytes } };
+  return { ok: true, envelope: { list: parsed.list, issuedAt, expiresAt, keyId, signature: signatureHex, signedBytes, grant, grantMinimum: releaseGrantMinimum(value) ?? null } };
 }
 
 /** D135: `expires_at` after `issued_at` and at most `RELEASE_LIST_MAX_HORIZON_SECONDS` after it; null when it holds. */
@@ -1423,7 +1472,7 @@ function horizonProblem(issuedAt: bigint, expiresAt: bigint | null): string | nu
 
 type CurrencyResult =
   | { readonly ok: true; readonly currentUntil: bigint; readonly currentBy: ReleaseListCurrentBy; readonly freshness: ReleaseFreshnessReport }
-  | { readonly ok: false; readonly code: "future" | "expired" | "stale" | "malformed"; readonly message: string; readonly staleness?: ReleaseListStaleness; readonly freshness?: ReleaseFreshnessReport };
+  | { readonly ok: false; readonly code: "future" | "expired" | "stale" | "malformed" | "grant_needs_freshness"; readonly message: string; readonly staleness?: ReleaseListStaleness; readonly freshness?: ReleaseFreshnessReport };
 
 const NO_FRESHNESS = (state: ReleaseFreshnessState, message: string | null = null): ReleaseFreshnessReport => ({ state, issuedAt: null, expiresAt: null, currentUntil: null, message });
 
@@ -1444,7 +1493,8 @@ const STALENESS: Readonly<Record<ReleaseFreshnessState, ReleaseListStaleness>> =
  * until the later of its own end, `issued_at + maxAge + 1` (a list exactly `maxAge` old still counts), and
  * a freshness document's end (release-freshness.ts `checkReleaseFreshness`), capped by `expires_at`; a
  * document counts only for a list that has `expires_at`. The returned `currentUntil` is the first second
- * it is no longer current.
+ * it is no longer current. A list signed under a key grant has no window of its own: it is current while a
+ * document counts, and not otherwise.
  */
 async function releaseListCurrency(
   envelope: ReleaseListEnvelope,
@@ -1476,6 +1526,13 @@ async function releaseListCurrency(
   }
   if (expiresAt !== null && now >= expiresAt) {
     return { ok: false, code: "expired", message: `the list expired at ${expiresAt} (now ${now}); a new list or an offline re-sign extends it`, staleness: "list_expired", freshness };
+  }
+  if (envelope.grant !== null) {
+    if (freshness.state !== "ok" || freshness.currentUntil === null) {
+      const why = freshness.message ?? "this reader pins no freshness key";
+      return { ok: false, code: "grant_needs_freshness", message: `the list is signed under a key grant and has no freshness document that counts: ${why}`, staleness: STALENESS[freshness.state], freshness };
+    }
+    return { ok: true, currentUntil: expiresAt !== null && expiresAt < freshness.currentUntil ? expiresAt : freshness.currentUntil, currentBy: "freshness", freshness };
   }
   const own = issuedAt + maxAge + 1n;
   const byFreshness = freshness.state === "ok" && freshness.currentUntil !== null && freshness.currentUntil > own;
@@ -1513,7 +1570,7 @@ export async function verifyReleaseListText(text: string, options: VerifyRelease
   } catch {
     return { ok: false, code: "malformed", message: "the release list is not JSON" };
   }
-  return verifyWithCurrency(value, releaseListSha256(text), options);
+  return verifyWithCurrency(value, text, options);
 }
 
 /**
@@ -1547,13 +1604,33 @@ function bounds(options: { readonly maxAgeSeconds?: bigint | number; readonly ma
   };
 }
 
-async function verifyWithCurrency(value: Json, listSha256: string | null, options: VerifyReleaseListTextOptions): Promise<VerifyReleaseListResult> {
-  const checked = await verifyReleaseListEnvelope(value, options.publicKey);
+async function verifyWithCurrency(value: Json, text: string | null, options: VerifyReleaseListTextOptions): Promise<VerifyReleaseListResult> {
+  const remembered = options.remembered ?? null;
+  let grants: GrantContext | null = null;
+  if (options.grants !== undefined && text !== null) {
+    const now = bigintSeconds(options.now);
+    const maxFuture = nonNegative(options.maxFutureSkewSeconds ?? RELEASE_LIST_DEFAULT_MAX_FUTURE_SECONDS);
+    if (now === null || maxFuture === null) return { ok: false, code: "malformed", message: "the verifier's now and skew are Unix seconds" };
+    grants = { text, freshnessKey: options.freshness?.publicKey ?? null, environment: options.grants.environment, now, maxFuture, remembered };
+  }
+  const checked = await verifyReleaseListEnvelope(value, options.publicKey, grants);
   if (!checked.ok) return checked;
+  const listSha256 = text === null ? null : releaseListSha256(text);
   const current = await releaseListCurrency(checked.envelope, listSha256, options);
   if (!current.ok) return current;
-  const { list, issuedAt, expiresAt, keyId, signature, signedBytes } = checked.envelope;
-  return { ok: true, list, issuedAt, expiresAt, currentUntil: current.currentUntil, currentBy: current.currentBy, freshness: current.freshness, keyId, signature, signedBytes };
+  const { list, issuedAt, expiresAt, keyId, signature, signedBytes, grant, grantMinimum } = checked.envelope;
+  const older = olderThanSeen(issuedAt, listSha256, remembered);
+  if (older !== null) return { ok: false, code: "list_older_than_seen", message: older };
+  const memory = mergeReleaseListMemory(remembered, { issuedAt, listSha256, grantNumber: grant?.number ?? null, grantSha256: grant?.sha256 ?? null, grantMinimum });
+  return { ok: true, list, issuedAt, expiresAt, currentUntil: current.currentUntil, currentBy: current.currentBy, freshness: current.freshness, keyId, signature, signedBytes, grant, memory };
+}
+
+/** Why a list is not the newest the reader has seen, or null. Two lists of one second cannot both be the newest. */
+function olderThanSeen(issuedAt: bigint, listSha256: string | null, remembered: ReleaseListMemory | null): string | null {
+  if (remembered === null || remembered.issuedAt === null || listSha256 === null) return null;
+  if (issuedAt < remembered.issuedAt) return `the list is of ${issuedAt}; one of ${remembered.issuedAt} was accepted before`;
+  if (issuedAt === remembered.issuedAt && listSha256 !== remembered.listSha256) return `another list of the same second, ${issuedAt}, was accepted before`;
+  return null;
 }
 
 /** One release list read from text: the signed envelope when it is one, the legacy unsigned shape otherwise. */
@@ -1569,6 +1646,10 @@ export interface ReadReleaseListResult {
   readonly currentBy: ReleaseListCurrentBy | null;
   readonly freshness: ReleaseFreshnessReport | null;
   readonly keyId: string | null;
+  /** The grant whose key signed the list; null when the release key did, or nobody. */
+  readonly grant: ReleaseGrantFacts | null;
+  /** To be kept for the next read (`remembered`); null for a legacy unsigned list. */
+  readonly memory: ReleaseListMemory | null;
 }
 
 export type ReadReleaseListRefusalCode = ReleaseListRefusalCode | "missing_key";
@@ -1582,6 +1663,9 @@ export interface ReadReleaseListOptions {
   readonly maxFutureSkewSeconds?: bigint | number;
   /** D137: the freshness role for a signed list (`verifyReleaseListText`). */
   readonly freshness?: ReleaseFreshnessInput;
+  /** As in `VerifyReleaseListTextOptions`. */
+  readonly grants?: ReleaseGrantOptions;
+  readonly remembered?: ReleaseListMemory | null;
   /**
    * Refuse the unsigned legacy shape. The relay SDK sets this: every list it reads is a signed
    * envelope. A customer CLI may leave it false to read an older list, but a document that carries
@@ -1615,11 +1699,13 @@ export async function readReleaseListText(
     if (options.publicKey === undefined) {
       return { ok: false, code: "missing_key", message: "the release list is signed; pass Gray's release-signing public key to verify it" };
     }
-    const verified = await verifyWithCurrency(value, releaseListSha256(text), {
+    const verified = await verifyWithCurrency(value, text, {
       publicKey: options.publicKey,
       now: options.now,
       ...bounds(options),
       ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
+      ...(options.grants === undefined ? {} : { grants: options.grants }),
+      ...(options.remembered === undefined ? {} : { remembered: options.remembered }),
     });
     if (!verified.ok) return verified;
     return {
@@ -1632,6 +1718,8 @@ export async function readReleaseListText(
       currentBy: verified.currentBy,
       freshness: verified.freshness,
       keyId: verified.keyId,
+      grant: verified.grant,
+      memory: verified.memory,
     };
   }
   if (options.requireSignature === true) {
@@ -1639,7 +1727,7 @@ export async function readReleaseListText(
   }
   const parsed = parseReleaseList(value);
   if (!parsed.ok) return { ok: false, code: "malformed", message: parsed.problems.map((problem) => `${problem.path}: ${problem.message}`).join("; ") };
-  return { ok: true, list: parsed.list, signed: false, issuedAt: null, expiresAt: null, currentUntil: null, currentBy: null, freshness: null, keyId: null };
+  return { ok: true, list: parsed.list, signed: false, issuedAt: null, expiresAt: null, currentUntil: null, currentBy: null, freshness: null, keyId: null, grant: null, memory: null };
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1652,6 +1740,8 @@ export type ReleaseFreshnessRefusal =
   | "list_unbounded"
   | "list_expired"
   | "list_regressed"
+  /** Another list of the same second as the newest one the signer has vouched for. */
+  | "list_equivocated"
   | "key_mismatch"
   | "key_is_release_key"
   | "bad_validity"
@@ -1675,6 +1765,10 @@ export interface SignReleaseFreshnessOptions {
   readonly maxFutureSkewSeconds?: bigint | number;
   /** The document published beside the list now, if any: a list older than the one it names is a rollback. */
   readonly publishedText?: string | null;
+  /** Vouch for a list signed under a key grant too; only for the entry's own list. */
+  readonly grants?: ReleaseGrantOptions;
+  /** The signer's floor: what it kept of the lists it has vouched for. Nothing below it is vouched for. */
+  readonly remembered?: ReleaseListMemory | null;
 }
 
 export type SignReleaseFreshnessResult =
@@ -1691,6 +1785,8 @@ export type SignReleaseFreshnessResult =
       readonly published: ReleaseFreshness | null;
       /** Why the published document was not read, when there was one and it did not verify. */
       readonly publishedProblem: string | null;
+      /** The floor to keep once the document is published. */
+      readonly memory: ReleaseListMemory;
     }
   | { readonly ok: false; readonly code: ReleaseFreshnessRefusal; readonly message: string };
 
@@ -1726,7 +1822,9 @@ export async function signReleaseFreshness(listText: string, options: SignReleas
   } catch {
     return { ok: false, code: "list_invalid", message: "the list is not JSON" };
   }
-  const checked = await verifyReleaseListEnvelope(value, options.releasePublicKey);
+  const remembered = options.remembered ?? null;
+  const grants = options.grants === undefined ? null : { text: listText, freshnessKey: options.freshnessPublicKey, environment: options.grants.environment, now, maxFuture, remembered };
+  const checked = await verifyReleaseListEnvelope(value, options.releasePublicKey, grants);
   if (!checked.ok) return { ok: false, code: "list_invalid", message: `${checked.code}: ${checked.message}` };
   const { issuedAt: listIssuedAt, expiresAt: listExpiresAt } = checked.envelope;
   if (listIssuedAt > now + maxFuture) return { ok: false, code: "list_invalid", message: `the list's issued_at ${listIssuedAt} is more than ${maxFuture} s after now ${now}` };
@@ -1747,6 +1845,10 @@ export async function signReleaseFreshness(listText: string, options: SignReleas
     };
   }
   const listSha256 = releaseListSha256(listText);
+  const older = olderThanSeen(listIssuedAt, listSha256, remembered);
+  if (older !== null) return { ok: false, code: listIssuedAt === remembered?.issuedAt ? "list_equivocated" : "list_regressed", message: older };
+  const { grant, grantMinimum } = checked.envelope;
+  const memory = mergeReleaseListMemory(remembered, { issuedAt: listIssuedAt, listSha256, grantNumber: grant?.number ?? null, grantSha256: grant?.sha256 ?? null, grantMinimum });
   const issuedAt = now;
   const expiresAt = now + validity < listExpiresAt ? now + validity : listExpiresAt;
   let signed: { readonly text: string };
@@ -1764,7 +1866,7 @@ export async function signReleaseFreshness(listText: string, options: SignReleas
   } catch (error) {
     return { ok: false, code: "bad_input", message: error instanceof Error ? error.message : String(error) };
   }
-  return { ok: true, text: signed.text, listSha256, listIssuedAt, listExpiresAt, issuedAt, expiresAt, published, publishedProblem };
+  return { ok: true, text: signed.text, listSha256, listIssuedAt, listExpiresAt, issuedAt, expiresAt, published, publishedProblem, memory };
 }
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {

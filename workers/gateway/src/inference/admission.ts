@@ -28,11 +28,12 @@ import { shardRestView } from "../rests.ts";
 import { PRICE_OVERFLOW_SKIP, type Priced, type PriceGuardContext, type Route, type UtilityAsk, allowsCapacityCrossBandFallback, capable, cheaperLiveProtocolsForPriceOverflow, filterByOfficialReferenceAnchor, filterByPriceOverflow, healthyPriceAnchors, minAnchorWorkloadCostByMeter, priceOverflowApiPaths, priceOverflowUnavailableError, priceRoutes, pricingRefusalError, presetBandAsk, rankKeyOf, relaxedAsk, routeCostsByEndpoint, screenConstraints, selectCapacityFallbackBand, utilityRoutesOf } from "../routes.ts";
 import type { GatewaySnapshot, KeyRecord, RouteRecord } from "../snapshot.ts";
 import { conversationSource } from "../conversation-source.ts";
+import { heavyTurn } from "./heavy-step.ts";
 import { hexDigest, provesImageOutput } from "./attempt-pure.ts";
 import { type CapacityBandSaturated, type DispatchRun, dispatchAndRelay, stoppedResult } from "./dispatch.ts";
 import { geminiCapRequired, stackCapRequired } from "./errors.ts";
 import { admissionTiming, releaseDetail, releaseHold, releasingHold, timing } from "./hold.ts";
-import { prefixPlan } from "./billed-prefix.ts";
+import { prefixPlan, readsPrefixes } from "./billed-prefix.ts";
 import { type CoverSizing, narrowedCover, byPrefix } from "./hold-cover.ts";
 import { poolRefused, poolUnavailable } from "./pool-unavailable.ts";
 import { inspected, noteCapacityFallback, noteRelaxable, rateCount, refuse, unserved } from "./record.ts";
@@ -495,6 +496,7 @@ export async function admitPlanned(
   // it untouched across stepped cross-band fallback passes so stepping into a dearer band never marks an unpinned
   // request as pinned (2026-12-23 anti-griefing).
   if (fallbackPass === null) run.routing.ignoreSingleSupplier = eligible.ignoreSingleSupplier;
+  if (fallbackPass === null && !(await heavyTurn(run, "tools"))) return final(refuse(run, new ApiError(499, "client_cancelled"), "trust_request"));
   const untrusted = fallbackPass !== null ? null : trustRequest(run, parsed, canonical);
   if (untrusted !== null) return untrusted;
   const held = await holdAndAdmit(run, { snapshot, key, parsed, canonical, candidates, billed, bodyRead, ...keys, ...priced }, fallbackPass?.admitAttemptFloor ?? 0);
@@ -892,7 +894,8 @@ async function pricedRoutes(
   const protocol = run.protocol;
   // Pricing: what the request can be billed at, by the body the upstream executes.
   run.admitting.admission = "pricing";
-  const units = upstreamPromptUnits(run, parsed, canonical);
+  if (!(await heavyTurn(run, "price"))) return final(refuse(run, new ApiError(499, "client_cancelled"), "pricing"));
+  const units = upstreamPromptUnits(run, parsed, canonical, readsPrefixes(run));
   const upstreamProto = run.facts.translation !== null ? run.facts.translation.upstream : protocol;
   const compacts = units?.compacts() ?? requestCompacts(upstreamProto, run.facts.translation !== null ? run.facts.translation.body : parsed.value);
   const features =
