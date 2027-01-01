@@ -23,8 +23,11 @@ import { BRIDGE_READ_HOLD_MS, LIST_REREAD_MS, verifyEntryReport, type PeerVerifi
  * of section 8.1) is tried again ENTRY_REFUSED_MS later, or LIST_REREAD_MS later when only the list missed its release,
  * and logged as `lane_entry_refused`.
  *
+ * A run attests the entries that are due at the same time and pushes the table as soon as one is pinned: an entry that
+ * does not answer holds back no other one.
+ *
  * A run's calls and the timers that bound them belong to the fetch that started the run: once that fetch's context
- * ends, neither settles (D116 (c), the entry side's #402). So no run is waited on past its current step's bound: the
+ * ends, neither settles (D116 (c), the entry side's #402). So no run is waited on past the bounds of its open steps: the
  * next fetch whose clock finds it past that bound lets it go (`lane_entry_link_lapsed`) and starts a run of its own, as
  * the entry's registry lets a job go (`peer-client.ts` `maintain`). A run let go changes nothing more when it ends.
  * Before this, one call that never settled held the link until the lane restarted (production 2026-11-06: the entry
@@ -155,11 +158,15 @@ export interface EntryLinkSummary {
   readonly rows: readonly EntryLinkRow[];
 }
 
-/** A run of the link: its work and the clock by which its current step has ended or is let go. */
+/** A run of the link: its work, and for each open step (one for each entry it attests, and LINK_STEP) the clock by which it has ended. */
 interface Run {
   done: Promise<void>;
-  until: number;
+  readonly steps: Map<string, number>;
 }
+/** The step that is no entry's: a call for peerlink's table. No entry has an empty name. */
+const LINK_STEP = "";
+/** The clock by which every open step of `run` has ended; a run past it is let go. */
+const untilOf = (run: Run): number => Math.max(...run.steps.values());
 
 export class EntryLink {
   readonly #deps: EntryLinkDeps;
@@ -170,8 +177,8 @@ export class EntryLink {
   #signedAt = Number.NEGATIVE_INFINITY;
   #work: Run | null = null;
   #dirty = false;
-  /** For `/healthz`: the entry a run attests now, each entry's last failure code, peerlink's last table, the runs let go. */
-  #attesting: string | null = null;
+  /** For `/healthz`: the entries a run attests now, each entry's last failure code, peerlink's last table, the runs let go. */
+  readonly #attesting = new Set<string>();
   readonly #lastError = new Map<string, string>();
   #peerlink: { readonly at: number; readonly rows: ReadonlyMap<string, PeerlinkRow> } | null = null;
   #lapsed = 0;
@@ -194,7 +201,7 @@ export class EntryLink {
       const pin = this.#pins.get(entry);
       const rest = this.#restUntil.get(entry);
       const resting = rest !== undefined && now < rest.until;
-      const state = this.#attesting === entry ? "attesting" : pin !== undefined && now < pin.notAfterMs ? "pinned" : resting ? (rest.refused ? "refused" : "resting") : "waiting";
+      const state = this.#attesting.has(entry) ? "attesting" : pin !== undefined && now < pin.notAfterMs ? "pinned" : resting ? (rest.refused ? "refused" : "resting") : "waiting";
       const lastError = this.#lastError.get(entry);
       const peerlink = this.#peerlink?.rows.get(entry);
       return {
@@ -210,27 +217,27 @@ export class EntryLink {
       entries: rows.length,
       pinned: [...this.#pins.values()].filter((pin) => now < pin.notAfterMs).length,
       refused,
-      link: { state: this.#work !== null && now < this.#work.until ? "running" : "idle", lapsed: this.#lapsed, last_run_ms: this.#lastRunMs, peerlink_read_ms: this.#peerlink?.at ?? null },
+      link: { state: this.#work !== null && now < untilOf(this.#work) ? "running" : "idle", lapsed: this.#lapsed, last_run_ms: this.#lastRunMs, peerlink_read_ms: this.#peerlink?.at ?? null },
       rows,
     };
   }
 
   /**
    * Everything due, one run at a time: attest each entry with no current pin, then push pins and fresh attaches. A run
-   * past its current step's bound by this caller's clock is let go and a new one starts in this caller's fetch (the
+   * past the bounds of its open steps by this caller's clock is let go and a new one starts in this caller's fetch (the
    * header says why); the one let go stops at its next step, and everything it owed is due again (the table is pushed).
    */
   maintain(): Promise<void> {
     const now = this.#deps.clock();
     const running = this.#work;
-    if (running !== null && now < running.until) return running.done;
+    if (running !== null && now < untilOf(running)) return running.done;
     if (running !== null) {
       this.#lapsed += 1;
       this.#dirty = true;
-      this.#deps.log({ level: "warn", event: "lane_entry_link_lapsed", entry: this.#attesting, held_ms: now - running.until });
-      this.#attesting = null;
+      this.#deps.log({ level: "warn", event: "lane_entry_link_lapsed", entries: [...this.#attesting], held_ms: now - untilOf(running) });
+      this.#attesting.clear();
     }
-    const run: Run = { done: Promise.resolve(), until: now + ENTRY_CALL_HOLD_MS };
+    const run: Run = { done: Promise.resolve(), steps: new Map([[LINK_STEP, now + ENTRY_CALL_HOLD_MS]]) };
     this.#work = run;
     run.done = this.#run(run)
       .catch(() => {
@@ -239,7 +246,7 @@ export class EntryLink {
       .finally(() => {
         if (this.#work !== run) return;
         this.#work = null;
-        this.#attesting = null;
+        this.#attesting.clear();
         this.#lastRunMs = this.#deps.clock();
       });
     return run.done;
@@ -250,9 +257,9 @@ export class EntryLink {
     return this.#work === run;
   }
 
-  /** The next step of `run` starts now and may hold it `holdMs`. */
-  #step(run: Run, holdMs: number): void {
-    run.until = this.#deps.clock() + holdMs;
+  /** The next step of `run` for `of` (an entry, or LINK_STEP) starts now and may hold it `holdMs`. */
+  #step(run: Run, of: string, holdMs: number): void {
+    run.steps.set(of, this.#deps.clock() + holdMs);
   }
 
   async #run(run: Run): Promise<void> {
@@ -294,13 +301,27 @@ export class EntryLink {
         }
       }
     }
-    for (const entry of wanted) {
+    const due = [...wanted].filter((entry) => {
       const pin = this.#pins.get(entry);
-      if (pin !== undefined && pin.notAfterMs - (now - pin.attestedMs < ENTRY_RENEW_GAP_MS ? ENTRY_RENEW_LAST_MS : ENTRY_RENEW_MS) > now) continue;
+      if (pin !== undefined && pin.notAfterMs - (now - pin.attestedMs < ENTRY_RENEW_GAP_MS ? ENTRY_RENEW_LAST_MS : ENTRY_RENEW_MS) > now) return false;
       const rest = this.#restUntil.get(entry);
-      if (rest !== undefined && now < rest.until) continue;
-      await this.#attest(run, entry);
+      return rest === undefined || now >= rest.until;
+    });
+    // All at once, and the table goes out whenever one is done: an entry that does not answer must not keep the VM from
+    // the others.
+    const open = new Map(due.map((entry) => [entry, this.#attest(run, entry).then(() => entry)]));
+    while (open.size > 0) {
+      const entry = await Promise.race(open.values());
       if (!this.#current(run)) return;
+      open.delete(entry);
+      this.#attesting.delete(entry);
+      run.steps.delete(entry);
+      // What follows is the link's own: the push, its signatures first.
+      this.#step(run, LINK_STEP, ENTRY_CALL_HOLD_MS);
+      if (open.size > 0 && this.#dirty) {
+        await this.#push(run);
+        if (!this.#current(run)) return;
+      }
     }
     // Lapsed pins leave peerlink's table: peerlink must not dial an entry whose attestation has run out.
     for (const [entry, pin] of this.#pins) {
@@ -318,34 +339,31 @@ export class EntryLink {
     const nonce = (this.#deps.nonce ?? (() => bytesToLowerHex(crypto.getRandomValues(new Uint8Array(32)))))();
     let report: Json;
     let spki: string | null;
-    this.#attesting = entry;
+    this.#attesting.add(entry);
     try {
       // The attestation takes the same path as the sessions will (section 8.4).
       const addr = this.#deps.entryAddrs?.().get(entry);
       const query = addr === undefined ? `nonce=${nonce}` : `nonce=${nonce}&addr=${encodeURIComponent(addr)}`;
-      this.#step(run, ENTRY_CALL_HOLD_MS);
+      this.#step(run, entry, ENTRY_CALL_HOLD_MS);
       const { bridgeSigner, relayId } = this.#deps;
       const proof = bridgeSigner === undefined ? null : await signAttestProof(bridgeSigner, { relay: relayId, entry, nonce, issued_ms: clock() });
       const answer = await this.#call(new Request(`${VM_PEERLINK_ORIGIN}/attest/${entry}/v1/aci/attestation?${query}`, { method: "GET", headers: proof === null ? {} : { [PEER_ATTEST_HEADER]: proof } }), ENTRY_ATTESTATION_MAX_BYTES);
       if (!this.#current(run)) return;
       spki = answer.headers.get("x-gray-peer-spki");
       if (answer.status !== 200 || spki === null || !isSpkiHex(spki)) {
-        this.#attesting = null;
         this.#rest(entry, false, `status_${answer.status}`);
         return;
       }
       report = parseSerde(await answer.text());
     } catch {
       if (this.#current(run)) {
-        this.#attesting = null;
         this.#rest(entry, false, "entry_attest_failed");
       }
       return;
     }
-    this.#step(run, ENTRY_VERIFY_HOLD_MS);
+    this.#step(run, entry, ENTRY_VERIFY_HOLD_MS);
     const verdict = await verifyEntryReport(report, nonce, this.#deps.verifier, clock, { spkiSha256: spki, host: entry });
     if (!this.#current(run)) return;
-    this.#attesting = null;
     if (!verdict.ok) {
       const refused = verdict.code === "peer_hello_refused";
       this.#rest(entry, refused, verdict.listMiss === true ? "peer_hello_list_miss" : verdict.code, refused && verdict.listMiss === true ? LIST_REREAD_MS : undefined);
@@ -359,8 +377,22 @@ export class EntryLink {
     log({ level: "info", event: "lane_entry_pinned", entry, keyset_digest: verdict.entry, not_after_ms: verdict.notAfterMs });
   }
 
-  /** Step 3: the whole table with fresh attaches, so peerlink always holds attaches the entry still takes. */
+  /**
+   * Step 3: the whole table with fresh attaches, so peerlink always holds attaches the entry still takes. Other entries are
+   * attested meanwhile: what changes once the table is being made marks it dirty again, and so does a push that failed.
+   */
   async #push(run: Run): Promise<void> {
+    this.#dirty = false;
+    let taken = false;
+    try {
+      taken = await this.#pushTable(run);
+    } finally {
+      if (!taken) this.#dirty = true;
+    }
+  }
+
+  /** Whether peerlink took the table. */
+  async #pushTable(run: Run): Promise<boolean> {
     const { clock, relayId, keysetDigest, signer, bridgeSigner } = this.#deps;
     const keyset = channelKeyset(keysetDigest);
     const issued = clock();
@@ -384,17 +416,17 @@ export class EntryLink {
       const addr = addrs.get(entry);
       entries.push({ entry, spki_sha256: pin.spkiSha256, not_after: Math.floor(pin.notAfterMs / 1000), attach, ...(addr === undefined ? {} : { addr }) });
     }
-    if (!this.#current(run)) return;
-    this.#step(run, ENTRY_CALL_HOLD_MS);
+    if (!this.#current(run)) return false;
+    this.#step(run, LINK_STEP, ENTRY_CALL_HOLD_MS);
     const answer = await this.#call(new Request(`${VM_PEERLINK_ORIGIN}/v1/entries`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ relay: relayId, keyset, entries }) }));
     // A push let go that is answered after all changes nothing here: the table stays dirty and the next run pushes it.
-    if (!this.#current(run)) return;
+    if (!this.#current(run)) return false;
     if (answer.status !== 204 && answer.status !== 200) {
       this.#deps.log({ level: "error", event: "lane_entry_push_refused", status: answer.status });
-      return;
+      return false;
     }
     this.#signedAt = issued;
-    this.#dirty = false;
+    return true;
   }
 
   /**
@@ -403,7 +435,7 @@ export class EntryLink {
    */
   async #readPeerlink(run: Run): Promise<readonly string[]> {
     try {
-      this.#step(run, ENTRY_CALL_HOLD_MS);
+      this.#step(run, LINK_STEP, ENTRY_CALL_HOLD_MS);
       const answer = await this.#call(new Request(`${VM_PEERLINK_ORIGIN}/v1/entries`, { method: "GET" }));
       if (!this.#current(run) || answer.status !== 200) return [];
       const body = parseSerde(await answer.text()) as { readonly entries?: unknown };
