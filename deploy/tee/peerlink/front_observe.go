@@ -95,15 +95,20 @@ type observed struct {
 // observe joins one client's connection to workerd at `to` until both have ended, and counts how the client ended it
 // unless too many are observed already.
 func observe(client *net.TCPConn, to string, counts *frontCounts) {
-	counts.connections.Add(1)
-	counts.open.Add(1)
-	defer counts.open.Add(-1)
 	conn, err := net.DialTimeout("tcp", to, frontDialTimeout)
 	if err != nil {
+		counts.connections.Add(1)
 		reset(client)
 		return
 	}
-	lane := conn.(*net.TCPConn)
+	observeJoin(client, conn.(*net.TCPConn), counts)
+}
+
+// observeJoin is observe with workerd's side connected.
+func observeJoin(client, lane *net.TCPConn, counts *frontCounts) {
+	counts.connections.Add(1)
+	counts.open.Add(1)
+	defer counts.open.Add(-1)
 	if counts.observed.Add(1) > frontObservedMost {
 		counts.observed.Add(-1)
 		counts.unobserved.Add(1)

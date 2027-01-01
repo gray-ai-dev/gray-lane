@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net"
@@ -88,6 +89,9 @@ func run(cfg config, logger *slog.Logger) error {
 // runFront serves the front until a stop signal. The entrypoint sends one only after workerd exited, so a drain's
 // answers reach their clients through it.
 func runFront(cfg config, logger *slog.Logger) error {
+	if len(cfg.sets) != 0 {
+		return runFrontSets(cfg, logger)
+	}
 	l, err := net.Listen("tcp", listenAddr(cfg.listen))
 	if err != nil {
 		return err
@@ -109,6 +113,30 @@ func runFront(cfg config, logger *slog.Logger) error {
 		counts.logEvery(frontCountsEvery, logger, over)
 	}()
 	err = serveFront(l, func(client *net.TCPConn) { observe(client, cfg.to, counts) }, logger)
+	close(over)
+	<-logged
+	return err
+}
+
+// runFrontSets serves the front before several entries until a stop signal (front_sets.go).
+func runFrontSets(cfg config, logger *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	// The first signal lets the connections there are end; a second ends the process.
+	context.AfterFunc(ctx, stop)
+	logger.Info(peerlinkListeningEvent, slog.String("role", cfg.role), slog.String("listen", cfg.listen), slog.Int("sets", len(cfg.sets)))
+	open := func() (net.Listener, error) { return net.Listen("tcp", listenAddr(cfg.listen)) }
+	sets := newFrontSets(cfg.sets, logger)
+	if !cfg.observe {
+		return sets.run(ctx, open, frontJoin)
+	}
+	counts := &frontCounts{}
+	over, logged := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(logged)
+		counts.logEvery(frontCountsEvery, logger, over)
+	}()
+	err := sets.run(ctx, open, func(client, lane *net.TCPConn) { observeJoin(client, lane, counts) })
 	close(over)
 	<-logged
 	return err

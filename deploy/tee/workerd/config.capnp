@@ -92,6 +92,8 @@ __REPLICA_SERVICES__    # Nothing is reachable through this service: `allow` def
           ( name = "TEE_TYPE", text = "__TEE_TYPE__" ),
           ( name = "KEYSET_SUBJECT", text = "__KEYSET_SUBJECT__" ),
           ( name = "KEYSET_NOT_AFTER", text = "__KEYSET_NOT_AFTER__" ),
+          # When the container rendered this, before it ordered its certificate: workerd started again keeps both.
+          ( name = "LANE_BOOTED_AT_MS", text = "__LANE_BOOTED_AT_MS__" ),
           ( name = "TLS_SPKI_SHA256", text = "__TLS_SPKI_SHA256__" ),
           ( name = "TLS_DOMAIN", text = "__TLS_DOMAIN__" ),__REPLICA_BINDINGS__
 __EXTRA_TLS_BINDINGS__          ( name = "GUEST_AGENT_URL", text = "__GUEST_AGENT_URL__" ),

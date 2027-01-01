@@ -23,6 +23,8 @@ const (
 	peerlinkHTTPServerErrorEvent   = "peerlink_http_server_error"
 	peerlinkFrontAcceptEvent       = "peerlink_front_accept"
 	peerlinkFrontCountsEvent       = "peerlink_front_counts"
+	peerlinkFrontSetEvent          = "peerlink_front_set"
+	peerlinkFrontListenEvent       = "peerlink_front_listen"
 
 	peerlinkErrorLogMaxBytes = 256
 	peerlinkErrorLogBurst    = 10

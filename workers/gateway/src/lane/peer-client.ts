@@ -257,6 +257,8 @@ export interface PeerSummary {
   readonly down: number;
   /** The refused and down peers by their closed code, for lane-watch's `lane_peer_refused`. */
   readonly codes: Readonly<Record<string, number>>;
+  /** The earliest `not_after` (Unix seconds) of the keysets its pinned peers attested, for lane-watch's `lane_keys_expiring`; null without one. */
+  readonly keyset_not_after: number | null;
 }
 
 /**
@@ -513,13 +515,16 @@ export class PeerRegistry implements LanePeerRegistry {
     let pinned = 0;
     let refused = 0;
     let down = 0;
+    let keysetNotAfter = Infinity;
     for (const peer of this.#peers.values()) {
-      if (peer.usable(now)) pinned += 1;
-      else if (peer.status === "refused") refused += 1;
+      if (peer.usable(now)) {
+        pinned += 1;
+        keysetNotAfter = Math.min(keysetNotAfter, peer.pin?.keysetNotAfter ?? Infinity);
+      } else if (peer.status === "refused") refused += 1;
       else if (peer.status === "down") down += 1;
       if ((peer.status === "refused" || peer.status === "down") && peer.code !== null) codes[peer.code] = (codes[peer.code] ?? 0) + 1;
     }
-    return { peers: this.#peers.size, pinned, unverified: this.#peers.size - pinned - refused - down, refused, down, codes };
+    return { peers: this.#peers.size, pinned, unverified: this.#peers.size - pinned - refused - down, refused, down, codes, keyset_not_after: keysetNotAfter === Infinity ? null : keysetNotAfter };
   }
 
   /**
@@ -923,6 +928,7 @@ export class PeerRegistry implements LanePeerRegistry {
       digest: v.keysetDigest.slice("sha256:".length),
       spkiSha256: spki,
       notAfterMs,
+      keysetNotAfter: Number(v.keyset.not_after),
       composeHash: v.composeHash,
       osImageHash: v.osImageHash,
       relayImage: facts.phase === "sealed" ? facts.image.image : "",

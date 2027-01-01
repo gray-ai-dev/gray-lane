@@ -53,7 +53,11 @@ func front(client *net.TCPConn, to string) {
 		reset(client)
 		return
 	}
-	lane := conn.(*net.TCPConn)
+	frontJoin(client, conn.(*net.TCPConn))
+}
+
+// frontJoin is front with workerd's side connected.
+func frontJoin(client, lane *net.TCPConn) {
 	up := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(lane, client)

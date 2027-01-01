@@ -567,9 +567,15 @@ func execute(cfg config, d deps) error {
 }
 
 // obtainFrom loads or creates this CA's account and orders one certificate for key. Once the client
-// exists, an error carries the client's details (detailsOf).
+// exists, an error carries the client's details (detailsOf). The entries of one machine share the state
+// directory: one of them at a time reads and registers the account (lockAccount), and they order at once.
 func obtainFrom(ca caEndpoint, cfg config, key crypto.Signer, newClient clientFactory, logf func(string, ...any)) (leaf *x509.Certificate, certPEM []byte, err error) {
 	dir := filepath.Join(cfg.StateDir, accountsDirName, ca.Host)
+	unlock, err := lockAccount(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
 	accountKey, accountURI, err := readAccount(dir)
 	if err != nil {
 		return nil, nil, err
@@ -633,6 +639,7 @@ func obtainFrom(ca caEndpoint, cfg config, key crypto.Signer, newClient clientFa
 	// Logged before ordering: if the order fails (for example because the CAA record does not name
 	// this account yet), the operator still has the value the record must carry.
 	logf("gray-acme: account_uri=%s", uri)
+	unlock()
 
 	certPEM, err = client.Obtain(cfg.names(), key)
 	if err != nil {

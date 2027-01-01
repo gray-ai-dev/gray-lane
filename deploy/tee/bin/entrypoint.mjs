@@ -696,6 +696,33 @@ export function apiForwardFragments(api) {
   return { API_BINDINGS: lines.join("\n"), API_SERVICES: `${services.join("\n")}\n\n` };
 }
 
+/** How many entries one machine holds at most. */
+export const ENTRY_SETS_MAX = 3;
+
+/**
+ * Which of a machine's entries this is, or null on a machine with one. All three settings are literals of the measured
+ * compose, the same in each of the machine's entries but for the offset: LANE_ENTRY_SETS, how many entries a machine
+ * holds; LANE_REPLICA_STRIDE, how many machines there are; LANE_REPLICA_OFFSET, this entry's place times the stride. The
+ * machine's own number (LANE_REPLICA, from the encrypted env) is at most the stride, so no two entries of any two machines
+ * are the same replica. `index` is this entry's.
+ */
+export function entrySet(env, stack) {
+  const sets = env.LANE_ENTRY_SETS ?? "";
+  const stride = env.LANE_REPLICA_STRIDE ?? "";
+  const offset = env.LANE_REPLICA_OFFSET ?? "";
+  if (sets === "" && stride === "" && offset === "") return null;
+  if (stack !== null) fail("LANE_ENTRY_SETS, LANE_REPLICA_STRIDE and LANE_REPLICA_OFFSET are an entry's settings, never set in the relay-stack layout");
+  if (sets === "" || stride === "" || offset === "") fail("LANE_ENTRY_SETS, LANE_REPLICA_STRIDE and LANE_REPLICA_OFFSET are set together or not at all");
+  if (!/^[1-9]$/.test(sets) || Number(sets) < 2 || Number(sets) > ENTRY_SETS_MAX) fail(`LANE_ENTRY_SETS is the entries of one machine, 2 to ${ENTRY_SETS_MAX}`);
+  if (!/^[1-9]$/.test(stride)) fail("LANE_REPLICA_STRIDE is the number of machines, 1 to 9");
+  if (!/^(0|[1-9][0-9]?)$/.test(offset) || Number(offset) % Number(stride) !== 0 || Number(offset) >= Number(sets) * Number(stride)) {
+    fail("LANE_REPLICA_OFFSET is this entry's place on its machine (from 0) times LANE_REPLICA_STRIDE");
+  }
+  const machine = env.LANE_REPLICA ?? "";
+  if (!/^[1-9]$/.test(machine) || Number(machine) > Number(stride)) fail("LANE_REPLICA is this machine's number, from 1 to LANE_REPLICA_STRIDE, on a machine with several entries");
+  return { sets: Number(sets), index: Number(machine) + Number(offset) };
+}
+
 /**
  * docs/design/entry-replicas.md ER2, EI3, EI4: this boot's replica name, or null for a single entry. The pattern
  * (TLS_REPLICA_DOMAIN_PATTERN) is a literal of the measured compose and holds `{n}` exactly once; the index
@@ -704,10 +731,14 @@ export function apiForwardFragments(api) {
  * (TLS_DOMAIN) it stands beside, and renders a DNS name that is not the shared name. The relay-stack layout carries
  * neither: a stack VM is never an entry and has no public name. app-compose.mjs's gate holds the measured compose to
  * the same pattern rules; this is the boot's own check.
+ *
+ * On a machine with several entries the instance's index is the machine's, and each entry adds its own measured offset
+ * (`entrySet`): machine 1 of two with two entries holds replicas 1 and 3, machine 2 holds 2 and 4.
  */
 export function replicaLayout(env, stack) {
   const pattern = env.TLS_REPLICA_DOMAIN_PATTERN ?? "";
-  const index = env.LANE_REPLICA ?? "";
+  const set = entrySet(env, stack);
+  const index = set === null ? (env.LANE_REPLICA ?? "") : String(set.index);
   if (stack !== null && (pattern !== "" || index !== "")) {
     fail("TLS_REPLICA_DOMAIN_PATTERN and LANE_REPLICA are an entry's settings, never set in the relay-stack layout: a stack VM has no public name (relay-outbound-only §3.9)");
   }
@@ -720,7 +751,7 @@ export function replicaLayout(env, stack) {
   const domain = pattern.replace(REPLICA_PLACEHOLDER, index);
   if (!DNS_NAME.test(domain)) fail("TLS_REPLICA_DOMAIN_PATTERN does not render a lower-case DNS name for this replica's index");
   if (domain === shared) fail("TLS_REPLICA_DOMAIN_PATTERN renders TLS_DOMAIN for this replica's index: a replica's name is a name of its own");
-  return { index, domain };
+  return set === null ? { index, domain } : { index, domain, sets: set.sets };
 }
 
 /**
@@ -738,6 +769,9 @@ export function replicaFragments(replica, stopSocket = null) {
     "          # docs/design/entry-replicas.md ER9 as revised: the index the replica reads its role by (entry.role) and",
     "          # /healthz names; not measured, as the name it renders is not.",
     `          ( name = "LANE_REPLICA", text = "${replica.index}" ),`,
+    ...(replica.sets === undefined
+      ? []
+      : ["          # How many entries share this machine (LANE_ENTRY_SETS): what one machine may do in all is divided by it.", `          ( name = "LANE_ENTRY_SETS", text = "${replica.sets}" ),`]),
     "          # ER9 as revised: this process's stop socket, which the Worker calls once its role says stopping.",
     '          ( name = "ENTRY_STOP", service = "entry-stop" ),',
   ];
@@ -1582,6 +1616,8 @@ export const ACME_NAMES_MAX = 32;
 export const ACME_DNS01_CALL_MS = 30_000;
 export const ACME_DNS01_PROPAGATION_WAIT_MS = 120_000;
 export const ACME_CA_ORDER_OVERHEAD_MS = 90_000;
+/** On a machine with several entries: how long gray-acme waits, at each CA, for another entry's run to be done with the account (acme/account_lock.go `accountLockWait`). */
+export const ACME_ACCOUNT_WAIT_MS = 120_000;
 export const ACME_DEFAULT_CA_COUNT = 2;
 export const ACME_RUN_GRACE_MS = 30_000;
 export const ACME_KILL_GRACE_MS = 5_000;
@@ -1597,15 +1633,16 @@ export function acmeCaCount(env) {
 
 /**
  * Outer deadline for one gray-acme run, strictly greater than the sum of inner per-name DNS-01 present/cleanup calls,
- * propagation wait, and per-CA validation overhead across all configured CAs.
+ * propagation wait, and per-CA validation overhead across all configured CAs; with `shared`, the machine's other entries
+ * use the same account, and the wait for it at each CA is in it too.
  */
-export function acmeRunTimeoutMs(nameCount, caCount = ACME_DEFAULT_CA_COUNT, dns01 = true) {
+export function acmeRunTimeoutMs(nameCount, caCount = ACME_DEFAULT_CA_COUNT, dns01 = true, shared = false) {
   const names = Math.max(1, Math.trunc(nameCount));
   const cas = Math.max(1, Math.trunc(caCount));
   const perCaInnerMs = dns01
     ? ACME_DNS01_PROPAGATION_WAIT_MS + (2 * names * ACME_DNS01_CALL_MS) + ACME_CA_ORDER_OVERHEAD_MS
     : ACME_CA_ORDER_OVERHEAD_MS + 60_000;
-  return cas * perCaInnerMs + ACME_RUN_GRACE_MS;
+  return cas * (perCaInnerMs + (shared ? ACME_ACCOUNT_WAIT_MS : 0)) + ACME_RUN_GRACE_MS;
 }
 /** A bridge error code as the wire spells it (`@gray/lane-wire` error codes: lower-case words and underscores). */
 const BRIDGE_ERROR_CODE = /^[a-z0-9_]{1,64}$/;
@@ -2382,6 +2419,7 @@ export async function main({
     TEE_TYPE: fromEnvironment(env, "TEE_TYPE", "tdx"),
     KEYSET_SUBJECT: `dstack:app-id:${appId}`,
     KEYSET_NOT_AFTER: keysetNotAfter,
+    LANE_BOOTED_AT_MS: String(Math.floor(wallNow())),
     TLS_DOMAIN: fromEnvironment(env, "TLS_DOMAIN", ""),
     GUEST_AGENT_URL: fromEnvironment(env, "GUEST_AGENT_URL", "http://guest-agent"),
     GUEST_AGENT_TIMEOUT_MS: fromEnvironment(env, "GUEST_AGENT_TIMEOUT_MS", "5000"),
@@ -2514,7 +2552,7 @@ export async function main({
         log(`lane: multi-SAN entry: ordering ${dnsNames.join(", ")} by dns-01 through the bridge (unix:${socketPath})`);
       }
     }
-    const timeoutMs = acmeTimeoutMs ?? acmeRunTimeoutMs(dnsNames.length, caCount, dns01 !== null);
+    const timeoutMs = acmeTimeoutMs ?? acmeRunTimeoutMs(dnsNames.length, caCount, dns01 !== null, replica?.sets !== undefined);
     try {
       return await runAcme(spawnAcme, acme, acmeEnvironment(env, listenAddress, dns01), error, { timeoutMs, killGraceMs: acmeKillGraceMs });
     } catch (thrown) {

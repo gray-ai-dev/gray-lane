@@ -98,6 +98,8 @@ export interface PeerPin {
   readonly digest: string;
   readonly spkiSha256: string;
   readonly notAfterMs: number;
+  /** The attested keyset's own `not_after` (Unix seconds): the pin above is renewed before it, never past it. */
+  readonly keysetNotAfter: number;
   readonly composeHash: string;
   readonly osImageHash: string;
   readonly relayImage: string;

@@ -221,6 +221,8 @@ export interface LaneIdentity {
   readonly keysetSubject: string | null;
   /** The keyset's `not_after`, a u64 of Unix seconds (§3.1); `KEYSET_NOT_AFTER`, or the year 2100. */
   readonly keysetNotAfter: bigint;
+  /** When the container began this boot and ordered its certificate (`LANE_BOOTED_AT_MS`); null where no entrypoint said it. */
+  readonly bootedAtMs: number | null;
   /**
    * The TLS entry the keyset publishes: the SPKI of the certificate the client shakes hands with.
    * Required — the lane has no no-TLS mode (`workers/lane-m0/src/config.ts` VG-07), and a keyset
@@ -394,6 +396,7 @@ export function readLaneIdentity(env: Readonly<Record<string, unknown>>, deploye
   const guestAgentUrl = textBinding(env, "GUEST_AGENT_URL", problems) ?? "http://guest-agent";
   const guestAgentTimeoutMs = intBinding(env, "GUEST_AGENT_TIMEOUT_MS", 5000, 100, 60_000, problems);
   const keysetNotAfterText = textBinding(env, "KEYSET_NOT_AFTER", problems);
+  const bootedAt = textBinding(env, "LANE_BOOTED_AT_MS", problems);
   const spkiSha256 = textBinding(env, "TLS_SPKI_SHA256", problems);
   const tlsDomain = textBinding(env, "TLS_DOMAIN", problems);
   const replicaDomain = textBinding(env, "TLS_REPLICA_DOMAIN", problems);
@@ -486,6 +489,7 @@ export function readLaneIdentity(env: Readonly<Record<string, unknown>>, deploye
       provenance: { repo_url: repoUrl ?? null, repo_commit: repoCommit ?? null, image_digest: imageDigest ?? null, image_provenance: null },
       keysetSubject: keysetSubject ?? null,
       keysetNotAfter,
+      bootedAtMs: bootedAt !== undefined && /^[1-9][0-9]{12}$/.test(bootedAt) ? Number(bootedAt) : null,
       tls: { spkiSha256: spkiSha256 as string, domain: tlsDomain ?? null, replicaDomain: replicaDomain ?? null, extraDomains },
     },
     problems,
@@ -2206,6 +2210,11 @@ async function health(
     {
       status: "ok",
       tee_type: identity.teeType,
+      // When this boot's attested keys end (Unix seconds): no client and no peer trusts them after it (gray-lane-watch warns).
+      keyset_not_after: Number(state.keyset.keyset.not_after),
+      // When the container began this boot (Unix seconds): its certificate and TLS key are as old, also after workerd alone
+      // was started again (gray-lane-watch tells of an old boot).
+      booted_at: Math.floor((identity.bootedAtMs ?? state.bridgeLiveness.bootedAtMs) / 1000),
       receipt_key_id: state.receiptKeyId,
       receipts: state.receipts.size,
       // docs/design/persisted-receipts.md section 5: the persisted copies' counters since boot (gray-lane-watch reads them).
