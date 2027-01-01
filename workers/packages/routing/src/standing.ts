@@ -3,9 +3,8 @@
 // weights its draw uses (utility.ts `prepare`, `band`), shared with the server (standing.rs) through the `utility`
 // area's vectors. Wire shapes in snake_case: the console passes them on as the API carries them.
 
-import { tauOf } from "./policy.ts";
-import { band, bandCongestionOf, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, effectiveWorkloadForRoute, exploreCandidates, explorePool, failureMultiplier, judged, meterGroups, prepare, routePreferenceOf, TPS_FLOOR, TTFT_FLOOR_MS, unselectedChance, weightBelow } from "./utility.ts";
-import type { Band, Check, Facts, Scored } from "./utility.ts";
+import { band, bandCongestionOf, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, effectiveWorkloadForRoute, exploreCandidates, explorePool, failureMultiplier, judged, meterGroups, prepare, routePreferenceOf, tauOf, TPS_FLOOR, TTFT_FLOOR_MS, unselectedChance, weightBelow } from "./utility-core.ts";
+import type { Band, Check, Facts, Scored } from "./utility-core.ts";
 import { isNitroRouteTier, NITRO_MIN_FAILURE_KAPPA, TRANSLATION_PENALTY_LN_U } from "./utility-types.ts";
 import type { Constraint as RoutingRequirementName, EstimateState, MetricSource, Preset, RoutePrice, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute, Workload } from "./utility-types.ts";
 
@@ -96,15 +95,35 @@ export interface PresetStanding extends Omit<StandingResult, "state"> {
 /** The presets in the order the reads list them. */
 export const STANDING_PRESETS: readonly Preset[] = ["standard", "interactive", "autonomous", "flex"];
 
+/** Normal draw vs guarded exploration first-choice probability split per scored candidate index. */
+export interface FirstChoiceShareParts {
+  readonly draw: number;
+  readonly explore: number;
+  readonly total: number;
+}
+
 /**
- * Exact closed-form first-choice probabilities within one meter group's band, matching `orderGroup`:
- * each base-window route `wIdx` is the pick with probability `wWeight / (the base window's total)`. If exploration has
- * eligible routes against `scored[wIdx].facts.cost`, `chance` of that is split across the operator-weighted pool. The rest
- * goes to the head as drawn: `wIdx` itself, or a congestion spillover route, which leads with its own weight's probability
- * whichever base route is the pick (a draw without replacement keeps the two independent).
+ * Exact closed-form first-choice probabilities split into `draw` (base window + congestion spillover) and `explore`
+ * (guarded outside-band exploration), matching `orderGroup`.
  */
-function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], policy: RoutingPolicy, pastFloor: readonly number[], clientProtocol?: string): Map<number, number> {
-  const shares = new Map<number, number>();
+export function groupFirstChoiceShareParts(
+  groupBand: Band,
+  scored: readonly Scored[],
+  policy: RoutingPolicy,
+  pastFloor: readonly number[],
+  clientProtocol?: string,
+): Map<number, FirstChoiceShareParts> {
+  const parts = new Map<number, { draw: number; explore: number }>();
+  const addDraw = (idx: number, p: number) => {
+    const cur = parts.get(idx) ?? { draw: 0, explore: 0 };
+    cur.draw += p;
+    parts.set(idx, cur);
+  };
+  const addExplore = (idx: number, p: number) => {
+    const cur = parts.get(idx) ?? { draw: 0, explore: 0 };
+    cur.explore += p;
+    parts.set(idx, cur);
+  };
   const totalW = bandTotal(groupBand);
   const share = policy.unselectedShare;
   const exploreOutside = explorePool(groupBand, pastFloor, scored, clientProtocol);
@@ -112,8 +131,8 @@ function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], poli
   const base = spilled.length === 0 ? groupBand.window : groupBand.window.filter(([i]) => groupBand.spillover?.includes(i) !== true);
   const baseTotal = spilled.length === 0 ? totalW : base.reduce((sum, [, weight]) => sum + weight, 0);
   const keep = (wIdx: number, p: number) => {
-    shares.set(wIdx, (shares.get(wIdx) ?? 0) + (spilled.length === 0 ? p : p * (baseTotal / totalW)));
-    for (const [i, weight] of spilled) shares.set(i, (shares.get(i) ?? 0) + p * (weight / totalW));
+    addDraw(wIdx, spilled.length === 0 ? p : p * (baseTotal / totalW));
+    for (const [i, weight] of spilled) addDraw(i, p * (weight / totalW));
   };
   for (const [wIdx, wWeight] of base) {
     const pInW = wWeight / baseTotal;
@@ -124,12 +143,28 @@ function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], poli
       let poolTotal = 0;
       for (const [, weight] of pool) poolTotal += weight;
       for (const [oIdx, oWeight] of pool) {
-        shares.set(oIdx, (shares.get(oIdx) ?? 0) + pInW * chance * (oWeight / poolTotal));
+        addExplore(oIdx, pInW * chance * (oWeight / poolTotal));
       }
     } else {
       keep(wIdx, pInW);
     }
   }
+  const out = new Map<number, FirstChoiceShareParts>();
+  for (const [idx, v] of parts) out.set(idx, { draw: v.draw, explore: v.explore, total: v.draw + v.explore });
+  return out;
+}
+
+/**
+ * Exact closed-form first-choice probabilities within one meter group's band, matching `orderGroup`:
+ * each base-window route `wIdx` is the pick with probability `wWeight / (the base window's total)`. If exploration has
+ * eligible routes against `scored[wIdx].facts.cost`, `chance` of that is split across the operator-weighted pool. The rest
+ * goes to the head as drawn: `wIdx` itself, or a congestion spillover route, which leads with its own weight's probability
+ * whichever base route is the pick (a draw without replacement keeps the two independent).
+ */
+function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], policy: RoutingPolicy, pastFloor: readonly number[], clientProtocol?: string): Map<number, number> {
+  const parts = groupFirstChoiceShareParts(groupBand, scored, policy, pastFloor, clientProtocol);
+  const shares = new Map<number, number>();
+  for (const [idx, v] of parts) shares.set(idx, v.total);
   return shares;
 }
 
@@ -240,7 +275,7 @@ function tokenStickerParts(price: Extract<RoutePrice, { readonly meter: "tokens"
 }
 
 /** Leader in `groupBand.window` achieving the highest `lnU` (first in canonical order on an exact tie). */
-function bestInWindow(groupBand: Band, scored: readonly Scored[]): number {
+export function bestInWindow(groupBand: Band, scored: readonly Scored[]): number {
   let bestIdx = -1;
   let bestLnU = -Infinity;
   for (const [i] of groupBand.window) {
@@ -266,7 +301,7 @@ function bestInWindow(groupBand: Band, scored: readonly Scored[]): number {
  * - `preference` captures `route_preference` log-weight differences and mixed-protocol translation penalty.
  * Every bucket sums exactly to `best.lnU - own.lnU`.
  */
-function decomposeScoreGap(own: Scored, best: Scored, input: UtilityInput, penalizeTranslated: boolean): ScoreGapBreakdown {
+export function decomposeScoreGap(own: Scored, best: Scored, input: UtilityInput, penalizeTranslated: boolean): ScoreGapBreakdown {
   const params = input.params;
   const kappa = input.policy.failureCostKappa;
   const nitroTokenGen = input.nitro === true && input.generative && !own.facts.unit;
@@ -356,7 +391,7 @@ function decomposeScoreGap(own: Scored, best: Scored, input: UtilityInput, penal
 }
 
 /** Material positive causal score drivers for a route standing behind the draw band, ordered largest deficit first. */
-function scoreDriversOf(groupBand: Band, subjectIndex: number, scored: readonly Scored[], input: UtilityInput): readonly ScoreDriver[] | null {
+export function scoreDriversOf(groupBand: Band, subjectIndex: number, scored: readonly Scored[], input: UtilityInput): readonly ScoreDriver[] | null {
   const bestIdx = bestInWindow(groupBand, scored);
   if (bestIdx < 0) return null;
   const own = scored[subjectIndex]!;

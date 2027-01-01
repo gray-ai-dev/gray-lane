@@ -1,3 +1,4 @@
+import { requestFailedCause } from "./failed-cause.ts";
 import type { AttemptTtftMs, RequestTtftMs } from "@gray/perf-metrics";
 import { identify, withDeclared } from "@gray/client-apps";
 import { RELAY_ERROR_STATUS_CODE, VIA_ENTRY_HEADER, canonicalRouteAttemptCode, type RouteAttemptCode } from "@gray/lane-wire";
@@ -1390,8 +1391,10 @@ export async function emitRecord(o: {
   } catch (error) {
     log("metric_write_failed", record.requestId, error);
   }
-  for (const failedAttempt of upstreamAttemptFailedLogs(record, o.service)) {
-    emitStructuredLog(o.laneLog === null ? failedAttempt : o.laneLog(failedAttempt), { stream: "warn", opaqueKeys: UPSTREAM_ATTEMPT_LOG_OPAQUE_KEYS });
+  // Why it was answered 5xx: the Workers gateway alone, whose deploy's judge has to tell a supplier's failure from its own.
+  const cause = o.laneLog === null ? requestFailedCause(record) : null;
+  for (const line of [...upstreamAttemptFailedLogs(record, o.service), ...(cause === null ? [] : [cause])]) {
+    emitStructuredLog(o.laneLog === null ? line : o.laneLog(line), { stream: "warn", opaqueKeys: UPSTREAM_ATTEMPT_LOG_OPAQUE_KEYS });
   }
   await settled;
 }

@@ -48,6 +48,7 @@ import {
   type SessionPutOutcome,
 } from "@gray/lane-wire";
 import { ATTESTED_ORIGIN, ATTESTED_PUSH_HEADER, ATTESTED_VERSION_HEADER, type AttestedReleaseVerifier } from "./attested-upstream.ts";
+import { VerifiedList } from "./verified-list.ts";
 
 /**
  * The entry's registry of `fides-cvm/v1` attested upstreams: it verifies their machines and pins them in egress, and
@@ -261,6 +262,8 @@ export class FidesUpstreamRegistry {
   #version = -1;
   #rows = new Map<string, Row>();
   #listed: readonly AttestedUpstreamAnchor[] = [];
+  /** The copy `#listed` was read from, while its verification counts. */
+  readonly #verifiedList = new VerifiedList();
   #anchors: readonly FidesUpstreamAnchor[] = [];
   #byHost = new Map<string, FidesUpstreamAnchor>();
   #anchorsLoaded = false;
@@ -377,9 +380,15 @@ export class FidesUpstreamRegistry {
         this.#applyAnchors(this.#listed);
         return;
       }
+      const nowSec = Math.floor(this.#deps.clock() / 1000);
+      if (this.#verifiedList.holds(list, nowSec)) {
+        // The same copy, verified and still counting: applied again, so an anchor's retirement takes effect in time.
+        this.#applyAnchors(this.#listed);
+        return;
+      }
       const read = await readReleaseListText(list.text, {
         publicKey: list.publicKey,
-        now: Math.floor(this.#deps.clock() / 1000),
+        now: nowSec,
         ...(list.freshness === undefined ? {} : { freshness: list.freshness }),
         requireSignature: true,
       });
@@ -388,6 +397,7 @@ export class FidesUpstreamRegistry {
         this.#applyAnchors(this.#listed);
         return;
       }
+      this.#verifiedList.keep(list, nowSec, read.currentUntil);
       this.#applyAnchors(read.list.attestedUpstreams);
       this.#anchorsLoaded = true;
     } catch {

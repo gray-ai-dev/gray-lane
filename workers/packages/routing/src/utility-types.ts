@@ -5,8 +5,8 @@
  *
  * Mirrored by crates/gray-gateway/src/utility_types.rs; the server is the reference.
  */
-import type { BufferedFigures, BufferedPoint } from "@gray/perf-metrics/buffered";
-import type { DecodeTokensPerSecond } from "@gray/perf-metrics/facts";
+import type { BufferedFigures, BufferedPoint } from "../../perf-metrics/src/buffered.ts";
+import type { DecodeTokensPerSecond } from "../../perf-metrics/src/facts.ts";
 import { STANDARD_WORKLOAD } from "./price-band.ts";
 
 /** The four presets of the routing parameter design (appendix A). */

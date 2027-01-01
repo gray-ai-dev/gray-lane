@@ -13,6 +13,12 @@
  */
 import { compareUtf8, isObject, parseStrict, setMember, utf8Length, type Json, type JsonObject } from "@gray/json";
 import {
+  tauOf,
+  validateRoutePreferencePublish,
+  type RoutePreferencePublishOptions,
+} from "./utility-core.ts";
+export { tauOf, validateRoutePreferencePublish, type RoutePreferencePublishOptions };
+import {
   DEFAULT_ROUTING_POLICY,
   MAX_ROUTE_PREFERENCE_TTL_MS,
   ROUTE_PREFERENCE_BOUNDS,
@@ -97,11 +103,6 @@ export function routingPolicyOfText(text: string | null, version: number): Polic
   }
   if (document === null) return { ok: false, message: "routing policy: the document must be a JSON object" };
   return routingPolicyOf(document, version);
-}
-
-/** τ of `policy`: its own, else Δ / 2. */
-export function tauOf(policy: RoutingPolicy): number {
-  return policy.tau ?? policy.delta / 2;
 }
 
 /** The record parameters `policy` gives the endpoint roots. */
@@ -194,57 +195,6 @@ function preferenceDocument(p: RoutePreference): Json {
     ...(named.length === 0 && p.weight !== null ? {} : { models }),
     ...(p.weight === null ? {} : { weight: p.weight }),
   };
-}
-
-/** Options for publish-time validation of `route_preference` entries (`validateRoutePreferencePublish`). */
-export interface RoutePreferencePublishOptions {
-  /** Currently stored `route_preference` entries; unchanged legacy entries without `expires_at` remain allowed. */
-  readonly existing?: Readonly<Record<string, RoutePreference>>;
-}
-
-function sameModelWeights(a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (const k of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
-  }
-  return true;
-}
-
-function sameLegacyPreference(next: RoutePreference, prev: RoutePreference | undefined): boolean {
-  if (prev === undefined) return false;
-  if ((next.expiresAtMs ?? null) !== null || (prev.expiresAtMs ?? null) !== null) return false;
-  return next.weight === prev.weight && sameModelWeights(next.models, prev.models);
-}
-
-/**
- * Publish-time validation for manual `route_preference` entries on `PUT /api/v1/ops/routing-policy` (2026-12-17):
- * - Unchanged legacy entries without `expires_at` (matching `options.existing[id]` byte-for-byte) stay allowed so
- *   operators can edit unrelated policy fields.
- * - Any new or modified entry requires `expires_at` strictly in the future (`> nowMs`) and at most
- *   `MAX_ROUTE_PREFERENCE_TTL_MS` (14 days) from `nowMs`, so manual overrides cannot stay stuck indefinitely.
- * Returns null when valid, else a refusal message matching `routingPolicyOf`'s wording.
- */
-export function validateRoutePreferencePublish(
-  policy: Pick<RoutingPolicy, "routePreference">,
-  nowMs: number,
-  options: RoutePreferencePublishOptions = {},
-): string | null {
-  const existing = options.existing ?? {};
-  const maxExpiresAtMs = nowMs + MAX_ROUTE_PREFERENCE_TTL_MS;
-  for (const id of Object.keys(policy.routePreference).sort(compareUtf8)) {
-    const entry = policy.routePreference[id]!;
-    const path = `route_preference[${JSON.stringify(id)}].expires_at`;
-    const exp = entry.expiresAtMs ?? null;
-    if (exp === null) {
-      if (sameLegacyPreference(entry, existing[id])) continue;
-      return `routing policy: ${path} is required when publishing route_preference`;
-    }
-    if (exp <= nowMs) return `routing policy: ${path} must be in the future`;
-    if (exp > maxExpiresAtMs) return `routing policy: ${path} must be at most 14 days from now`;
-  }
-  return null;
 }
 
 function presetDocument(p: PresetValues): JsonObject {

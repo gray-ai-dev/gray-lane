@@ -44,6 +44,7 @@ import { ROUTE_REFUSAL_MAX_BYTES } from "./endpoint-routes.ts";
 import { LaneFetchRefusal } from "./fetch-refusal.ts";
 import { ATTESTED_LEAF_HEADER, EGRESS_OWN_HEADER } from "./hooks.ts";
 import type { PreparedAttestedAttempt } from "./types.ts";
+import { VerifiedList } from "./verified-list.ts";
 
 export { ATTESTED_LEAF_HEADER };
 export type { PreparedAttestedAttempt };
@@ -293,6 +294,8 @@ export class AttestedUpstreamRegistry {
   #anchorSyncBackoffUntil = 0;
   #syncingAnchors: Promise<void> | null = null;
   #listed: readonly AttestedUpstreamAnchor[] = [];
+  /** The copy `#listed` was read from, while its verification counts. */
+  readonly #verifiedList = new VerifiedList();
   #anchors: readonly C8sUpstreamAnchor[] = [];
   #activeByHost = new Map<string, C8sUpstreamAnchor>();
   #allAnchorHosts = new Set<string>();
@@ -406,6 +409,14 @@ export class AttestedUpstreamRegistry {
       this.#applyAnchors(this.#listed, this.#deps.clock());
       return;
     }
+    const nowSec = Math.floor(this.#deps.clock() / 1000);
+    if (this.#verifiedList.holds(list, nowSec)) {
+      // The same copy, verified and still counting: its anchors are applied again, so one's retirement takes effect in time.
+      this.#applyAnchors(this.#listed, this.#deps.clock());
+      this.#deps.onAnchorsVerified?.(new Set(this.#allAnchorHosts));
+      return;
+    }
+    let read = list;
     const readAt = (candidate: PeerReleaseList) =>
       readReleaseListText(candidate.text, {
         publicKey: candidate.publicKey,
@@ -418,7 +429,10 @@ export class AttestedUpstreamRegistry {
     if (!verified.ok && (verified.code === "stale" || verified.code === "expired") && this.#deps.verifier.reread !== undefined) {
       try {
         const fresh = await this.#deps.verifier.reread(list);
-        if (fresh !== null) verified = await readAt(fresh);
+        if (fresh !== null) {
+          verified = await readAt(fresh);
+          read = fresh;
+        }
       } catch {
         // Keep prior failure outcome.
       }
@@ -429,6 +443,7 @@ export class AttestedUpstreamRegistry {
       this.#applyAnchors(this.#listed, this.#deps.clock());
       return;
     }
+    this.#verifiedList.keep(read, nowSec, verified.currentUntil);
     this.#anchorsLoaded = true;
     this.#anchorSyncBackoffUntil = 0;
     this.#applyAnchors(verified.list.attestedUpstreams, this.#deps.clock());
