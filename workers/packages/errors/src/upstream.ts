@@ -27,7 +27,7 @@
  * Rust's one pattern without running it as one V8 pattern (`replaceIdentifiers`), so that its time
  * stays linear in the message as Rust's engine is, on any provider's error body.
  */
-import { asArray, asStr, get, item, JsonError, parseSerdeBytes, utf8Length, type Json } from "@gray/json";
+import { asArray, asStr, get, isObject, item, JsonError, parseSerdeBytes, utf8Length, type Json } from "@gray/json";
 import { madeNoImage } from "@gray/protocol";
 import { DateTime, Settings } from "luxon";
 import { ApiError } from "./api-error.ts";
@@ -144,6 +144,74 @@ function serdeValue(body: Uint8Array): Json | undefined {
 /** A body Google's OpenAI-compatible endpoint (and Vertex) wraps in an array, as its first item (`items.first().unwrap_or(value)`). */
 export function firstItem(value: Json): Json {
   return Array.isArray(value) && value.length > 0 ? (value as readonly Json[])[0]! : value;
+}
+
+/** Whether `body` parses as a JSON object or array (the upstream API's own structured response). */
+function isStructuredJson(body: Uint8Array): boolean {
+  const parsed = serdeValue(body);
+  return parsed !== undefined && (isObject(parsed) || Array.isArray(parsed));
+}
+
+/** Plain-text Cloudflare 10xx edge error body (`error code: 1010` BIC, `error code: 1006` IP ban, `error code: 1020` WAF, ...). */
+const CLOUDFLARE_ERROR_CODE_BODY = /^error code:\s*(10\d{2})$/i;
+
+/**
+ * Closed pattern for Cloudflare edge block codes safe to emit in structured logs:
+ * - exact 4-digit `10xx` digits extracted from plain-text `error code: 10xx` (e.g. `"1010"`, `"1006"`),
+ * - `"challenge"` when matched via `cf-mitigated` without a plain-text `10xx` code, or
+ * - `"html"` when matched via a Cloudflare HTML block/challenge page without a plain-text `10xx` code.
+ * Never carries response body text.
+ */
+export const CLOUDFLARE_EDGE_BLOCK_CODE_PATTERN = /^(?:10\d{2}|challenge|html)$/;
+
+/**
+ * Unmistakable Cloudflare HTML block/challenge signatures on a non-JSON 403 page. Matched by linear
+ * substring scan on a bounded prefix so hostile 64 KiB HTML cannot stall V8.
+ */
+const CLOUDFLARE_HTML_MARKERS: readonly string[] = [
+  "cdn-cgi/challenge-platform",
+  "cf-error-details",
+  "cf-error-code",
+  "attention required! | cloudflare",
+  "cloudflare ray id",
+  "used cloudflare to restrict access",
+];
+
+/**
+ * Classifies an HTTP 403 response as a Cloudflare edge/WAF/BIC block and returns its fixed/numeric
+ * diagnostic code (`"1010"`, `"1006"`, ..., `"challenge"`, or `"html"`), or `null` when the response
+ * is not a Cloudflare edge block:
+ * - A valid JSON object/array body never matches, even when proxied behind Cloudflare (`server: cloudflare`,
+ *   `cf-ray`, `cf-mitigated`).
+ * - A plain-text 403 whose trimmed body matches `error code: 10xx` returns the exact 4-digit `10xx` code,
+ *   with or without `server: cloudflare`.
+ * - A non-JSON 403 with `cf-mitigated` (e.g. `challenge`) and no plain-text `10xx` code returns `"challenge"`.
+ * - An HTML 403 (`<...`) carrying a Cloudflare HTML block/challenge marker (or `<title>just a moment...</title>`
+ *   with `server: cloudflare`) returns `"html"`. Non-Cloudflare origin HTML (such as nginx 403) returns `null`
+ *   even when proxied behind `server: cloudflare`.
+ */
+export function cloudflareEdgeBlockCode(status: number, headers: HeaderReader, body: Uint8Array): string | null {
+  if (status !== 403 || isStructuredJson(body)) return null;
+  const trimmed = rustTrim(utf8Lossy(body));
+  const codeMatch = CLOUDFLARE_ERROR_CODE_BODY.exec(trimmed);
+  if (codeMatch !== null) return codeMatch[1]!;
+  const mitigated = headers("cf-mitigated");
+  if (mitigated !== null && rustTrim(mitigated).length > 0) return "challenge";
+  if (trimmed.length === 0) return null;
+  if (trimmed.startsWith("<")) {
+    const prefix = trimmed.slice(0, 16_384).toLowerCase();
+    if (CLOUDFLARE_HTML_MARKERS.some((marker) => prefix.includes(marker))) return "html";
+    const server = headers("server");
+    if (server !== null && rustTrim(server).toLowerCase() === "cloudflare" && prefix.includes("<title>just a moment...</title>")) {
+      return "html";
+    }
+  }
+  return null;
+}
+
+/** Whether an HTTP 403 response is a Cloudflare edge/WAF/BIC block rather than the upstream API's own response. */
+export function isCloudflareEdgeBlock(status: number, headers: HeaderReader, body: Uint8Array): boolean {
+  return cloudflareEdgeBlockCode(status, headers, body) !== null;
 }
 
 /**
@@ -555,6 +623,18 @@ export function credentialRefused(model: string): ApiError {
 }
 
 /**
+ * `502 upstream_rejected` for a Cloudflare edge/WAF/BIC HTTP 403 block that never reached the upstream origin.
+ * Never claims upstream auth failed and never fabricates a content-policy reason.
+ */
+export function edgeRejected(model: string, status = 403): ApiError {
+  return new ApiError(502, "upstream_rejected")
+    .withMessage(
+      `The upstream serving \`${model}\` rejected this request (HTTP ${status}), and no other provider could take the request. This is not a problem with your API key or your Gray balance; retry later, or choose another model.`,
+    )
+    .withMeta("provider_status", BigInt(status));
+}
+
+/**
  * `503 upstream_model_unavailable`: the provider's upstream refused the balance, payment or allowance of the provider's
  * account (a 402, a billing or quota code), which holds the model at that provider, or the whole provider when its
  * contract code says its account is out (rests.ts `restScopeOf`). Neither the client's key nor its balance was refused.
@@ -725,9 +805,10 @@ export function diagnose(status: number, body: Uint8Array): Diagnosis {
   // Advice to the supplier only, which routes nothing: the words are read whatever ERROR_TEXT_FALLBACK says.
   const fault = providerFault(read, body, true)?.disposition;
   const message = providerMessage(body).message;
+  const cfEdgeBlock = isCloudflareEdgeBlock(known, () => null, body);
   return {
     message: message === undefined ? undefined : redact(message),
-    fault: madeNoImage(known, body) ? "no_image" : fault === "credential" ? "account" : fault === "failure" ? "model_unavailable" : read === "credential" ? "account" : undefined,
+    fault: madeNoImage(known, body) ? "no_image" : fault === "credential" ? "account" : fault === "failure" ? "model_unavailable" : read === "credential" && !cfEdgeBlock ? "account" : undefined,
   };
 }
 

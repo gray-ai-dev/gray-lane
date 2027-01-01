@@ -1201,6 +1201,9 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     get affinityKey() {
       return affinity.key;
     },
+    get affinityKeySource() {
+      return affinity.source;
+    },
     affinity,
     get continuationKey() {
       return continuation.key;

@@ -2276,7 +2276,10 @@ export class Dispatcher {
     const disposition = outcome.restoredTooLarge ? "request" : classDisposition(cls, outcome.status, outcome.serverCode);
     // A relay that checks the tool-call ids fails the request whoever serves it: such a failure is not held against the route.
     const unvouched = (cls === "server_error" || cls === "route_fault" || cls === "refusal" || cls === "final_refusal") && !outcome.blamesRoute && o.unvouched;
-    this.refused = isRefusal(cls) && !unvouched;
+    // A Cloudflare edge/WAF block before reaching the origin is not a refusal of the request's content: it must not
+    // enter `this.held` or set `followedRefusal` (which caps failover to a single subsequent attempt).
+    const edgeBlocked = outcome.edgeBlocked === true;
+    this.refused = isRefusal(cls) && !unvouched && !edgeBlocked;
     // An account block after another operator's failure that a later try can get past: that failure is what
     // the client is told if nothing gets past the block, nor past the blocks right after it, unless one is that
     // operator's own. Whether it is one was read when it was classified.
@@ -2346,6 +2349,10 @@ export class Dispatcher {
       const again = tried.noImage.has(route.record.endpointId);
       tried.noImage.add(route.record.endpointId);
       end = { outcome: { kind: "not_counted", reason: "no_image" }, ...(again ? { noImageAgain: true } : {}) };
+    } else if (edgeBlocked) {
+      // A Cloudflare edge/WAF block never reached the origin: never counts against the route's breaker or health,
+      // never enters `this.held` / `followedRefusal`, and fails over freely across remaining operators.
+      end = { outcome: { kind: "not_counted", reason: "request_refused" } };
     } else if (this.refused) {
       // Held: neither for nor against the route unless a later attempt serves the request. A refusal held
       // before it is dropped: refused twice, the request was at fault, and neither route is held to it.
@@ -2404,7 +2411,7 @@ export class Dispatcher {
     // goes to no further operator.
     const lock = this.plan.lockOperatorOnDial ?? null;
     if (lock !== null && dialed && this.dialedOperator === null) {
-      if (lock === "always" || possibleWork(outcome) || isRefusal(cls)) {
+      if (lock === "always" || possibleWork(outcome) || (isRefusal(cls) && outcome.edgeBlocked !== true)) {
         this.dialedOperator = operator;
         if (isRefusal(cls) && this.failedUnlocked !== null && this.failedUnlocked.operator !== operator) this.failedBeforeMove = this.failedUnlocked;
       } else {

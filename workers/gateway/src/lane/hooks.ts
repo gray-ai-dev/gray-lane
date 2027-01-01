@@ -1,7 +1,8 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { continuationReferences } from "@gray/continuation";
 import { get, isObject, parsePlain, readSerdeBytes, toJsonString, type Json, type JsonObject } from "@gray/json";
-import { ApiError } from "@gray/errors";
+import { ApiError, CLOUDFLARE_EDGE_BLOCK_CODE_PATTERN } from "@gray/errors";
 import {
   confidentialRouting,
   ROUTING_DISPATCH_PERMIT_REASONS,
@@ -31,6 +32,7 @@ import {
 import { BRIDGE_METHODS, LANE_RESPONSE_MODEL, LANE_RESPONSE_MODEL_UNLISTED, passedClientHeaders } from "@gray/lane-wire";
 import { openAiFamily, PROTOCOLS, withDefaultAccept, type BodyLayout, type Protocol } from "@gray/protocol";
 import { REWRITE_CONTROL_KEYS, readTopLevelRewriteView } from "../parse.ts";
+import { deriveLaneWorkspaceRef } from "./affinity.ts";
 import { bodySha256Hex } from "./body-sha256.ts";
 import { FIDES_CACHE_SALT_MEMBER, fidesForward, type FidesScopeInput } from "./fides-forward.ts";
 import { isAllowedRefusalParam } from "../refusal-log.ts";
@@ -1044,6 +1046,10 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   // A fides session's kept piece found gone (`fides_evidence_piece_lapsed`): how many days old the session is, so a
   // piece lapsing in its last day reads apart from lost storage.
   "age_days",
+  // A direct upstream blocked at Cloudflare's edge (`upstream_edge_blocked`): strict numeric/fixed Cloudflare block
+  // tag (`10xx`, `"challenge"`, `"html"`) and SHA-256 anonymized workspace ref (never raw workspace id or body text).
+  "cf_code",
+  "workspace_ref",
 ] as const);
 
 /**
@@ -1080,6 +1086,8 @@ const LANE_LOG_CLIP_PATTERN = /^[A-Za-z0-9_.-]{1,40}(\[[0-9]{1,3}\])?$/;
 const LANE_LOG_LIMITS: ReadonlySet<string> = new Set(["log_pages", "log_entries", "measured_policies"]);
 /** One TDX register of a published machine image: 48 bytes in hex. */
 const LANE_LOG_MEASUREMENT_PATTERN = /^[0-9a-f]{96}$/;
+/** Anonymized workspace reference (`workspaceRefOf`): `wsr_` + 16 lower-hex SHA-256 prefix (never a raw workspace id or >=32-hex secret). */
+const LANE_LOG_WORKSPACE_REF_PATTERN = /^wsr_[0-9a-f]{16}$/;
 const LANE_LOG_OPAQUE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const LANE_LOG_KEY_SOURCES: ReadonlySet<string> = new Set(["app", "boot"]);
 const LANE_LOG_PROTOCOLS: ReadonlySet<string> = new Set(PROTOCOLS);
@@ -1169,10 +1177,88 @@ export function laneSafeLog<T extends object>(event: T): T {
       if (typeof value !== "boolean") continue;
     } else if (name === "retry_after_s") {
       if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) continue;
+    } else if (name === "cf_code") {
+      if (typeof value !== "string" || !CLOUDFLARE_EDGE_BLOCK_CODE_PATTERN.test(value)) continue;
+    } else if (name === "workspace_ref") {
+      if (typeof value !== "string" || !LANE_LOG_WORKSPACE_REF_PATTERN.test(value)) continue;
     }
     out[name] = name === "code" || name === "reason" || name === "error" ? redactLaneClientCode(value) : value;
   }
   return out as T;
+}
+
+const laneLogUtf8 = new TextEncoder();
+
+/**
+ * Anonymized workspace reference for private non-lane operational logs (`wsr_` + 16 lower-hex prefix of
+ * `sha256("workspace:<id>")`). Used only when `lane === null` (non-lane Cloudflare gateway logs are private);
+ * confidential-lane entries use {@link deriveLaneWorkspaceRef} (keyed with `K_boot` and rotated daily by UTC date).
+ */
+export function workspaceRefOf(workspaceId: string): string {
+  return `wsr_${bytesToLowerHex(sha256(laneLogUtf8.encode(`workspace:${workspaceId}`))).slice(0, 16)}`;
+}
+
+/** UTC calendar date (`YYYY-MM-DD`) used to rotate confidential-lane `workspace_ref` values daily. */
+export function utcDateOf(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+/** Inputs to {@link upstreamEdgeBlockedLog} and {@link emitUpstreamEdgeBlockedLog}. */
+export interface UpstreamEdgeBlockedLogInput {
+  readonly requestId: string;
+  readonly endpointId: string;
+  readonly cfCode: string;
+  readonly workspaceId: string | null;
+  readonly attempt: number;
+  /**
+   * Present when running on a confidential lane entry (`run.lane !== null`): derives `workspace_ref` via
+   * keyed `deriveLaneWorkspaceRef(affinityKey, workspaceId, utcDateOf(nowMs))` ONLY when `affinityKeySource === "app"`
+   * (shared app KMS key across entries) so public entry container logs (`public_logs: true`) never carry an
+   * offline-computable customer identifier and two entries never emit inconsistent per-boot random refs. If
+   * `affinityKey` is unavailable, invalid, or on its per-boot random fallback (`"boot"`), `workspace_ref` is
+   * omitted fail-closed rather than falling back to unkeyed SHA-256. Omitted or null on non-lane gateway runs
+   * (private logs), which use unkeyed {@link workspaceRefOf}.
+   */
+  readonly lane?: {
+    readonly affinityKey?: Uint8Array | null;
+    readonly affinityKeySource?: "app" | "boot";
+    readonly nowMs: number;
+  } | null;
+}
+
+/**
+ * Builds the `laneSafeLog`-filtered structured warn payload emitted when an upstream attempt hits a Cloudflare
+ * edge/WAF/BIC 403 block (`outcome.edgeBlocked`). Emits only `endpoint_id`, strict fixed/numeric `cf_code`,
+ * anonymized `workspace_ref` (keyed + daily-rotated on confidential entry when app-keyed; omitted on random-key
+ * fallback or unavailable key), `status`, `attempt`, and `request_id` — zero response body text and zero raw workspace id.
+ */
+export function upstreamEdgeBlockedLog(input: UpstreamEdgeBlockedLogInput): Record<string, unknown> {
+  let workspaceRef: string | undefined;
+  if (input.workspaceId !== null) {
+    if (input.lane !== undefined && input.lane !== null) {
+      const key = input.lane.affinityKey;
+      if (input.lane.affinityKeySource === "app" && key instanceof Uint8Array && key.length === 32) {
+        workspaceRef = deriveLaneWorkspaceRef(key, input.workspaceId, utcDateOf(input.lane.nowMs));
+      }
+    } else {
+      workspaceRef = workspaceRefOf(input.workspaceId);
+    }
+  }
+  return laneSafeLog({
+    level: "warn",
+    event: "upstream_edge_blocked",
+    request_id: input.requestId,
+    endpoint_id: input.endpointId,
+    cf_code: input.cfCode,
+    ...(workspaceRef === undefined ? {} : { workspace_ref: workspaceRef }),
+    status: 403,
+    attempt: input.attempt,
+  });
+}
+
+/** Emits one `laneSafeLog`-filtered `upstream_edge_blocked` warning line via the shared structured logger. */
+export function emitUpstreamEdgeBlockedLog(input: UpstreamEdgeBlockedLogInput): void {
+  emitStructuredLog(laneSafeLog(upstreamEdgeBlockedLog(input)), { stream: "warn" });
 }
 
 /**

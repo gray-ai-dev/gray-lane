@@ -96,6 +96,27 @@ export function deriveAffinity(key: Uint8Array, relayId: string, workspaceId: st
 }
 
 /**
+ * The label of the daily-rotating workspace reference emitted in confidential-lane `upstream_edge_blocked`
+ * logs (`hooks.ts` `upstreamEdgeBlockedLog`): keyed with `K_boot` and bound to the UTC calendar date
+ * (`YYYY-MM-DD`) so public entry container logs (`public_logs: true`) never carry an offline-computable
+ * customer identifier.
+ */
+export const EDGE_BLOCK_WORKSPACE_REF_DOMAIN = "gray-edge-block-workspace-ref-v1";
+
+const UTC_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Derives the confidential-lane daily-rotating `workspace_ref` (`wsr_` + 16 lower-hex) from `K_boot`
+ * via {@link deriveAffinity} under {@link EDGE_BLOCK_WORKSPACE_REF_DOMAIN} and the UTC calendar date
+ * (`YYYY-MM-DD`). Same workspace on the same UTC date matches across entry replicas; another UTC date
+ * rotates to an unlinkable value, and offline brute force without `K_boot` is impossible.
+ */
+export function deriveLaneWorkspaceRef(key: Uint8Array, workspaceId: string, utcDate: string): string {
+  if (!UTC_DATE_PATTERN.test(utcDate)) throw new Error("utcDate must be YYYY-MM-DD");
+  return `wsr_${deriveAffinity(key, utcDate, workspaceId, "", EDGE_BLOCK_WORKSPACE_REF_DOMAIN).slice(0, 16)}`;
+}
+
+/**
  * The label of the device id in the stand-in for Claude Code's `metadata.user_id` (`claude-code-user-id.ts`).
  */
 export const CLAUDE_CODE_DEVICE_DOMAIN = "gray-claude-code-device-v1";

@@ -16,7 +16,7 @@ import { accountBlockIsolate } from "../account-blocks.ts";
 import { type AttemptEnd, Dispatcher, type HeldRefusal, type PassFacts, attemptCode, failureEnd, servedLater } from "../dispatcher.ts";
 import { type ReleaseFacts, notePermit, probeAnswered, releasePermit } from "../endpoints.ts";
 import { peerTookBody } from "../lane/full-peers.ts";
-import { laneOutcomeWord, laneSafeLog, laneUpstreamOf, laneUsage, latencyBand, receiptDraft } from "../lane/hooks.ts";
+import { emitUpstreamEdgeBlockedLog, laneOutcomeWord, laneSafeLog, laneUpstreamOf, laneUsage, latencyBand, receiptDraft } from "../lane/hooks.ts";
 import { planOverlay, planRewrites } from "../lane/plan.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
@@ -876,6 +876,19 @@ export function failAttempt(
   if (previous !== null && d.held !== previous) dropHeld(run, previous);
   const pinned = pinnedByCustomer(run.caller, run.routing.preference, run.routing.ignoreSingleSupplier);
   const noRecheck = run.caller.fingerprintCheck;
+  if (outcome.edgeBlocked === true && outcome.edgeBlockCode !== undefined) {
+    emitUpstreamEdgeBlockedLog({
+      requestId: run.requestId,
+      endpointId: attempt.route.record.endpointId,
+      cfCode: outcome.edgeBlockCode,
+      workspaceId: run.caller.key?.workspaceId ?? null,
+      attempt: attempt.index,
+      lane:
+        run.lane === null
+          ? null
+          : { affinityKey: run.lane.state?.affinityKey, affinityKeySource: run.lane.state?.affinityKeySource, nowMs: run.deps.clock() },
+    });
+  }
   if (end.corroboratedForbidden === true && outcome.ambiguousForbiddenSignature !== undefined) {
     dropAmbiguousForbiddens(run, d, outcome.ambiguousForbiddenSignature);
     emitStructuredLog(
