@@ -167,7 +167,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Alias, LineCounter, isScalar, isSeq, parseDocument } from "yaml";
+import { Alias, Document, LineCounter, Scalar, isScalar, isSeq, parseDocument } from "yaml";
 import { GATEWAY_SETTINGS as SETTINGS } from "../../workers/packages/config/src/gateway.ts";
 // The stack layout's environment rules (allowed_envs, the interpolations, the names no stack service sets and their
 // formats) come from @gray/lane-compose's layout, the one source both stack gates read. layout.ts imports nothing, so
@@ -515,8 +515,62 @@ export function fidesUpstreamsSend(value) {
 export const CLIENT_FRONT_ENV = "LANE_CLIENT_FRONT";
 /** What `--client-front`, and an environment's `client_front`, may say. */
 export const CLIENT_FRONTS = Object.freeze(["on", "off", "observe"]);
+/**
+ * Multi-set entry composes (`--entry-sets 1|2`, environments.json `entry_sets`): a `tdx.large` VM can run 2
+ * whole isolated entry sets (`lane`, `egress`, `peerlink` and `lane-2`, `egress-2`, `peerlink-2`) behind one `front`
+ * container (`gray-peerlink -role front -sets lane:443,lane-2:443`). When `entry_sets === 1` (or omitted), output stays
+ * byte-for-byte identical to the single-set compose and none of these three variables may appear. `entry_sets: 3` is
+ * disallowed until per-set body-cap work brings worst-case per-set peak RAM (measured 1,482 MiB) within a 3-set cap.
+ */
+export const ENTRY_SETS_ALLOWED = Object.freeze([1, 2]);
+export const ENTRY_SETS_ENV = "LANE_ENTRY_SETS";
+export const REPLICA_OFFSET_ENV = "LANE_REPLICA_OFFSET";
+export const REPLICA_STRIDE_ENV = "LANE_REPLICA_STRIDE";
+export const MULTI_SET_STRIDE = 2;
+export const MULTI_SET_ENVS = Object.freeze([ENTRY_SETS_ENV, REPLICA_OFFSET_ENV, REPLICA_STRIDE_ENV]);
+export const FRONT_SERVICE = "front";
+export const MULTI_SET_ENTRY_SHAPE = "tdx.large";
+/** Nominal host RAM per Phala entry VM shape (`deploy/tee/release/os-images/<hash>/measured.md`). */
+export const ENTRY_HOST_RAM_BYTES = Object.freeze({ "tdx.large": 8 * 1024 ** 3, "tdx.medium": 4 * 1024 ** 3 });
+/**
+ * Measured guest `MemTotal` on live Phala `tdx.large` CVMs (2026-12-31, deploy/tee/e2e/peer-entry.test.mjs):
+ * 7,494 MiB (~698 MiB of the 8,192 MiB nominal VM RAM is reserved by TDX/BIOS/kernel before Linux reports MemTotal).
+ */
+const TDX_LARGE_MEASURED_GUEST_MEM_MIB = 7494;
+/**
+ * Container `mem_limit` sum cap on `tdx.large`: 7 GiB (7,168 MiB), strictly below the 8,192 MiB nominal VM RAM and
+ * leaving 326 MiB below the 7,494 MiB measured guest `MemTotal` for OS, dstack guest agent, and dockerd without swap.
+ * Rendered `N = 2` stays well under this cap at 6,144 MiB (1,350 MiB below 7,494 MiB). `N = 3` is disallowed until
+ * per-set worst-case memory cap work lands (measured worst-case peak is 1,482 MiB per set).
+ */
+export const MULTI_SET_MAX_MEM_LIMIT_BYTES = 7 * 1024 ** 3;
+export const MULTI_SET_TOP_LEVEL_KEYS = Object.freeze(["name", "services", "networks", "volumes"]);
+export const ENTRY_FRONT_KEYS = Object.freeze([
+  "image", "restart", "ports", "entrypoint", "command", "networks",
+  "read_only", "cap_drop", "security_opt", "ulimits", "mem_limit", "stop_grace_period", "logging",
+]);
+/**
+ * `front` stop grace period in multi-set composes: strictly greater than the 15-minute drain bound (ER9) so Docker
+ * does not SIGKILL `front` after its 10 s default while in-flight connections finish draining.
+ */
+export const FRONT_STOP_GRACE_PERIOD = "16m";
+export const FRONT_STOP_GRACE_MIN_MS = 15 * 60 * 1000;
+/**
+ * Default per-service hard `mem_limit` values for multi-set entry composes on `tdx.large` (`N = 2`, default body
+ * profile only; `lane_large_bodies: "wide"` and `entry_sets: 3` are disallowed):
+ * - N = 2: 256 + 2 * (2048 + 640 + 256) = 6,144 MiB (6.00 GiB; 1,350 MiB below 7,494 MiB measured guest MemTotal)
+ */
+export const MULTI_SET_MEM_LIMITS = Object.freeze({
+  front: "256m",
+  peerlink: "256m",
+  egress: "640m",
+  lane: Object.freeze({ 2: "2048m" }),
+});
+/** Default single-set egress in-flight body budget (384 MiB) and soft memory limit (512 MiB), ceiling for N > 1. */
+const ENTRY_DEFAULT_INFLIGHT_BODY_BYTES = 402_653_184;
+const ENTRY_DEFAULT_MEMORY_LIMIT_BYTES = 536_870_912;
 /** Every lane setting of routing PR 9 only an entry may carry. */
-const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, VIDEO_V25_WIRE_ENV, LARGE_BODY_ENV, JSON_HELD_ENV, JSON_PARSED_HELD_ENV, FIDES_UPSTREAMS_ENV, ...PEER_TUNABLES]);
+const ENTRY_ENVS = Object.freeze([PEERS_ENV, TUNNEL_TICKET_KEY_ENV, PRIVATE_POOLS_ENV, ROUTING_CONGESTION_MODE_ENV, VIDEO_V25_WIRE_ENV, LARGE_BODY_ENV, JSON_HELD_ENV, JSON_PARSED_HELD_ENV, FIDES_UPSTREAMS_ENV, ...MULTI_SET_ENVS, ...PEER_TUNABLES]);
 /** Go's flag package reads `-name`, `--name`, `-name=v` and `--name=v` alike; the gate reads every spelling. */
 function goFlag(name) {
   return new RegExp(`^--?${name}(?:=.*)?$`);
@@ -1898,6 +1952,722 @@ function checkStackImages(services, images, options, label, problems) {
 }
 
 /**
+ * Parse `--entry-sets` / `options.entrySets`: `1` or `2` (integer or decimal string); defaults to `1` when
+ * omitted. Refuses any other value (including `3`) and refuses the stack layout.
+ */
+export function parseEntrySets(value, layout = "default") {
+  if (value === undefined) return 1;
+  if (layout === "stack") {
+    throw new Error("--entry-sets is not a stack compose value: only the entry layout runs multiple sets on one machine");
+  }
+  let n;
+  if (typeof value === "number") {
+    n = Number.isSafeInteger(value) ? value : NaN;
+  } else if (typeof value === "string" && /^[1-9]$/.test(value)) {
+    n = Number(value);
+  } else {
+    n = NaN;
+  }
+  if (!ENTRY_SETS_ALLOWED.includes(n)) {
+    throw new Error(`--entry-sets '${value}' is not 1 or 2`);
+  }
+  return n;
+}
+
+/**
+ * Parse a Docker Compose `mem_limit` value (positive integer bytes or binary-unit string such as `256m`, `2048m`,
+ * `2g`, `1.5g`) into bytes, or return `null` on invalid/non-positive values.
+ */
+export function parseMemLimitBytes(value) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value !== "string") return null;
+  const match = /^([0-9]+(?:\.[0-9]+)?)(b|k|kb|kib|m|mb|mib|g|gb|gib)?$/i.exec(value.trim());
+  if (match === null) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = (match[2] ?? "").toLowerCase();
+  const scale = unit === "" || unit === "b"
+    ? 1
+    : unit.startsWith("k")
+      ? 1024
+      : unit.startsWith("m")
+        ? 1024 ** 2
+        : 1024 ** 3;
+  const bytes = Math.ceil(amount * scale);
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+}
+
+/**
+ * Parse a positive Docker Compose / Go duration string (e.g. `16m`, `960s`, `15m30s`, `1h`) into milliseconds,
+ * or return `null` on invalid/non-positive values.
+ */
+export function parseDurationMs(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed === "" || !/^(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+$/.test(trimmed)) return null;
+  const unitMs = { ns: 1e-6, us: 1e-3, "µs": 1e-3, ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+  let total = 0;
+  for (const match of trimmed.matchAll(/([0-9]+(?:\.[0-9]+)?)(ns|us|µs|ms|s|m|h)/g)) {
+    const amount = Number(match[1]);
+    if (!Number.isFinite(amount)) return null;
+    total += amount * unitMs[match[2]];
+  }
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+function setServiceName(base, setIndex) {
+  return setIndex === 1 ? base : `${base}-${setIndex}`;
+}
+
+function setVolumeName(base, setIndex) {
+  return setIndex === 1 ? base : `${base}-${setIndex}`;
+}
+
+function setNetworkName(setIndex) {
+  return `set-${setIndex}`;
+}
+
+function frontNetworkName(setIndex) {
+  return `front-${setIndex}`;
+}
+
+/** Parse a service's `networks` setting as a deduplicated list of strings; rejects map-form options and duplicates. */
+function readServiceNetworksList(service, serviceName, label, problems) {
+  const raw = service.get("networks");
+  if (!isList(raw)) {
+    problems.push(`${label}: ${serviceName}.networks must be a list of network names (no map options or aliases)`);
+    return null;
+  }
+  const list = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== "string" || item === "") {
+      problems.push(`${label}: ${serviceName}.networks contains a non-string entry`);
+      return null;
+    }
+    if (seen.has(item)) {
+      problems.push(`${label}: ${serviceName}.networks lists '${item}' more than once`);
+      return null;
+    }
+    seen.add(item);
+    list.push(item);
+  }
+  return list;
+}
+
+/** Remap set `k`'s expected socket volume names back to set 1's canonical names for single-set decomposition. */
+function remapVolumesForSet(rawVolumes, setIndex, egressVol, peerlinkVol) {
+  if (!isList(rawVolumes)) return rawVolumes;
+  const remapSource = (source) => {
+    if (source === egressVol) return EGRESS_VOLUME;
+    if (source === peerlinkVol) return PEERLINK_VOLUME;
+    // Prevent set k > 1 from smuggling set 1's canonical volume names past single-set checks.
+    if (setIndex > 1 && (source === EGRESS_VOLUME || source === PEERLINK_VOLUME)) {
+      return `wrong-set-${source}`;
+    }
+    return source;
+  };
+  return rawVolumes.map((item) => {
+    if (typeof item === "string") {
+      const colon = item.indexOf(":");
+      if (colon < 0) return item;
+      return `${remapSource(item.slice(0, colon))}${item.slice(colon)}`;
+    }
+    if (isMap(item) && item.get("type") === "volume") {
+      const clone = new Map(item);
+      const source = scalarText(clone.get("source"));
+      if (source !== undefined) clone.set("source", remapSource(source));
+      return clone;
+    }
+    return item;
+  });
+}
+
+/** Strip multi-set-only env vars from a `lane` service's environment before single-set checks. */
+function stripMultiSetEnvs(rawEnv) {
+  if (isMap(rawEnv)) {
+    const out = new Map();
+    for (const [key, value] of rawEnv) {
+      if (!MULTI_SET_ENVS.includes(String(key))) out.set(key, value);
+    }
+    return out;
+  }
+  if (isList(rawEnv)) {
+    return rawEnv.filter((item) => {
+      if (typeof item !== "string") return true;
+      const at = item.indexOf("=");
+      const name = at < 0 ? item : item.slice(0, at);
+      return !MULTI_SET_ENVS.includes(name);
+    });
+  }
+  return rawEnv;
+}
+
+/** Run every single-set default-layout check on a parsed `(data, services)` pair. */
+function checkDefaultSingleSet(data, services, images, options, spec, problems, { allowMultiSetEnvs = false } = {}) {
+  const label = spec.label;
+  for (const name of spec.services) {
+    const service = services.get(name);
+    if (!isMap(service)) continue;
+    checkIsolation(name, service, label, problems, PEERLINK_SERVICE);
+    for (const credential of REGISTRY_ENVS) {
+      let referenced = false;
+      forEachScalar(service, (text) => {
+        if (new RegExp(`\\b${credential}\\b`).test(text)) referenced = true;
+      });
+      if (referenced) {
+        problems.push(`${label}: ${name} references ${credential}: the registry credentials belong to pre_launch_script's docker login, never to a service`);
+      }
+    }
+  }
+  checkClosedKeys(data, services, spec, problems);
+  checkVolumesAndPorts(services, data, spec, problems);
+  checkCertificateKey(services, spec, problems);
+  checkLogging(services, spec, problems);
+  checkImages(services, images, options, problems);
+  checkEntryVolumes(data, label, problems);
+  checkEntryPeers(services, label, problems, { allowMultiSetEnvs });
+  checkEntryRoutes(services, label, problems);
+  checkEntryPeerlink(services, label, problems);
+  const replicas = checkEntryReplica(services, options, label, problems);
+  checkEntryExtraTls(services, options, label, problems);
+  checkConsoleOrigin(services, label, problems);
+  checkApiForward(services, label, problems);
+  // The stack settings are what makes the entrypoint render the relay listener (S28); the default
+  // layout has no relay network, so none of them belongs there.
+  for (const [name, service] of services) {
+    if (!isMap(service)) continue;
+    for (const key of [...Object.keys(STACK_LANE_ENVIRONMENT), STACK_LANE_POLL, PEER_ENTRIES_ENV, KMS_URL_ENV]) {
+      if (environmentOf(service).has(key)) problems.push(`${label}: ${name} sets ${key}, which only the relay-stack layout's lane sets (S28)`);
+    }
+  }
+  checkInterpolation(data, spec, problems);
+  checkSeed(services, label, problems);
+  checkIdentity(services, data, options, spec, problems);
+  checkSchedulerPick(services, label, problems);
+  checkReleaseKeys(services, options, label, problems);
+  checkBodyCap(services, label, problems);
+  return replicas;
+}
+
+/**
+ * Multi-set entry compose gate (`entry_sets` = 2):
+ * 1. Validates exact service set (`front` + `lane[-k]`, `egress[-k]`, `peerlink[-k]` for k = 1..2; 3+ sets rejected),
+ *    top-level networks (`set-1..N`, `front-1..N`), top-level volumes (`lane-certs` shared + isolated socket volumes),
+ *    and explicit `entryShape === "tdx.large"`.
+ * 2. Validates `front` invariants (closed keys, ports `["443:443"]`, entrypoint/command `-role front [-observe]
+ *    -listen *:443 -sets lane:443,...`, networks `front-1..N`, zero volumes, zero environment, zero `$`, `mem_limit`).
+ * 3. Validates per-set isolation (no ports on lanes, isolated networks, isolated socket volumes, no `LANE_CLIENT_FRONT`,
+ *    all-or-none `LANE_ENTRY_SETS` / `LANE_REPLICA_STRIDE` / `LANE_REPLICA_OFFSET` with strict `0, STRIDE, 2*STRIDE, ...`
+ *    order, explicit `mem_limit` on every service with sum <= 7 GiB < 8 GiB `tdx.large` host RAM).
+ * 4. Decomposes into N single-set composes, runs all existing single-set checks on each set, then proves sets 2..N
+ *    are identical to set 1 in every field except service names, socket volume names, network names and `LANE_REPLICA_OFFSET`.
+ */
+function checkMultiSetCompose(parsed, options, spec, problems, images) {
+  const label = spec.label;
+  const services = parsed.services;
+  const serviceNames = [...services.keys()].map(String);
+
+  // Determine N from suffixed services (`lane-k`, `egress-k`, `peerlink-k`).
+  let maxSet = 1;
+  for (const name of serviceNames) {
+    const match = /^(?:lane|egress|peerlink)-([0-9]+)$/.exec(name);
+    if (match !== null) {
+      const k = Number(match[1]);
+      if (k > maxSet) maxSet = k;
+    }
+  }
+  const maxAllowed = ENTRY_SETS_ALLOWED[ENTRY_SETS_ALLOWED.length - 1];
+  if (maxSet < 2 || maxSet > maxAllowed) {
+    problems.push(`${label}: multi-set compose must define 2 sets (entry_sets=2; 3+ sets are disallowed until per-set worst-case memory caps fit tdx.large RAM), found ${maxSet}`);
+  }
+  const setCount = Math.min(Math.max(maxSet, 2), maxAllowed);
+
+  if (options.entryShape !== MULTI_SET_ENTRY_SHAPE) {
+    problems.push(`${label}: multi-set compose (entry_sets=${setCount}) requires entryShape "${MULTI_SET_ENTRY_SHAPE}" (got ${options.entryShape === undefined ? "none" : JSON.stringify(options.entryShape)})`);
+  }
+
+  // Exact expected service list.
+  const expectedServices = [FRONT_SERVICE];
+  for (let k = 1; k <= setCount; k += 1) {
+    expectedServices.push(setServiceName("lane", k), setServiceName("egress", k), setServiceName("peerlink", k));
+  }
+  const expectedSorted = [...expectedServices].sort();
+  const actualSorted = [...serviceNames].sort();
+  if (actualSorted.join(",") !== expectedSorted.join(",")) {
+    const missing = expectedSorted.filter((name) => !services.has(name));
+    const extra = actualSorted.filter((name) => !expectedSorted.includes(name));
+    const detail = [
+      ...(missing.length > 0 ? [`missing ${missing.join(", ")}`] : []),
+      ...(extra.length > 0 ? [`unexpected ${extra.join(", ")}`] : []),
+    ].join("; ");
+    problems.push(`${label}: multi-set compose (${setCount} sets) must define exactly ${expectedSorted.join(", ")} (${detail})`);
+  }
+
+  // Top-level name and closed keys.
+  if (parsed.data.get("name") !== APP_NAME) {
+    problems.push(`${label}: the compose name is ${parsed.data.has("name") ? `'${String(parsed.data.get("name"))}'` : "missing"}; it must be '${APP_NAME}'`);
+  }
+  for (const key of parsed.data.keys()) {
+    if (!MULTI_SET_TOP_LEVEL_KEYS.includes(String(key))) {
+      problems.push(`${label}: top-level '${key}' is not allowed; a multi-set compose has only ${listText(MULTI_SET_TOP_LEVEL_KEYS)} (D94)`);
+    }
+  }
+
+  // Top-level networks: exactly set-1..N and front-1..N, each `{ driver: "bridge" }`.
+  const expectedNetworks = [];
+  for (let k = 1; k <= setCount; k += 1) {
+    expectedNetworks.push(setNetworkName(k), frontNetworkName(k));
+  }
+  const topNetworks = parsed.data.get("networks");
+  if (!isMap(topNetworks)) {
+    problems.push(`${label}: multi-set compose must declare top-level networks (${expectedNetworks.join(", ")})`);
+  } else {
+    for (const key of topNetworks.keys()) {
+      if (!expectedNetworks.includes(String(key))) {
+        problems.push(`${label}: top-level network '${key}' is not allowed; expected only ${expectedNetworks.join(", ")}`);
+      }
+    }
+    for (const net of expectedNetworks) {
+      const def = topNetworks.get(net);
+      if (!sameValue(def, { driver: "bridge" })) {
+        problems.push(`${label}: network '${net}' is ${def === undefined ? "missing" : canonicalJson(plainValue(def))}; multi-set networks must be {"driver":"bridge"}`);
+      }
+    }
+  }
+
+  // Top-level volumes: lane-certs (plain) + isolated egress-socket[-k] and peerlink-socket[-k] (tmpfs).
+  const expectedVolumes = new Set([ACME_STATE_VOLUME]);
+  for (let k = 1; k <= setCount; k += 1) {
+    expectedVolumes.add(setVolumeName(EGRESS_VOLUME, k));
+    expectedVolumes.add(setVolumeName(PEERLINK_VOLUME, k));
+  }
+  const topVolumes = parsed.data.get("volumes");
+  if (!isMap(topVolumes)) {
+    problems.push(`${label}: top-level volumes is missing or not a mapping`);
+  } else {
+    for (const key of topVolumes.keys()) {
+      if (!expectedVolumes.has(String(key))) {
+        problems.push(`${label}: top-level volume '${key}' is not allowed in a ${setCount}-set compose`);
+      }
+    }
+    for (const vol of expectedVolumes) {
+      if (!topVolumes.has(vol)) {
+        problems.push(`${label}: top-level volume '${vol}' is missing`);
+        continue;
+      }
+      const def = topVolumes.get(vol);
+      if (vol === ACME_STATE_VOLUME) {
+        const plain = def === null || (isMap(def) && def.size === 0);
+        if (!plain) {
+          problems.push(`${label}: top-level volume '${vol}' must be a plain named volume`);
+        }
+      } else if (!sameValue(def, ENTRY_TMPFS_VOLUME)) {
+        problems.push(`${label}: top-level volume '${vol}' must be exactly ${canonicalJson(ENTRY_TMPFS_VOLUME)}`);
+      }
+    }
+  }
+
+  // Track total memory limit across all services.
+  let totalMemBytes = 0;
+  let allMemLimitsValid = true;
+  const checkServiceMemLimit = (serviceName, service) => {
+    if (!service.has("mem_limit")) {
+      problems.push(`${label}: ${serviceName} must set an explicit hard mem_limit in a multi-set compose`);
+      allMemLimitsValid = false;
+      return null;
+    }
+    const bytes = parseMemLimitBytes(service.get("mem_limit"));
+    if (bytes === null) {
+      problems.push(`${label}: ${serviceName}.mem_limit ${JSON.stringify(plainValue(service.get("mem_limit")))} is not a valid positive memory limit`);
+      allMemLimitsValid = false;
+      return null;
+    }
+    totalMemBytes += bytes;
+    return bytes;
+  };
+
+  // Check `front` service invariants.
+  const frontService = services.get(FRONT_SERVICE);
+  if (isMap(frontService)) {
+    if (frontService.has("volumes")) {
+      problems.push(`${label}: ${FRONT_SERVICE} must have no volumes (no dstack.sock, no ${ACME_STATE_VOLUME}, no sockets)`);
+    }
+    if (frontService.has("environment")) {
+      problems.push(`${label}: ${FRONT_SERVICE} must have no environment`);
+    }
+    for (const key of frontService.keys()) {
+      const k = String(key);
+      if (k === "volumes" || k === "environment") continue;
+      if (!ENTRY_FRONT_KEYS.includes(k)) {
+        problems.push(`${label}: ${FRONT_SERVICE}.${k} is not an allowed service setting; ${FRONT_SERVICE} allows only ${ENTRY_FRONT_KEYS.join(", ")} (D94)`);
+      }
+    }
+    forEachScalar(frontService, (text) => {
+      if (text.includes("$")) {
+        problems.push(`${label}: ${FRONT_SERVICE} contains interpolation '${text}'; ${FRONT_SERVICE} allows no '$' interpolations`);
+      }
+      for (const credential of REGISTRY_ENVS) {
+        if (new RegExp(`\\b${credential}\\b`).test(text)) {
+          problems.push(`${label}: ${FRONT_SERVICE} references ${credential}: the registry credentials belong to pre_launch_script's docker login, never to a service`);
+        }
+      }
+    });
+    checkIsolation(FRONT_SERVICE, frontService, label, problems);
+    if (frontService.get("restart") !== "unless-stopped") {
+      problems.push(`${label}: ${FRONT_SERVICE}.restart must be "unless-stopped"`);
+    }
+    const frontPorts = normalizePorts(frontService.get("ports"), FRONT_SERVICE, label, problems);
+    if (frontPorts !== null && frontPorts.join(",") !== "443:443") {
+      problems.push(`${label}: ${FRONT_SERVICE} publishes ${frontPorts.length === 0 ? "no port" : frontPorts.join(", ")}; ${FRONT_SERVICE} must publish only 443:443`);
+    }
+    if (!sameValue(frontService.get("entrypoint"), ["/usr/local/bin/gray-peerlink"])) {
+      problems.push(`${label}: ${FRONT_SERVICE}.entrypoint must be ["/usr/local/bin/gray-peerlink"]`);
+    }
+    const expectedSetsArg = Array.from({ length: setCount }, (_unused, index) => `${setServiceName("lane", index + 1)}:443`).join(",");
+    const observeCmd = ["-role", "front", "-observe", "-listen", "*:443", "-sets", expectedSetsArg];
+    const activeCmd = ["-role", "front", "-listen", "*:443", "-sets", expectedSetsArg];
+    if (!sameValue(frontService.get("command"), observeCmd) && !sameValue(frontService.get("command"), activeCmd)) {
+      problems.push(`${label}: ${FRONT_SERVICE}.command is ${canonicalJson(plainValue(frontService.get("command")))}; expected ${canonicalJson(observeCmd)} or ${canonicalJson(activeCmd)}`);
+    }
+    const frontNets = readServiceNetworksList(frontService, FRONT_SERVICE, label, problems);
+    const expectedFrontNets = Array.from({ length: setCount }, (_unused, index) => frontNetworkName(index + 1));
+    if (frontNets !== null && [...frontNets].sort().join(",") !== [...expectedFrontNets].sort().join(",")) {
+      problems.push(`${label}: ${FRONT_SERVICE}.networks is ${JSON.stringify(frontNets)}; expected only ${JSON.stringify(expectedFrontNets)}`);
+    }
+    const frontLogging = frontService.get("logging");
+    if (frontLogging === undefined) {
+      problems.push(`${label}: ${FRONT_SERVICE} has no logging block; the default layout fixes it to ${canonicalJson(ENTRY_LOGGING)} (${spec.loggingRef}: Docker's default json-file log never rotates)`);
+    } else if (!sameValue(frontLogging, ENTRY_LOGGING)) {
+      problems.push(`${label}: ${FRONT_SERVICE}.logging is ${canonicalJson(plainValue(frontLogging))}; the default layout fixes it to ${canonicalJson(ENTRY_LOGGING)} (${spec.loggingRef})`);
+    }
+    const frontImage = frontService.get("image");
+    if (typeof frontImage !== "string") {
+      problems.push(`${label}: ${FRONT_SERVICE} names no image`);
+    } else {
+      images.push(frontImage);
+      if (!PINNED_IMAGE.test(frontImage)) {
+        problems.push(`${label}: ${FRONT_SERVICE} image '${frontImage}' is not pinned by @sha256:<64 hex>`);
+      } else if (PLACEHOLDER_DIGEST.test(frontImage) && !options.allowPlaceholderDigest) {
+        problems.push(`${label}: ${FRONT_SERVICE} image '${frontImage}' still has the placeholder digest: set the digest deploy/tee/build.sh printed`);
+      }
+    }
+    if (frontService.has("build")) {
+      problems.push(`${label}: ${FRONT_SERVICE} has a build: section, so the image would be built inside the CVM`);
+    }
+    checkServiceMemLimit(FRONT_SERVICE, frontService);
+    if (!frontService.has("stop_grace_period")) {
+      problems.push(`${label}: ${FRONT_SERVICE} must set stop_grace_period > 15m (e.g. ${FRONT_STOP_GRACE_PERIOD}) so Docker does not kill draining connections after 10s`);
+    } else {
+      const graceMs = parseDurationMs(frontService.get("stop_grace_period"));
+      if (graceMs === null || graceMs <= FRONT_STOP_GRACE_MIN_MS) {
+        problems.push(`${label}: ${FRONT_SERVICE}.stop_grace_period ${JSON.stringify(plainValue(frontService.get("stop_grace_period")))} must be a duration strictly greater than 15m (e.g. ${FRONT_STOP_GRACE_PERIOD})`);
+      }
+    }
+  } else if (frontService !== undefined) {
+    problems.push(`${label}: service '${FRONT_SERVICE}' is not a mapping`);
+  }
+
+  // Per-set isolation checks, cross-set volume/network tracking, and decomposition.
+  const volumeSetOwners = new Map();
+  const networkSetOwners = new Map();
+  const recordOwner = (map, key, setIndex) => {
+    let owners = map.get(key);
+    if (owners === undefined) {
+      owners = new Set();
+      map.set(key, owners);
+    }
+    owners.add(setIndex);
+  };
+
+  let canonicalStride = null;
+  const seenOffsets = new Set();
+  const decomposedSets = [];
+  let replicas = false;
+
+  for (let k = 1; k <= setCount; k += 1) {
+    const laneName = setServiceName("lane", k);
+    const egressName = setServiceName("egress", k);
+    const peerlinkName = setServiceName("peerlink", k);
+    const egressVol = setVolumeName(EGRESS_VOLUME, k);
+    const peerlinkVol = setVolumeName(PEERLINK_VOLUME, k);
+    const setNet = setNetworkName(k);
+    const frontNet = frontNetworkName(k);
+
+    const laneSvc = services.get(laneName);
+    const egressSvc = services.get(egressName);
+    const peerlinkSvc = services.get(peerlinkName);
+    if (!isMap(laneSvc) || !isMap(egressSvc) || !isMap(peerlinkSvc)) continue;
+
+    // No lane/egress/peerlink may publish ports in N > 1 (only `front` publishes 443:443).
+    for (const [svcName, svc] of [[laneName, laneSvc], [egressName, egressSvc], [peerlinkName, peerlinkSvc]]) {
+      if (svc.has("ports")) {
+        problems.push(`${label}: ${svcName} must not publish ports in a multi-set compose; only ${FRONT_SERVICE} publishes 443:443`);
+      }
+    }
+
+    // Per-set network isolation.
+    const laneNets = readServiceNetworksList(laneSvc, laneName, label, problems);
+    if (laneNets !== null) {
+      for (const net of laneNets) recordOwner(networkSetOwners, net, k);
+      const expectedLaneNets = [setNet, frontNet];
+      if ([...laneNets].sort().join(",") !== [...expectedLaneNets].sort().join(",")) {
+        problems.push(`${label}: ${laneName}.networks is ${JSON.stringify(laneNets)}; set ${k} lane must attach only to ${JSON.stringify(expectedLaneNets)}`);
+      }
+    }
+    const egressNets = readServiceNetworksList(egressSvc, egressName, label, problems);
+    if (egressNets !== null) {
+      for (const net of egressNets) recordOwner(networkSetOwners, net, k);
+      if (egressNets.length !== 1 || egressNets[0] !== setNet) {
+        problems.push(`${label}: ${egressName}.networks is ${JSON.stringify(egressNets)}; set ${k} egress must attach only to [${JSON.stringify(setNet)}]`);
+      }
+    }
+    if (peerlinkSvc.has("networks")) {
+      problems.push(`${label}: ${peerlinkName} must not set networks; peerlink keeps network_mode: "none"`);
+    }
+
+    // Per-set volume isolation (record non-bind, non-lane-certs named volume owners across sets).
+    for (const [svcName, svc] of [[laneName, laneSvc], [egressName, egressSvc], [peerlinkName, peerlinkSvc]]) {
+      const { mounts } = mountsOf(svc, svcName, label, []);
+      for (const mount of mounts) {
+        const src = mount.source;
+        if (mount.bind === true || src === "" || src.startsWith("/") || src.startsWith(".") || src.startsWith("~")) continue;
+        if (src === ACME_STATE_VOLUME) continue;
+        recordOwner(volumeSetOwners, src, k);
+        if (src !== egressVol && src !== peerlinkVol) {
+          problems.push(`${label}: ${svcName} (set ${k}) mounts '${src}'; set ${k} may mount only its own socket volumes (${egressVol}, ${peerlinkVol})`);
+        }
+      }
+    }
+
+    // Per-set memory limits.
+    const laneMemBytes = checkServiceMemLimit(laneName, laneSvc);
+    const egressMemBytes = checkServiceMemLimit(egressName, egressSvc);
+    const peerlinkMemBytes = checkServiceMemLimit(peerlinkName, peerlinkSvc);
+    // Ensure egress hard mem_limit is at least its Go soft -memory-limit and disallow wide large-body flags.
+    const egressCmd = egressSvc.get("command");
+    if (isList(egressCmd) && egressCmd.every((arg) => typeof arg === "string")) {
+      const softVal = onceBytes(egressCmd, MEMORY_LIMIT_FLAG, "", label, []);
+      if (egressMemBytes !== null && softVal !== null && egressMemBytes < softVal) {
+        problems.push(`${label}: ${egressName}.mem_limit (${egressMemBytes} bytes) is below its ${MEMORY_LIMIT_FLAG} (${softVal} bytes)`);
+      }
+      if (softVal !== null && softVal > ENTRY_DEFAULT_MEMORY_LIMIT_BYTES) {
+        problems.push(`${label}: ${egressName} sets ${MEMORY_LIMIT_FLAG} ${softVal}; wide large-body limits cannot be combined with a multi-set compose (entry_sets > 1)`);
+      }
+      const inflightVal = onceBytes(egressCmd, INFLIGHT_BODY_FLAG, "", label, []);
+      if (inflightVal !== null && inflightVal > ENTRY_DEFAULT_INFLIGHT_BODY_BYTES) {
+        problems.push(`${label}: ${egressName} sets ${INFLIGHT_BODY_FLAG} ${inflightVal}; wide large-body limits cannot be combined with a multi-set compose (entry_sets > 1)`);
+      }
+      if (egressCmd.some((arg) => goFlag(LARGE_BODY_FLAG.slice(1)).test(arg))) {
+        const slotsVal = onceBytes(egressCmd, LARGE_BODY_FLAG, "", label, []);
+        if (slotsVal !== null && slotsVal > LARGE_BODY_DEFAULT) {
+          problems.push(`${label}: ${egressName} sets ${LARGE_BODY_FLAG} ${slotsVal}; wide large-body limits cannot be combined with a multi-set compose (entry_sets > 1)`);
+        }
+      }
+    }
+
+    // Multi-set composes disallow wide large-body overrides (entrypoint checks host RAM, not container mem_limit).
+    const laneEnv = environmentOf(laneSvc);
+    for (const wideKey of [LARGE_BODY_ENV, JSON_HELD_ENV, JSON_PARSED_HELD_ENV]) {
+      if (laneEnv.has(wideKey)) {
+        problems.push(`${label}: ${laneName} sets ${wideKey}; wide large-body limits cannot be combined with a multi-set compose (entry_sets > 1)`);
+      }
+    }
+
+    // Multi-set lane environment rules: no LANE_CLIENT_FRONT; all-or-none trio with exact values.
+    if (laneEnv.has(CLIENT_FRONT_ENV)) {
+      problems.push(`${label}: ${laneName} sets ${CLIENT_FRONT_ENV}; in a multi-set compose (entry_sets > 1), ${FRONT_SERVICE} replaces per-lane client front`);
+    }
+    const rawLaneEnv = laneSvc.get("environment");
+    const lanePassthrough = new Set(hostEnvironmentNames(laneSvc));
+    for (const key of MULTI_SET_ENVS) {
+      if (lanePassthrough.has(key)) {
+        problems.push(`${label}: ${laneName} sets ${key} without a value; multi-set variables must be measured literals`);
+      }
+      const rawVal = laneEnv.get(key);
+      if (typeof rawVal === "string" && rawVal.includes("$")) {
+        problems.push(`${label}: ${laneName}.${key} interpolates '${rawVal}'; multi-set variables must be measured literals`);
+      }
+    }
+    const presentTrio = MULTI_SET_ENVS.filter((key) => laneEnv.has(key));
+    if (presentTrio.length !== MULTI_SET_ENVS.length) {
+      const missingTrio = MULTI_SET_ENVS.filter((key) => !laneEnv.has(key));
+      problems.push(`${label}: ${laneName} is missing ${missingTrio.join(", ")}; ${MULTI_SET_ENVS.join(", ")} are required together on every lane in a multi-set compose`);
+    } else {
+      const rawSets = laneEnv.get(ENTRY_SETS_ENV);
+      if (rawSets !== String(setCount)) {
+        problems.push(`${label}: ${laneName}.${ENTRY_SETS_ENV} is ${JSON.stringify(rawSets)}; must equal actual set count "${setCount}"`);
+      }
+      const rawStride = laneEnv.get(REPLICA_STRIDE_ENV);
+      let stride = null;
+      if (typeof rawStride !== "string" || !/^[1-9]$/.test(rawStride)) {
+        problems.push(`${label}: ${laneName}.${REPLICA_STRIDE_ENV} is ${JSON.stringify(rawStride)}; must be a decimal integer from 1 to 9`);
+      } else {
+        stride = Number(rawStride);
+        if (setCount * stride > REPLICA_MAX) {
+          problems.push(`${label}: ${laneName}.${REPLICA_STRIDE_ENV} ${stride} with ${setCount} sets exceeds REPLICA_MAX (${REPLICA_MAX})`);
+        }
+        if (canonicalStride === null) {
+          canonicalStride = stride;
+        } else if (stride !== canonicalStride) {
+          problems.push(`${label}: ${laneName}.${REPLICA_STRIDE_ENV} is "${stride}", differing from set 1's "${canonicalStride}"`);
+        }
+      }
+      const rawOffset = laneEnv.get(REPLICA_OFFSET_ENV);
+      const effectiveStride = canonicalStride ?? stride;
+      if (effectiveStride !== null) {
+        const expectedOffset = String((k - 1) * effectiveStride);
+        if (rawOffset !== expectedOffset) {
+          problems.push(`${label}: ${laneName}.${REPLICA_OFFSET_ENV} is ${JSON.stringify(rawOffset)}; expected "${expectedOffset}" for set ${k} with stride ${effectiveStride}`);
+        }
+      }
+      if (typeof rawOffset === "string") {
+        if (seenOffsets.has(rawOffset)) {
+          problems.push(`${label}: ${laneName}.${REPLICA_OFFSET_ENV} "${rawOffset}" duplicates an earlier set's offset`);
+        }
+        seenOffsets.add(rawOffset);
+      }
+    }
+
+    // Build canonical decomposed single-set compose for set k.
+    const cloneForSingleSet = (svc, baseName) => {
+      const copy = new Map();
+      for (const [key, value] of svc) {
+        const keyStr = String(key);
+        if (keyStr === "mem_limit") continue;
+        if (keyStr === "networks" && (baseName === "lane" || baseName === "egress")) continue;
+        if (keyStr === "ports" && baseName === "lane") continue;
+        if (keyStr === "volumes") {
+          copy.set(key, remapVolumesForSet(value, k, egressVol, peerlinkVol));
+        } else if (keyStr === "environment" && baseName === "lane") {
+          copy.set(key, stripMultiSetEnvs(value));
+        } else {
+          copy.set(key, value);
+        }
+      }
+      if (baseName === "lane") copy.set("ports", ["443:443"]);
+      return copy;
+    };
+
+    const singleServices = new Map([
+      ["lane", cloneForSingleSet(laneSvc, "lane")],
+      ["egress", cloneForSingleSet(egressSvc, "egress")],
+      ["peerlink", cloneForSingleSet(peerlinkSvc, "peerlink")],
+    ]);
+    const singleVolumes = new Map();
+    if (isMap(topVolumes)) {
+      if (topVolumes.has(ACME_STATE_VOLUME)) singleVolumes.set(ACME_STATE_VOLUME, topVolumes.get(ACME_STATE_VOLUME));
+      if (topVolumes.has(egressVol)) singleVolumes.set(EGRESS_VOLUME, topVolumes.get(egressVol));
+      if (topVolumes.has(peerlinkVol)) singleVolumes.set(PEERLINK_VOLUME, topVolumes.get(peerlinkVol));
+    }
+    const singleData = new Map([
+      ["name", parsed.data.get("name")],
+      ["services", singleServices],
+      ["volumes", singleVolumes],
+    ]);
+
+    const setSpec = { ...spec, label: `${label} (set ${k})` };
+    const setImages = [];
+    const setReplicas = checkDefaultSingleSet(singleData, singleServices, setImages, options, setSpec, problems, { allowMultiSetEnvs: false });
+    images.push(...setImages);
+    if (k === 1) replicas = setReplicas;
+    else if (setReplicas !== replicas) {
+      problems.push(`${label}: set ${k} disagrees with set 1 on replica domain settings`);
+    }
+
+    decomposedSets.push({
+      k,
+      laneName,
+      egressName,
+      peerlinkName,
+      laneEnv,
+      rawLaneEnvIsMap: isMap(rawLaneEnv),
+      singleServices,
+      memLimits: { lane: laneMemBytes, egress: egressMemBytes, peerlink: peerlinkMemBytes },
+    });
+  }
+
+  // Explicit cross-set socket volume and network sharing checks.
+  for (const [vol, owners] of volumeSetOwners) {
+    if (owners.size > 1) {
+      problems.push(`${label}: socket volume '${vol}' is shared across sets ${[...owners].sort((a, b) => a - b).join(", ")}; only ${ACME_STATE_VOLUME} may be shared`);
+    }
+  }
+  for (const [net, owners] of networkSetOwners) {
+    if (owners.size > 1) {
+      problems.push(`${label}: network '${net}' is shared across sets ${[...owners].sort((a, b) => a - b).join(", ")}; each set must use its own isolated networks`);
+    }
+  }
+
+  // Cross-set parity: sets 2..N must be identical to set 1 in every field except allowed per-set differences
+  // (service names, socket volume names, network names, and LANE_REPLICA_OFFSET).
+  if (decomposedSets.length >= 2) {
+    const base = decomposedSets[0];
+    for (const current of decomposedSets.slice(1)) {
+      if (current.rawLaneEnvIsMap !== base.rawLaneEnvIsMap) {
+        problems.push(`${label}: ${current.laneName}.environment form differs from set 1 (lane.environment)`);
+      }
+      for (const [key, value] of current.laneEnv) {
+        if (key === REPLICA_OFFSET_ENV) continue;
+        if (!base.laneEnv.has(key)) {
+          problems.push(`${label}: ${current.laneName}.environment has extra variable '${key}' not present in lane (all sets must share identical environment except ${REPLICA_OFFSET_ENV})`);
+        } else if (base.laneEnv.get(key) !== value) {
+          problems.push(`${label}: ${current.laneName}.environment.${key} (${JSON.stringify(value)}) differs from lane (${JSON.stringify(base.laneEnv.get(key))})`);
+        }
+      }
+      for (const key of base.laneEnv.keys()) {
+        if (key === REPLICA_OFFSET_ENV) continue;
+        if (!current.laneEnv.has(key)) {
+          problems.push(`${label}: ${current.laneName}.environment is missing variable '${key}' present in lane`);
+        }
+      }
+      for (const [role, svcName] of [["lane", current.laneName], ["egress", current.egressName], ["peerlink", current.peerlinkName]]) {
+        if (current.memLimits[role] !== base.memLimits[role]) {
+          problems.push(`${label}: ${svcName}.mem_limit differs from set 1 (${role}.mem_limit)`);
+        }
+        const curSvc = current.singleServices.get(role);
+        const baseSvc = base.singleServices.get(role);
+        const allKeys = new Set([...baseSvc.keys(), ...curSvc.keys()].map(String));
+        for (const field of allKeys) {
+          if (role === "lane" && field === "environment") continue;
+          if (baseSvc.has(field) !== curSvc.has(field) || !sameValue(curSvc.get(field), plainValue(baseSvc.get(field)))) {
+            problems.push(`${label}: ${svcName}.${field} differs from set 1 (${role}.${field}); sets may differ only in service names, socket volumes, networks and ${REPLICA_OFFSET_ENV}`);
+          }
+        }
+      }
+    }
+  }
+
+  // Global single-image parity across front and all sets.
+  if (images.length > 0 && new Set(images).size !== 1) {
+    problems.push(`${label}: the services run different images (${[...new Set(images)].join(", ")}); all must name the one audited digest`);
+  }
+  const placeholders = images.filter((image) => PLACEHOLDER_DIGEST.test(image));
+  const real = images.filter((image) => !PLACEHOLDER_DIGEST.test(image));
+  if (placeholders.length > 0 && real.length > 0) {
+    problems.push(`${label}: a real digest sits next to a placeholder; all image lines must be the same placeholder before --image substitutes one digest`);
+  }
+
+  // Total memory limit budget across all services must stay strictly below tdx.large host RAM (8,192 MiB)
+  // and within MULTI_SET_MAX_MEM_LIMIT_BYTES (7,168 MiB, leaving 326 MiB below 7,494 MiB measured guest MemTotal).
+  if (allMemLimitsValid) {
+    const hostRamBytes = ENTRY_HOST_RAM_BYTES[MULTI_SET_ENTRY_SHAPE];
+    const totalMiB = Math.ceil(totalMemBytes / (1024 ** 2));
+    const capMiB = MULTI_SET_MAX_MEM_LIMIT_BYTES / (1024 ** 2);
+    const hostMiB = hostRamBytes / (1024 ** 2);
+    if (totalMemBytes >= hostRamBytes) {
+      problems.push(`${label}: sum of mem_limit across all services is ${totalMiB} MiB, which meets or exceeds ${MULTI_SET_ENTRY_SHAPE} host RAM (${hostMiB} MiB; container budget cap ${capMiB} MiB)`);
+    } else if (totalMemBytes > MULTI_SET_MAX_MEM_LIMIT_BYTES) {
+      problems.push(`${label}: sum of mem_limit across all services is ${totalMiB} MiB, exceeding the ${capMiB} MiB container budget cap on ${MULTI_SET_ENTRY_SHAPE} (${TDX_LARGE_MEASURED_GUEST_MEM_MIB} MiB measured guest MemTotal minus ${TDX_LARGE_MEASURED_GUEST_MEM_MIB - capMiB} MiB OS/dstack/dockerd reserve)`);
+    }
+  }
+
+  return replicas;
+}
+
+/**
  * The measured compose's gate (D58). It parses the file with the `yaml` package, not line patterns:
  * a flow-style port list, a long-form port map, a `privileged: true`, a dropped isolation field or a
  * volume shared with egress is refused before the bytes are measured. `allowPlaceholders` is the
@@ -1920,13 +2690,22 @@ export function checkCompose(composeText, options = {}) {
     return { problems, images, replicas };
   }
   const names = [...parsed.services.keys()].map(String).sort();
+  const isMultiSet = spec.name === "default" && names.some((name) => name === FRONT_SERVICE || /^(?:lane|egress|peerlink)-/.test(name));
+  if (isMultiSet) {
+    replicas = checkMultiSetCompose(parsed, options, spec, problems, images);
+    return { problems, images, replicas };
+  }
   if (names.join(",") !== [...spec.services].sort().join(",")) {
     problems.push(`${label} must define exactly the ${listText(spec.services)} services (found ${names.join(", ") || "none"})`);
+  }
+  if (spec.name === "default") {
+    replicas = checkDefaultSingleSet(parsed.data, parsed.services, images, options, spec, problems, { allowMultiSetEnvs: false });
+    return { problems, images, replicas };
   }
   for (const name of spec.services) {
     const service = parsed.services.get(name);
     if (!isMap(service)) continue;
-    checkIsolation(name, service, label, problems, spec.name === "default" ? PEERLINK_SERVICE : undefined);
+    checkIsolation(name, service, label, problems, undefined);
     for (const credential of REGISTRY_ENVS) {
       let referenced = false;
       forEachScalar(service, (text) => {
@@ -1941,40 +2720,20 @@ export function checkCompose(composeText, options = {}) {
   checkVolumesAndPorts(parsed.services, parsed.data, spec, problems);
   checkCertificateKey(parsed.services, spec, problems);
   checkLogging(parsed.services, spec, problems);
-  if (spec.name === "stack") {
-    checkStackLaneEnvironment(parsed.services, label, problems);
-    checkStackPeerlink(parsed.services, label, problems);
-    checkStackKmsUrl(parsed.services, label, problems);
-    checkStackImages(parsed.services, images, options, label, problems);
-    checkStackEnvironmentForm(parsed.services, label, problems);
-    checkStackFixed(parsed.services, label, problems);
-    checkStackBodyProfile(parsed.services, label, problems);
-    checkStackLaneListen(parsed.services, label, problems);
-    checkStackLaneKeyId(parsed.services, label, problems);
-    checkStackUsers(parsed.services, label, problems);
-    checkStackNetworks(parsed.data, label, problems);
-    checkStackVolumes(parsed.data, label, problems);
-    checkStackNotEntry(parsed.services, label, problems);
-    checkStackEnvironmentNames(parsed.services, label, problems);
-  } else {
-    checkImages(parsed.services, images, options, problems);
-    checkEntryVolumes(parsed.data, label, problems);
-    checkEntryPeers(parsed.services, label, problems);
-    checkEntryRoutes(parsed.services, label, problems);
-    checkEntryPeerlink(parsed.services, label, problems);
-    replicas = checkEntryReplica(parsed.services, options, label, problems);
-    checkEntryExtraTls(parsed.services, options, label, problems);
-    checkConsoleOrigin(parsed.services, label, problems);
-    checkApiForward(parsed.services, label, problems);
-    // The stack settings are what makes the entrypoint render the relay listener (S28); the default
-    // layout has no relay network, so none of them belongs there.
-    for (const [name, service] of parsed.services) {
-      if (!isMap(service)) continue;
-      for (const key of [...Object.keys(STACK_LANE_ENVIRONMENT), STACK_LANE_POLL, PEER_ENTRIES_ENV, KMS_URL_ENV]) {
-        if (environmentOf(service).has(key)) problems.push(`${label}: ${name} sets ${key}, which only the relay-stack layout's lane sets (S28)`);
-      }
-    }
-  }
+  checkStackLaneEnvironment(parsed.services, label, problems);
+  checkStackPeerlink(parsed.services, label, problems);
+  checkStackKmsUrl(parsed.services, label, problems);
+  checkStackImages(parsed.services, images, options, label, problems);
+  checkStackEnvironmentForm(parsed.services, label, problems);
+  checkStackFixed(parsed.services, label, problems);
+  checkStackBodyProfile(parsed.services, label, problems);
+  checkStackLaneListen(parsed.services, label, problems);
+  checkStackLaneKeyId(parsed.services, label, problems);
+  checkStackUsers(parsed.services, label, problems);
+  checkStackNetworks(parsed.data, label, problems);
+  checkStackVolumes(parsed.data, label, problems);
+  checkStackNotEntry(parsed.services, label, problems);
+  checkStackEnvironmentNames(parsed.services, label, problems);
   checkInterpolation(parsed.data, spec, problems);
   checkSeed(parsed.services, label, problems);
   checkIdentity(parsed.services, parsed.data, options, spec, problems);
@@ -2273,10 +3032,17 @@ function checkReleaseKeys(services, options, label, problems) {
  * is "true", never `-relay-listen` (the stack layout's, which egress refuses beside -peer), and every PEER_* override on
  * lane is inside its @gray/config row's bounds. An entry needs the keys too (checkReleaseKeys holds both layouts to them).
  */
-function checkEntryPeers(services, label, problems) {
+function checkEntryPeers(services, label, problems, { allowMultiSetEnvs = false } = {}) {
   const lane = services.get("lane");
   if (!isMap(lane)) return;
   const environment = environmentOf(lane);
+  if (!allowMultiSetEnvs) {
+    for (const key of MULTI_SET_ENVS) {
+      if (environment.has(key)) {
+        problems.push(`${label}: lane sets ${key}, which is only allowed in a multi-set compose (entry_sets > 1)`);
+      }
+    }
+  }
   const peers = environment.get(PEERS_ENV);
   if (peers !== "true" && peers !== "false") {
     problems.push(`${label}: lane must set ${PEERS_ENV} to "true" or "false" (the generator's --lane-peers): whether this lane is an entry for the relay stacks is a measured decision (routing PR 9)`);
@@ -3026,7 +3792,11 @@ function applyComposeFlags(composeText, options) {
   if (options.clientFront !== undefined) {
     if (layoutSpec(options).name === "stack") throw new Error("--client-front is not a stack compose value: a stack VM's requests arrive through its peerlink");
     if (!CLIENT_FRONTS.includes(options.clientFront)) throw new Error(`--client-front '${options.clientFront}' is not on, off or observe`);
-    measured = addEnvLineAfter(measured, PEERS_ENV, CLIENT_FRONT_ENV, options.clientFront, "--client-front");
+    // When entry_sets > 1, client_front only controls whether the standalone `front` service omits `-observe` and is
+    // never rendered into lane / lane-k environment.
+    if (parseEntrySets(options.entrySets, layoutSpec(options).name) === 1) {
+      measured = addEnvLineAfter(measured, PEERS_ENV, CLIENT_FRONT_ENV, options.clientFront, "--client-front");
+    }
   }
   if (options.routingCongestionMode !== undefined) {
     if (layoutSpec(options).name === "stack") throw new Error("--routing-congestion-mode is not a stack compose value: only the entry ranks routes");
@@ -3270,6 +4040,186 @@ function checkSupplyGate(json, appCompose, options) {
   return stack;
 }
 
+/** Plain JSON-serializable clone using normal objects (`{}`), safe for `yaml.stringify`. */
+function toRegularPlain(value) {
+  if (isMap(value)) {
+    const out = {};
+    for (const [key, member] of value) out[String(key)] = toRegularPlain(member);
+    return out;
+  }
+  if (isList(value)) return value.map(toRegularPlain);
+  if (value !== null && typeof value === "object") {
+    const out = {};
+    for (const [key, member] of Object.entries(value)) out[key] = toRegularPlain(member);
+    return out;
+  }
+  return value;
+}
+
+/** Double-quoted YAML scalar node (matches compose.yaml's quoting for env values, ports, logging options and args). */
+function quotedScalar(text) {
+  const node = new Scalar(String(text));
+  node.type = Scalar.QUOTE_DOUBLE;
+  return node;
+}
+
+/** Flow-style YAML sequence of double-quoted strings (matches compose.yaml's entrypoint and command lines). */
+function quotedFlowList(doc, items) {
+  const seq = doc.createNode(items.map((item) => quotedScalar(item)));
+  seq.flow = true;
+  return seq;
+}
+
+/** Mapping whose string values are all double-quoted (matches compose.yaml's environment and logging.options). */
+function quotedMap(obj) {
+  const out = {};
+  for (const [key, value] of Object.entries(obj)) out[key] = quotedScalar(value);
+  return out;
+}
+
+/**
+ * Expand a single-set default-layout compose into an `N`-set (`N = 2` or `3`) compose with one `front` container,
+ * isolated per-set socket volumes (`egress-socket[-k]`, `peerlink-socket[-k]`), shared `lane-certs`, isolated per-set
+ * networks (`set-k`, `front-k`), explicit hard `mem_limit` on every service, and `LANE_ENTRY_SETS` /
+ * `LANE_REPLICA_OFFSET` / `LANE_REPLICA_STRIDE` on every lane.
+ */
+function expandMultiSetCompose(singleSetComposeText, { entrySets, clientFront }) {
+  const parsed = parseCompose(singleSetComposeText);
+  if (parsed.error !== undefined) throw new Error(`compose.yaml ${parsed.error}`);
+  const lane = parsed.services.get("lane");
+  const egress = parsed.services.get("egress");
+  const peerlink = parsed.services.get("peerlink");
+  if (!isMap(lane) || !isMap(egress) || !isMap(peerlink)) {
+    throw new Error("compose.yaml must define lane, egress and peerlink before expanding into multiple entry sets");
+  }
+
+  const doc = new Document();
+  const laneImage = lane.get("image");
+  const egressMemLimit = MULTI_SET_MEM_LIMITS.egress;
+  const laneMemLimit = MULTI_SET_MEM_LIMITS.lane[entrySets];
+  const peerlinkMemLimit = MULTI_SET_MEM_LIMITS.peerlink;
+  const frontMemLimit = MULTI_SET_MEM_LIMITS.front;
+
+  const frontSets = Array.from({ length: entrySets }, (_unused, index) => `${setServiceName("lane", index + 1)}:443`).join(",");
+  const frontCommand = clientFront === "on"
+    ? ["-role", "front", "-listen", "*:443", "-sets", frontSets]
+    : ["-role", "front", "-observe", "-listen", "*:443", "-sets", frontSets];
+  const frontNetworks = Array.from({ length: entrySets }, (_unused, index) => frontNetworkName(index + 1));
+  const loggingBlock = (value) => ({
+    driver: value.driver,
+    options: quotedMap(value.options),
+  });
+
+  const services = {};
+  services[FRONT_SERVICE] = {
+    image: laneImage,
+    restart: "unless-stopped",
+    ports: [quotedScalar("443:443")],
+    entrypoint: quotedFlowList(doc, ["/usr/local/bin/gray-peerlink"]),
+    command: quotedFlowList(doc, frontCommand),
+    networks: frontNetworks,
+    read_only: true,
+    cap_drop: ["ALL"],
+    security_opt: ["no-new-privileges:true"],
+    ulimits: { core: 0 },
+    mem_limit: frontMemLimit,
+    stop_grace_period: FRONT_STOP_GRACE_PERIOD,
+    logging: loggingBlock(ENTRY_LOGGING),
+  };
+
+  const baseLane = toRegularPlain(lane);
+  const baseEgress = toRegularPlain(egress);
+  const basePeerlink = toRegularPlain(peerlink);
+  const remapMountList = (volumes, egressVol, peerlinkVol) => volumes.map((entry) => {
+    if (typeof entry !== "string") return entry;
+    if (entry.startsWith(`${EGRESS_VOLUME}:`)) return `${egressVol}${entry.slice(EGRESS_VOLUME.length)}`;
+    if (entry.startsWith(`${PEERLINK_VOLUME}:`)) return `${peerlinkVol}${entry.slice(PEERLINK_VOLUME.length)}`;
+    return entry;
+  });
+
+  const networks = {};
+  const volumes = { [ACME_STATE_VOLUME]: {} };
+
+  for (let k = 1; k <= entrySets; k += 1) {
+    const laneName = setServiceName("lane", k);
+    const egressName = setServiceName("egress", k);
+    const peerlinkName = setServiceName("peerlink", k);
+    const egressVol = setVolumeName(EGRESS_VOLUME, k);
+    const peerlinkVol = setVolumeName(PEERLINK_VOLUME, k);
+    const setNet = setNetworkName(k);
+    const frontNet = frontNetworkName(k);
+
+    const laneEnv = quotedMap({
+      ...baseLane.environment,
+      [ENTRY_SETS_ENV]: String(entrySets),
+      [REPLICA_OFFSET_ENV]: String((k - 1) * MULTI_SET_STRIDE),
+      [REPLICA_STRIDE_ENV]: String(MULTI_SET_STRIDE),
+    });
+    const laneEntry = {};
+    for (const [key, value] of Object.entries(baseLane)) {
+      if (key === "ports") continue;
+      if (key === "environment") {
+        laneEntry.networks = [setNet, frontNet];
+        laneEntry.environment = laneEnv;
+      } else if (key === "volumes") {
+        laneEntry.volumes = remapMountList(value, egressVol, peerlinkVol);
+      } else if (key === "logging") {
+        laneEntry.mem_limit = laneMemLimit;
+        laneEntry.logging = loggingBlock(value);
+      } else {
+        laneEntry[key] = toRegularPlain(value);
+      }
+    }
+    if (!Object.hasOwn(laneEntry, "networks")) laneEntry.networks = [setNet, frontNet];
+    if (!Object.hasOwn(laneEntry, "mem_limit")) laneEntry.mem_limit = laneMemLimit;
+    services[laneName] = laneEntry;
+
+    const egressEntry = {};
+    for (const [key, value] of Object.entries(baseEgress)) {
+      if (key === "entrypoint" || key === "command") {
+        egressEntry[key] = quotedFlowList(doc, value);
+      } else if (key === "volumes") {
+        egressEntry.networks = [setNet];
+        egressEntry.volumes = remapMountList(value, egressVol, peerlinkVol);
+      } else if (key === "logging") {
+        egressEntry.mem_limit = egressMemLimit;
+        egressEntry.logging = loggingBlock(value);
+      } else {
+        egressEntry[key] = toRegularPlain(value);
+      }
+    }
+    if (!Object.hasOwn(egressEntry, "networks")) egressEntry.networks = [setNet];
+    if (!Object.hasOwn(egressEntry, "mem_limit")) egressEntry.mem_limit = egressMemLimit;
+    services[egressName] = egressEntry;
+
+    const peerlinkEntry = {};
+    for (const [key, value] of Object.entries(basePeerlink)) {
+      if (key === "entrypoint" || key === "command") {
+        peerlinkEntry[key] = quotedFlowList(doc, value);
+      } else if (key === "network_mode") {
+        peerlinkEntry.network_mode = quotedScalar(value);
+      } else if (key === "volumes") {
+        peerlinkEntry.volumes = remapMountList(value, egressVol, peerlinkVol);
+      } else if (key === "logging") {
+        peerlinkEntry.mem_limit = peerlinkMemLimit;
+        peerlinkEntry.logging = loggingBlock(value);
+      } else {
+        peerlinkEntry[key] = toRegularPlain(value);
+      }
+    }
+    if (!Object.hasOwn(peerlinkEntry, "mem_limit")) peerlinkEntry.mem_limit = peerlinkMemLimit;
+    services[peerlinkName] = peerlinkEntry;
+
+    networks[setNet] = { driver: "bridge" };
+    networks[frontNet] = { driver: "bridge" };
+    volumes[egressVol] = toRegularPlain(ENTRY_TMPFS_VOLUME);
+    volumes[peerlinkVol] = toRegularPlain(ENTRY_TMPFS_VOLUME);
+  }
+
+  doc.contents = doc.createNode({ name: parsed.data.get("name"), services, networks, volumes }, { aliasDuplicateObjects: false });
+  return doc.toString({ lineWidth: 0 });
+}
+
 /**
  * The app-compose file's text. Sorted keys and no trailing newline, so the bytes are canonical: the
  * customer may hash either the file or dstack's normalized form and get one value. A stack render also
@@ -3278,6 +4228,13 @@ function checkSupplyGate(json, appCompose, options) {
 export function renderAppCompose(composeText, options = {}) {
   const target = targetOf(options);
   const spec = layoutSpec(options);
+  const entrySets = parseEntrySets(options.entrySets, spec.name);
+  if (entrySets > 1 && options.entryShape !== MULTI_SET_ENTRY_SHAPE) {
+    throw new Error(`--entry-sets ${entrySets} requires --entry-shape "${MULTI_SET_ENTRY_SHAPE}" (got ${options.entryShape === undefined ? "none" : JSON.stringify(options.entryShape)})`);
+  }
+  if (entrySets > 1 && options.laneLargeBodies !== undefined) {
+    throw new Error(`--lane-large-bodies '${options.laneLargeBodies}' cannot be combined with --entry-sets ${entrySets}: wide large-body limits require a single-set tdx.large VM`);
+  }
   const deployed = applyComposeFlags(composeText, options);
   let measured;
   if (spec.name === "stack") {
@@ -3285,6 +4242,9 @@ export function renderAppCompose(composeText, options = {}) {
   } else {
     if (options.relayImage !== undefined) throw new Error("--relay-image is only for --layout stack");
     measured = options.image === undefined ? deployed : substituteImage(deployed, options.image);
+    if (entrySets > 1) {
+      measured = expandMultiSetCompose(measured, { entrySets, clientFront: options.clientFront });
+    }
   }
   const appCompose = appComposeFor(measured, options);
   const json = canonicalJson(appCompose);
@@ -3318,6 +4278,8 @@ const USAGE = `usage: app-compose.mjs [--check] [--out <file>] [--compose <file>
   [--lane-video-v25-wire off|on (default layout only: Video Protocol v2.5 wire fields and v2.5 offer routing)]
   [--lane-fides-upstreams off|on (default layout only: fides-cvm/v1 attested upstreams; on also gives egress -fides-upstreams)]
   [--lane-large-bodies wide (default layout only: 8 bodies above 4 MiB at once and 256 MiB of JSON, for the larger machine)]
+  [--entry-sets 1|2 (default layout only: isolated entry sets behind one front container; 2 requires tdx.large)]
+  [--entry-shape tdx.medium|tdx.large (default layout only: VM shape check for multi-set composes)]
   [--peer-entries <name>[,<name>...] (stack layout only: the entries the VM dials first)]
   [--kms-url <https url> (stack layout only: an app on an on-chain KMS, whose lane keeps the KMS lease)]
   [--image <name@sha256:<64 hex>>] [--pre-launch <file>] [--allow-placeholders]
@@ -3327,7 +4289,7 @@ const VALUE_OPTIONS = new Set([
   "--out", "--compose", "--image", "--target", "--kms-ca-pubkey", "--deploy-env", "--tls-domain", "--bridge-url",
   "--keyset-not-after", "--scheduler-pick-ms", "--layout", "--pre-launch", "--release-public-key",
   "--release-freshness-public-key", "--lane-peers", "--gateway-enabled", "--tunnel-ticket-public-key",
-  "--lane-private-pools", "--client-front", "--routing-congestion-mode", "--lane-video-v25-wire", "--lane-fides-upstreams", "--lane-large-bodies", "--peer-entries", "--kms-url",
+  "--lane-private-pools", "--client-front", "--routing-congestion-mode", "--lane-video-v25-wire", "--lane-fides-upstreams", "--lane-large-bodies", "--entry-sets", "--entry-shape", "--peer-entries", "--kms-url",
   "--tls-replica-domain-pattern", "--tls-extra-domains", "--tls-extra-replica-patterns", "--console-origin", "--api-origin", "--api-forward-public-key",
 ]);
 const BOOLEAN_OPTIONS = new Set(["--check", "--allow-placeholders", "--help"]);
@@ -3399,6 +4361,8 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     laneVideoV25Wire: values["--lane-video-v25-wire"],
     laneFidesUpstreams: values["--lane-fides-upstreams"],
     laneLargeBodies: values["--lane-large-bodies"],
+    entrySets: values["--entry-sets"],
+    entryShape: values["--entry-shape"],
     gatewayEnabled: values["--gateway-enabled"],
     peerEntries: values["--peer-entries"],
     kmsUrl: values["--kms-url"],
@@ -3415,7 +4379,7 @@ export function main(argv = process.argv.slice(2), log = console.log) {
     writeFileSync(out, rendered.json);
   }
 
-  const images = checkCompose(rendered.composeText, { target: rendered.target, layout }).images;
+  const images = checkCompose(rendered.composeText, { target: rendered.target, layout, entryShape: values["--entry-shape"] }).images;
   log(`${check ? "checked" : "wrote"} ${out} (${rendered.json.length} bytes)`);
   log(`  layout       ${spec.name} (${composePath})`);
   log(`  target       ${rendered.target}${rendered.target === "phala" ? " (Phala-normalized; key_provider_id set; D101)" : ""}`);
