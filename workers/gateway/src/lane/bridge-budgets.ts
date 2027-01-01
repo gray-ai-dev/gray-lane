@@ -1,4 +1,5 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
+import type { BodyScanTrapStage } from "@gray/json";
 import type { JsonBodyRefusal, LargeBodyRefusal } from "./body-limits.ts";
 import type { LargeBodyBlock, LargeBodyWaitEnd } from "./large-body-line.ts";
 import { laneSafeLog } from "./hooks.ts";
@@ -26,6 +27,23 @@ export function warnSlowBridgeCall(call: SlowBridgeCall): void {
 /** Emits one structured, content-free warning line through `laneSafeLog` via the single shared `console.warn` emitter. */
 export function emitLaneSafeWarn(event: Record<string, unknown>): void {
   emitStructuredLog(laneSafeLog(event), { stream: "warn" });
+}
+
+/**
+ * Emits one structured, content-free error line when the fused WASM JSON body scanner traps.
+ * Carries only the fixed event name, lifecycle stage (`init` | `push` | `finish`), and optional
+ * opaque `request_id` — never error text or customer body content.
+ */
+export function logBodyScanTrapped(stage: BodyScanTrapStage, requestId?: string): void {
+  emitStructuredLog(
+    laneSafeLog({
+      level: "error",
+      event: "lane_body_scan_trapped",
+      stage,
+      ...(requestId === undefined ? {} : { request_id: requestId }),
+    }),
+    { stream: "error" },
+  );
 }
 
 /**

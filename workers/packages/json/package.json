@@ -5,7 +5,10 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./read-capped": "./src/read-capped.ts"
+    "./body-scan": "./src/body-scan.ts",
+    "./read-capped": "./src/read-capped.ts",
+    "./workerd": "./src/workerd.ts",
+    "./node": "./src/node.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

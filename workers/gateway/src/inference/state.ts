@@ -12,7 +12,7 @@ import type { BilledInput } from "@gray/holds";
 import type { Json, JsonObject } from "@gray/json";
 import type { EvidenceServiceTier } from "@gray/ledger-keys";
 import { NO_PRICING_FEATURES, type CanonicalRequest, type PromptUnits, type Protocol, type RequestedPricingFeatures } from "@gray/protocol";
-import { type ConversationSource, DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type RoutingPoolRefusal, type SessionKind } from "@gray/routing";
+import { type ConversationSource, DEFAULT_ROUTING_POLICY, hourlyExploreSeed, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type RoutingPoolRefusal, type SessionKind } from "@gray/routing";
 import type { Translation } from "@gray/translation";
 import { RateUnit } from "../admission.ts";
 import type { RequestBudget } from "../budget.ts";
@@ -414,6 +414,13 @@ export interface RoutingState {
  * was made of; null while its preference keeps it from going back to a provider (affinity off, an order).
  */
   session: { readonly key: string; readonly kind: SessionKind } | null;
+/**
+ * Exploration seed precomputed once per model attempt for client sessions (`hourlyExploreSeed(session.key, now)` in
+ * serve-model.ts), so admission hold sizing (`admission.ts`) and utility ranking (`ranking.ts`) share the exact same
+ * UTC-hour bucket even across an hour boundary, while independent entry replicas agree within the same hour. Null for
+ * non-client sessions or before session derivation.
+ */
+  exploreSeed: string | null;
 /** The session's provider when the model was ranked, its live record's endpoint; null for none. */
   sessionProvider: string | null;
 /** When the session's live record was established when the model was ranked; null for none. */
@@ -997,6 +1004,22 @@ export function presetFloor(run: { readonly facts: { readonly privatePoolId: str
   return run.routing.routingStated.minAvailability || run.facts.privatePoolId !== null ? null : run.routing.routingParams.minAvailability;
 }
 
+/**
+ * The exploration seed (`UtilityAsk.exploreSeed`) for the active model attempt: for non-declined client sessions, the
+ * UTC-hour-bucketed `hourlyExploreSeed` computed once per model attempt (so admission hold sizing and ranking agree even
+ * across a UTC hour boundary, and independent entry replicas roll identically within an hour while long-lived sessions
+ * re-roll each hour); for declined redraws and non-client sessions, `requestKey`.
+ */
+export function requestExploreSeed(
+  run: { readonly routing: Pick<RoutingState, "session" | "exploreSeed"> },
+  requestKey: string,
+  nowMs: number,
+  sessionDeclined = false,
+): string {
+  if (sessionDeclined || run.routing.session?.kind !== "client") return requestKey;
+  return (run.routing.exploreSeed ??= hourlyExploreSeed(run.routing.session.key, nowMs));
+}
+
 export function newRoutingState(): RoutingState {
   return {
     snapshot: null,
@@ -1034,6 +1057,7 @@ export function newRoutingState(): RoutingState {
     affinityKey: null,
     conversationSource: null,
     session: null,
+    exploreSeed: null,
     sessionProvider: null,
     sessionEstablishedAt: null,
     sessionRouteFailed: false,

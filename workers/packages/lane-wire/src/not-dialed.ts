@@ -20,6 +20,8 @@ export const PEER_REFUSAL_STATUS = Object.freeze({
   route_unconfigured: 404,
   /** Check 6: the route is another relay's. */
   foreign_relay: 403,
+  /** Internal error on the stack VM before dialing any vendor (e.g. body scanner trap): never blame the relay. */
+  entry_internal: 500,
 } as const);
 export type PeerRefusalCode = keyof typeof PEER_REFUSAL_STATUS;
 export const PEER_REFUSAL_CODES = Object.keys(PEER_REFUSAL_STATUS) as [PeerRefusalCode, ...PeerRefusalCode[]];
@@ -174,12 +176,15 @@ export function isEgressRelayChangeRefusal(code: string | null | undefined): cod
 /**
  * The word a receipt's `peer.failed` records for an unsent hop code. `peer_session_full` (peerlink's capacity refusal:
  * every session of the boot at its stream cap, or the stack VM's accept backlog full) is recorded as
- * `peer_session_refused`, which is true of it and is the word every published verifier takes: `PEER_FAILED_CODES` (and
- * `lane-verify`'s grammar with it) stays as it is. The routing reads the wire code. Every other code is its own word.
+ * `peer_session_refused`, and `entry_internal` (stack VM internal refusal before dialing any vendor) is recorded as
+ * `peer_invalid`, which are the words every published verifier takes: `PEER_FAILED_CODES` (and `lane-verify`'s grammar
+ * with it) stays as it is. The routing reads the wire code. Every other code is its own word.
  * lane/IMPLEMENTATION_NOTES.md "peer.failed for a full session".
  */
-export function peerFailedReceiptCode<C extends string>(code: C): C | "peer_session_refused" {
-  return code === "peer_session_full" ? "peer_session_refused" : code;
+export function peerFailedReceiptCode<C extends string>(code: C): C | "peer_session_refused" | "peer_invalid" {
+  if (code === "peer_session_full") return "peer_session_refused";
+  if (code === "entry_internal") return "peer_invalid";
+  return code;
 }
 
 /** Stack VM's 503 overload refusal before any frame (`workers/gateway/src/lane/backend.ts` `peerOverloaded`). */

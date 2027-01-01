@@ -16,6 +16,7 @@ import { ModelApiRun, modelApi } from "../apis.ts";
 import { CountTokensRun } from "../count-tokens.ts";
 import { entryStandardApi } from "./standard-api.ts";
 import { InferenceRun } from "../inference.ts";
+import "./body-scanner.ts";
 import "./policy-interpreter.ts";
 import { ATTESTATION_MAX_CONCURRENT, ATTESTATION_PUBLIC_BURST, ATTESTATION_PUBLIC_REFILL_PER_SECOND, AttestationFailureError, AttestationGuard, attestationFor, attestationSlot } from "./attestation.ts";
 import { calibrateLaneStep, calibrationLogRecord, LaneCalibrationError } from "./calibration.ts";

@@ -81,19 +81,23 @@ function mergeText(prior: TextHistory, increment: TextSums, atMs: number, rules:
     avail = { s: scaled(avail.s, g, increment.s), f: scaled(avail.f, g, increment.f), at: later(avail.at, atMs) };
   }
   if (increment.n > 0) {
+    const staleGap = rules.staleResetTpsMs !== undefined && tps.at !== null && atMs - tps.at > rules.staleResetTpsMs;
     const below = rules.floorHalfLifeTpsMs;
-    const g =
-      below !== undefined && tpsCount >= rules.floorTps
+    const g = staleGap
+      ? 0
+      : below !== undefined && tpsCount >= rules.floorTps
         ? decayFactorBelowFloor(tps.n, tps.at, atMs, rules.halfLifeTpsMs, rules.floorTps, below, rules.floorMinTps)
         : decayFactor(tps.n, tps.at, atMs, rules.halfLifeTpsMs, rules.floorTps);
     tps = { tokens: scaled(tps.tokens, g, increment.tokens), decodeMs: scaled(tps.decodeMs, g, increment.decodeMs), n: scaled(tps.n, g, increment.n), at: later(tps.at, atMs) };
     tpsCount += increment.n;
   }
   if (increment.ttft.length > 0) {
+    const staleGap = rules.staleResetTtftMs !== undefined && ttft.at !== null && atMs - ttft.at > rules.staleResetTtftMs;
     const below = rules.floorHalfLifeTtftMs;
     const weight = bucketWeight(ttft.buckets);
-    const g =
-      below !== undefined && ttftCount >= rules.floorTtft
+    const g = staleGap
+      ? 0
+      : below !== undefined && ttftCount >= rules.floorTtft
         ? decayFactorBelowFloor(weight, ttft.at, atMs, rules.halfLifeTtftMs, rules.floorTtft, below, rules.floorMinTtft)
         : decayFactor(weight, ttft.at, atMs, rules.halfLifeTtftMs, rules.floorTtft);
     ttft = { buckets: mergedBuckets(ttft.buckets, g, increment.ttft), at: later(ttft.at, atMs) };

@@ -1,12 +1,12 @@
-# gray-lane 2027.01.01-18a67902b42b
+# gray-lane 2027.01.01-ba8d405518ac
 
-The source of Gray's `gray-lane` image built from Gray's commit `18a67902b42b0d61490220624e5fad4e063a11a1`, published so that a relay, or the
+The source of Gray's `gray-lane` image built from Gray's commit `ba8d405518ac640cc6634e02e7d36a7ed89431fb`, published so that a relay, or the
 coding agent a relay uses, can review each release before it accepts it. The image runs in every lane CVM: in the
-entry's default layout and in each relay's stack VM. This tree holds exactly the 967 files its build reads, at
+entry's default layout and in each relay's stack VM. This tree holds exactly the 978 files its build reads, at
 the paths they have in Gray's repository, so the build scripts run unchanged. It also holds the measured compose
 templates and pre-launch scripts that decide what the CVM starts. Tests, documentation and Gray's other services
 are not included. Each release is one commit in this repository. Its parent is the release published before it, so
-`git diff <previous tag> 2027.01.01-18a67902b42b` shows the code that changed between the two.
+`git diff <previous tag> 2027.01.01-ba8d405518ac` shows the code that changed between the two.
 
 | What runs in the CVM | Where its source is |
 |-|-|
@@ -41,7 +41,7 @@ The question to answer for each release is whether any code path can keep a rela
 the boot that uses them, or send them, or anything derived from them, anywhere except the vendor they belong to.
 Suggested instructions for a coding agent:
 
-> Review this tree (and `git diff <the tag you accepted last> 2027.01.01-18a67902b42b`) for any way it could retain or transmit a
+> Review this tree (and `git diff <the tag you accepted last> 2027.01.01-ba8d405518ac`) for any way it could retain or transmit a
 > relay's account keys. Trace: (1) where credentials enter: the sealed account records the lane opens with its
 > per-boot keyset (`workers/gateway/src/lane/state.ts`, `workers/gateway/src/lane/stack-service.ts`,
 > `workers/packages/relay-connector/`, `workers/packages/attest/`) and hands to gray-egress over its unix socket

@@ -12,7 +12,7 @@
 import { ApiError } from "@gray/errors";
 import { storesContinuation } from "@gray/continuation";
 import { type BilledInput, type RateBound, type Sizing, priceTokens, reserveInput, reserveRequestInput, within } from "@gray/holds";
-import type { Json } from "@gray/json";
+import { BodyScanTrapError, type Json } from "@gray/json";
 import { jsonLen, requestLimit } from "@gray/limits";
 import {
   type BodyLayout,
@@ -620,7 +620,8 @@ export class MixedTranslationPool {
       let layout: BodyLayout | null = null;
       try {
         layout = locateMembers(bytes);
-      } catch {
+      } catch (error) {
+        if (error instanceof BodyScanTrapError) throw error;
         // serde_json's output always locates; fallback sends raw bytes.
       }
       this.activePrepared = {

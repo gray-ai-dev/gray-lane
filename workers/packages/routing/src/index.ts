@@ -1097,7 +1097,22 @@ export function recordSummaryValid(value: unknown): value is RecordSummary {
   const amount = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
   const ms = (v: unknown) => v === null || amount(v);
-  return amount(r.s) && amount(r.f) && amount(r.tokens) && amount(r.decodeMs) && ms(r.ttftP50) && ms(r.ttftP90) && ms(r.ttftP99) && count(r.ttftCount) && count(r.tpsCount) && (r.at === null || count(r.at));
+  return (
+    amount(r.s) &&
+    amount(r.f) &&
+    amount(r.tokens) &&
+    amount(r.decodeMs) &&
+    ms(r.ttftP50) &&
+    ms(r.ttftP90) &&
+    ms(r.ttftP99) &&
+    count(r.ttftCount) &&
+    count(r.tpsCount) &&
+    (r.at === null || count(r.at)) &&
+    (r.ttftAt === undefined || count(r.ttftAt)) &&
+    (r.tpsAt === undefined || count(r.tpsAt)) &&
+    (r.ttftWarming === undefined || r.ttftWarming === true) &&
+    (r.tpsWarming === undefined || r.tpsWarming === true)
+  );
 }
 
 /** Whether `value` is a root's record in a feed answer (`FeedRecord`, r17): a root's name of 1 to 512 bytes, a summary. */
@@ -2136,8 +2151,8 @@ export {
   type SoftCapacitySignal,
   type SoftCapacityState,
 } from "./soft-capacity.ts";
-export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, idleDecayed, mergeDelta, recordFromJson, reviseEstimate, STALE_TPS_MS, summaryEstimateOf, summaryEstimateValid, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
-export { SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
+export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, expireStaleMetrics, idleDecayed, mergeDelta, recordFromJson, reviseEstimate, STALE_RESET_MIN_WEIGHT, STALE_TPS_MS, STALE_TTFT_MS, summaryEstimateOf, summaryEstimateValid, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
+export { EXPLORE_SEED_BUCKET_MS, hourlyExploreSeed, SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
 export { catalogOfficialPrice, catalogReferencePrice, hasOfficialPriceTimeOfDayOverrides, nextOfficialPriceWindowTransitionMs, officialReferencePricesOf, recordParamsOf, recordParamsWithinBounds, referencePricesOf, routingPolicyDocument, routingPolicyOf, routingPolicyOfText, tauOf, validateRoutePreferencePublish, type CatalogOfficialPriceOptions, type CatalogOfficialPricing, type CatalogOfficialPricingOverride, type CatalogPricing, type OfficialPriceOverrideAudit, type PolicyRead, type RoutePreferencePublishOptions } from "./policy.ts";
 export * from "./request-routing.ts";
 export { confidentialRouting } from "./request-routing-confidential.ts";

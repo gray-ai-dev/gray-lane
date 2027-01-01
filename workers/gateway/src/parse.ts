@@ -1,6 +1,6 @@
 import { MAX_ITEM_REFERENCES, MAX_REFERENCE_BYTES } from "@gray/continuation";
 import { ApiError } from "@gray/errors";
-import { isObject, type Json, type JsonObject, JsonError, SERDE_MAX_DEPTH, readSerdeBytes } from "@gray/json";
+import { BodyScanTrapError, type FusedBodyScan, isObject, type Json, type JsonObject, JsonError, SERDE_MAX_DEPTH, readSerdeBytes } from "@gray/json";
 import {
   ConversationTextScan,
   type BodyLayout,
@@ -19,6 +19,7 @@ import {
   carrierOrigin,
   conversationFields,
   exactStrings,
+  layoutFromPreScan,
   locateMembers,
   memberHeldBytes,
   parseClientBody,
@@ -298,13 +299,14 @@ export function parseHeld(
   modelPath: string | null,
   heldMax: number = Number.MAX_SAFE_INTEGER,
   take: TakeFromBody | null = null,
-  options?: { readonly detectDuplicates?: boolean },
+  options?: { readonly detectDuplicates?: boolean; readonly preScan?: FusedBodyScan },
 ): ParsedRequest | ApiError {
   if (tier === "A") {
     let body: ClientBody;
     try {
-      body = parseClientBody(protocol, bytes);
+      body = parseClientBody(protocol, bytes, options?.preScan);
     } catch (error) {
+      if (error instanceof BodyScanTrapError) return new ApiError(500, "internal_error");
       return refusal(protocol, error);
     }
     const taken = take?.(body.value) ?? null;
@@ -320,8 +322,9 @@ export function parseHeld(
     let layout: BodyLayout | null = null;
     if (!body.duplicateKeys) {
       try {
-        layout = locateMembers(bytes);
-      } catch {
+        layout = options?.preScan !== undefined ? layoutFromPreScan(options.preScan) : locateMembers(bytes);
+      } catch (error) {
+        if (error instanceof BodyScanTrapError) return new ApiError(500, "internal_error");
         return new ApiError(400, "invalid_json");
       }
     }
@@ -375,6 +378,7 @@ export function parseHeld(
     layout = lastOfEach(rawLayout);
     scrubbed = scrub?.spans(layout) ?? [];
   } catch (error) {
+    if (error instanceof BodyScanTrapError) return new ApiError(500, "internal_error");
     if (error instanceof TooManyMembers) return membersTooMany(error.limit);
     if (error instanceof ScrubSpansTooMany) return scrubbedTooMany(error.limit);
     return new ApiError(400, "invalid_json");
@@ -1115,7 +1119,7 @@ export function hasDuplicateKeysBytes(bytes: Uint8Array, heldMax: number = Numbe
     if (dup.limitExceeded) throw new TooManyMembers(heldMax);
     return dup.found;
   } catch (error) {
-    if (error instanceof TooManyMembers) throw error;
+    if (error instanceof BodyScanTrapError || error instanceof TooManyMembers) throw error;
     return false;
   }
 }
@@ -1157,7 +1161,8 @@ export function readTopLevelRewriteView(
       const deduped = lastOfEach(raw);
       if (deduped.members.length !== raw.members.length) return { ok: false, reason: "duplicate_key" };
       layout = deduped;
-    } catch {
+    } catch (error) {
+      if (error instanceof BodyScanTrapError) throw error;
       return { ok: false, reason: "invalid_json" };
     }
   }
@@ -1208,12 +1213,14 @@ export function parseCountBodyHeld(
   bytes: Uint8Array,
   parseMax: number,
   detectDuplicates: boolean,
+  preScan?: FusedBodyScan,
 ): ParsedCountBody {
   if (bytes.length <= parseMax) {
     let read: ReturnType<typeof readSerdeBytes>;
     try {
-      read = readSerdeBytes(bytes);
-    } catch {
+      read = readSerdeBytes(bytes, preScan);
+    } catch (error) {
+      if (error instanceof BodyScanTrapError) return { ok: false, error: new ApiError(500, "internal_error") };
       return { ok: false, error: new ApiError(400, "invalid_json") };
     }
     if (!isObject(read.value)) return { ok: false, error: new ApiError(400, "invalid_json") };
@@ -1234,6 +1241,7 @@ export function parseCountBodyHeld(
         ? locateMembers(bytes, parseMax)
         : locateMembers(bytes, parseMax, dup.listen, { valueLimit: 0, prefixUnits: 0, keepWhole: () => dup.expectingKey() });
   } catch (error) {
+    if (error instanceof BodyScanTrapError) return { ok: false, error: new ApiError(500, "internal_error") };
     if (error instanceof TooManyMembers) return { ok: false, error: membersTooMany(error.limit) };
     return { ok: false, error: new ApiError(400, "invalid_json") };
   }

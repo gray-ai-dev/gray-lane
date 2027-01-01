@@ -19,7 +19,20 @@
  * byte for byte (json fixtures `client-body-*`).
  */
 import { Tokenizer, TokenType } from "@streamparser/json";
-import { type Json, type JsonObject, JsonError, SERDE_MAX_DEPTH, cloneJson, get, isObject, setMember, toJsonString } from "@gray/json";
+import {
+  BodyScanTrapError,
+  type FusedBodyScan,
+  type Json,
+  type JsonObject,
+  JsonError,
+  SERDE_MAX_DEPTH,
+  cloneJson,
+  get,
+  isObject,
+  setMember,
+  toJsonString,
+} from "@gray/json";
+import { hasBodyScanner, scanBodyBytes } from "@gray/json/body-scan";
 import type { Protocol } from "./types.ts";
 import { type ClientBody, geminiKey, geminiObjectMut } from "./request.ts";
 import { KEPT_STRING_UNITS, type ScanStrings, type StringPolicy, attachScanStrings, exactStrings, refuseByteOrderMark } from "./answer-scan.ts";
@@ -111,13 +124,48 @@ export interface LocateMembersOptions {
 }
 
 /**
+ * Extracts a `BodyLayout` from a completed fused WASM body scan, throwing the exact error classes
+ * `locateMembersJs` throws (`JsonError` on depth > `SERDE_MAX_DEPTH`, `TooManyMembers` when the
+ * held member limit is exceeded, `Error` on non-object or malformed JSON, and `BodyScanTrapError`
+ * fail-closed if the scan reported success without a layout).
+ */
+export function layoutFromPreScan(scan: FusedBodyScan): BodyLayout {
+  if (!scan.ok) {
+    if (scan.errorCode === "max_depth") throw new JsonError("recursion limit exceeded");
+    throw new Error("body layout: invalid JSON");
+  }
+  if (!scan.rootIsObject) throw new Error("body layout: not an object");
+  if (scan.tooManyMembers) throw new TooManyMembers(scan.heldMax);
+  if (scan.layout === null) {
+    throw new BodyScanTrapError("json-body-scan succeeded for an object without producing a layout", "finish");
+  }
+  return scan.layout;
+}
+
+/**
  * The layout of `bytes`, a JSON object `parseClientBody` read without duplicate keys (so it is
  * valid, and each top-level key appears once), or a body too large to parse whole. Throws if the
  * tokenizer disagrees, and `TooManyMembers` when its members take more than `heldMax` bytes to hold
  * (`memberHeldBytes`, every member counted, a repeated key too). `listen` hears each token the scan
  * reads, so a caller learns more of a body too large to parse whole in the same pass.
+ *
+ * When `listen` is omitted and the fused WASM body scanner is installed in this isolate, executes
+ * the WASM scan fail-closed (never falling back to JS if the WASM module traps or violates its ABI).
  */
 export function locateMembers(
+  bytes: Uint8Array,
+  heldMax: number = Number.MAX_SAFE_INTEGER,
+  listen?: LayoutListener,
+  options?: LocateMembersOptions,
+): BodyLayout {
+  if (listen === undefined && hasBodyScanner()) {
+    return layoutFromPreScan(scanBodyBytes(bytes, heldMax));
+  }
+  return locateMembersJs(bytes, heldMax, listen, options);
+}
+
+/** Pure JS `@streamparser/json` reference implementation of `locateMembers` (kept intact for streaming listeners and differential testing). */
+export function locateMembersJs(
   bytes: Uint8Array,
   heldMax: number = Number.MAX_SAFE_INTEGER,
   listen?: LayoutListener,

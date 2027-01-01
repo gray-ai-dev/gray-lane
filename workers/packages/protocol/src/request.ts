@@ -10,6 +10,7 @@
  * as the Rust gateway writes it.
  */
 import {
+  type FusedBodyScan,
   type Json,
   type JsonObject,
   JsonError,
@@ -1068,9 +1069,9 @@ export interface ClientBody {
  * (json fixtures `client-body-*`; request fixtures `*-text-duplicate-*`). Bytes serde_json refuses
  * are an `invalid_request` ("invalid JSON"); the gateway answers 400 before parsing the request.
  */
-export function parseClientBody(protocol: Protocol, bytes: Uint8Array): ClientBody {
+export function parseClientBody(protocol: Protocol, bytes: Uint8Array, preScan?: FusedBodyScan): ClientBody {
   try {
-    const { value, duplicateKeys } = readSerdeBytes(bytes);
+    const { value, duplicateKeys } = readSerdeBytes(bytes, preScan);
     return { bytes, value, duplicateKeys };
   } catch (error) {
     if (error instanceof JsonError) throw invalidRequest(protocol, "invalid JSON");

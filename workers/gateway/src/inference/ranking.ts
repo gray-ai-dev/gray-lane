@@ -26,7 +26,7 @@ import { agentThinking, opencodeAgent } from "../traffic-evidence.ts";
 import { type DispatchEnvRun, acquire, modelBlockGates } from "./dispatch-env.ts";
 import { poolFallbackCapRefused } from "./pool-unavailable.ts";
 import { noteRelaxable, refuse, unserved } from "./record.ts";
-import { presetFloor, rankingFeedAt } from "./state.ts";
+import { presetFloor, rankingFeedAt, requestExploreSeed } from "./state.ts";
 import { requestDeadline } from "./request-body.ts";
 import { entryPeers, rankRegion } from "./stack-routes.ts";
 import { issuerRoutes } from "./tool-call-ids.ts";
@@ -153,7 +153,10 @@ export async function rankPlan(run: RankingRun, a: RankInput, sizedRoutes: Route
     params: rankedParams(run),
     policy,
     seed: run.routing.session === null || sessionDeclined ? requestKey : sessionSeed(run.routing.session.key),
-    exploreSeed: run.routing.session?.kind === "client" && !sessionDeclined ? sessionSeed(run.routing.session.key) : requestKey,
+    // For client sessions, reuse the UTC-hour-bucketed seed precomputed once in `serve-model.ts` so all entry replicas
+    // roll identically within an hour (avoiding cross-replica prompt-cache splits) while long-lived sessions re-roll
+    // each hour; non-client sessions and declined redraws use `requestKey` (active `sessionHit` never explores).
+    exploreSeed: requestExploreSeed(run, requestKey, rankedAt, sessionDeclined),
     nowMs: rankedAt,
     sessionHit: false,
     reference: snapshot.routing?.referencePrices.get(canonical.model) ?? null,
