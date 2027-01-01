@@ -14,7 +14,6 @@ import {
   applyDeclaredChanges,
   checkOfficialUpstream,
   isRelayPolicyReasonCode,
-  sha256Hex,
   textSha256Hex,
   type AppendedText,
   type AppliedRecord,
@@ -32,6 +31,7 @@ import {
 import { BRIDGE_METHODS, LANE_RESPONSE_MODEL, LANE_RESPONSE_MODEL_UNLISTED, passedClientHeaders } from "@gray/lane-wire";
 import { openAiFamily, PROTOCOLS, withDefaultAccept, type BodyLayout, type Protocol } from "@gray/protocol";
 import { REWRITE_CONTROL_KEYS, readTopLevelRewriteView } from "../parse.ts";
+import { bodySha256Hex } from "./body-sha256.ts";
 import { FIDES_CACHE_SALT_MEMBER, fidesForward, type FidesScopeInput } from "./fides-forward.ts";
 import { isAllowedRefusalParam } from "../refusal-log.ts";
 import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
@@ -1346,7 +1346,7 @@ function createResponseHash(): ResponseHash {
 
 /** `sha256:` plus lowercase hex of `bytes` (the receipt's `body_hash` field). */
 export function bodyHashOf(bytes: Uint8Array): string {
-  return `sha256:${sha256Hex(bytes)}`;
+  return `sha256:${bodySha256Hex(bytes)}`;
 }
 
 /**

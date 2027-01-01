@@ -19,6 +19,7 @@ import {
   type ReleaseListsAnswer,
   type StackTraceDto,
 } from "@gray/lane-wire";
+import { bodySha256Hex } from "./body-sha256.ts";
 
 /**
  * A stack VM's side of the peer hop (docs/confidential-lane-stack-routing.md sections 4.3, 4.5, 4.6): which entries it
@@ -556,7 +557,7 @@ export class PeerState {
 
   /** Check 5: the body's SHA-256 is the envelope's `received_sha256`. */
   bodyMatches(envelope: PeerEnvelopeDto, body: Uint8Array): boolean {
-    return sha256BareHex(body) === envelope.received_sha256;
+    return bodySha256Hex(body) === envelope.received_sha256;
   }
 
   /**

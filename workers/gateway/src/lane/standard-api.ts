@@ -400,8 +400,8 @@ function piecesStream(pieces: readonly Uint8Array[], chunkBytes: number): Readab
 type DigestStreamOf = new (algorithm: string) => WritableStream<Uint8Array> & { readonly digest: Promise<ArrayBuffer> };
 
 /**
- * `sha256:` of `pieces` in order, read where they lie, by the runtime's own SHA-256 and not the JavaScript one the
- * small bodies use (hooks.ts `bodyHashOf`): the entry's process runs its JavaScript on one thread, and a form's two
+ * `sha256:` of `pieces` in order, read where they lie, by the runtime's own SHA-256 and not one in
+ * JavaScript (as body-sha256.ts for a body in one piece): the entry's process runs its JavaScript on one thread, and a form's two
  * hashes are the most that thread does for it. Measured on the build box (2026-11-21 UTC, Node 24, one 24 MiB form):
  * 83 ms a hash in JavaScript, 14 ms natively; with ten such forms arriving together the JavaScript
  * hashes held the thread about two seconds and two of the ten failed their billing admission, whose attempt has

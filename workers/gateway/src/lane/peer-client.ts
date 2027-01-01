@@ -40,6 +40,7 @@ import { SseDecoder, SseFrames } from "@gray/protocol";
 import type { StackTrace } from "@gray/request-index";
 import type { StreamTimers } from "../client.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
+import { bodySha256Hex } from "./body-sha256.ts";
 import { LARGE_BODY_RETRY_AFTER_SECONDS, PEER_CAPACITY_CODES, PEER_DEFAULT_MAX_BODY_BYTES, PEER_SESSION_FULL_CODE, parsePeerMaxBodyBytes } from "./body-limits.ts";
 import { peerUsageOf } from "./backend.ts";
 import { LIST_REREAD_MS, onlyListMiss, verifyWithReread } from "./peer.ts";
@@ -1671,7 +1672,7 @@ export class PeerCall implements LanePeerCall {
       n: BigInt(input.n),
       receipt_id: input.receiptId,
       route: input.route,
-      received_sha256: sha256BareHex(body),
+      received_sha256: bodySha256Hex(body),
       issued_ms: BigInt(Math.floor(input.clock())),
       budget_ms: budget,
       nonce: bytesToLowerHex(crypto.getRandomValues(new Uint8Array(16))),
