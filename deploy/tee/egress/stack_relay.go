@@ -241,7 +241,8 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// A call in a vendor tunnel routes through s.mirror (HTTP/2 with dynamic StreamBudget when hello.h2,
 	// or HTTP/1.1 otherwise). On mirrored HTTP/2, unread response DATA chunks are charged dynamically in
 	// stdhttp2's dataBuffer, so upfront reservation is only the frame read buffer (mirrorUpfrontBytes);
-	// on direct HTTP/2 (stdlib net/http), upfront reservation is relayDirectStreamWindow (64 KiB).
+	// on non-mirrored HTTP/2 (stdlib net/http, both direct and per-proxy pooled), upfront reservation is
+	// relayDirectStreamWindow (64 KiB).
 	hello := mirroredHelloOf(r.Context())
 	var window int64
 	mirroredH2Dynamic := false
@@ -255,7 +256,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 				window = mirrorStreamWindow(s.cfg, hello)
 			}
 		}
-	case account.spec == nil:
+	default:
 		window = relayDirectStreamWindow
 	}
 	callBytes := max(headerBytes(r.Header), headerBytes(relayHeader)) + relayCallBytes(window)
