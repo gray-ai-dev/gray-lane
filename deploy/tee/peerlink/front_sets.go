@@ -221,8 +221,6 @@ func (f *frontSets) dial(name string) (*net.TCPConn, *frontSet) {
 
 // serve passes one client on; `join` is what the front does with a connection and its replica's (front.go, front_observe.go).
 func (f *frontSets) serve(client *net.TCPConn, join func(client, lane *net.TCPConn)) {
-	f.open.Add(1)
-	defer f.open.Done()
 	name, read, whole := serverNameOf(client)
 	if !whole {
 		reset(client)
@@ -268,8 +266,9 @@ func (f *frontSets) probeAll(ctx context.Context) bool {
 func (f *frontSets) learned(s *frontSet, now standing, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if now == standingSilent && s.standing < standingSilent {
-		// One that said it stops, or never served: silence does not make it better than that.
+	if now == standingSilent && name == "" && s.standing < standingSilent {
+		// One that said it stops, or never served: silence does not make it better than that. With a name it said just now
+		// that it serves, and only whether it is ready did not come in time.
 		now = standingOut
 	}
 	if s.standing == now && (name == "" || name == s.name) {
@@ -390,7 +389,10 @@ func (f *frontSets) run(ctx context.Context, open func() (net.Listener, error), 
 				return err
 			}
 			l, served = opened, make(chan error, 1)
-			go func() { served <- serveFront(opened, func(c *net.TCPConn) { f.serve(c, join) }, f.logger) }()
+			// Counted before the loop goes on: once it ended, the wait for them meets no new one.
+			go func() {
+				served <- acceptFront(opened, func(c *net.TCPConn) { f.open.Go(func() { f.serve(c, join) }) }, f.logger)
+			}()
 			f.logger.Info(peerlinkFrontListenEvent, slog.Bool("open", true))
 		}
 		select {
