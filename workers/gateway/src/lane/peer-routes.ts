@@ -1,6 +1,6 @@
 import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { BodyScanTrapError, type FusedBodyScan, parseStrict, type Json } from "@gray/json";
+import { parseStrict, type Json } from "@gray/json";
 import { encodePeerAttemptsAnswer, encodePeerDebugAnswer, encodePeerDebugRefusal, PEER_DEBUG_PREFIX, PEER_DEBUG_REFUSAL_STATUS, PEER_HEADER, peerReadsOf, peerRequestIdOf, STACK_CAPABILITY_ACCEPTED_CLIENTS, type PeerDebugRefusalCode } from "@gray/lane-wire";
 import { readBody } from "../body.ts";
 import {
@@ -12,7 +12,7 @@ import {
   largeBodyGate,
   bodyIdleMs,
 } from "./body-limits.ts";
-import { logBodyScanTrapped, warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "./bridge-budgets.ts";
+import { warnJsonPoolFull, warnLargeBodyConcurrencyRejected } from "./bridge-budgets.ts";
 import { platformTimers, type StreamTimers } from "../client.ts";
 import { countTokensProtocol, servedProtocol } from "../paths.ts";
 import { trustGate } from "../trust.ts";
@@ -151,68 +151,40 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
   const share = isolate.load.answers.share();
   // Per-workspace fairness stays at the entry; the stack VM is guarded by its total JSON pool
   // (`STACK_JSON_HELD_MAX_BYTES`) and large-body concurrency cap only.
-  const peerReqId = peerRequestIdOf(request.headers) ?? undefined;
-  const jsonReserve = laneJsonBodyReservation(
-    share,
-    laneJsonPoolBounds(true, state.timing.jsonBodyHeldMaxBytes),
-    undefined,
-    (reason) => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, peerReqId, reason),
-    {
-      requireWasm: true,
-      layoutMaxBytes: isCount ? 0 : parseMax,
-      onTrap: (stage) => logBodyScanTrapped(stage, peerReqId),
-    },
-  );
+  const jsonReserve = laneJsonBodyReservation(share, laneJsonPoolBounds(true, state.timing.jsonBodyHeldMaxBytes));
   const largeBody = largeBodyGate(share, state.timing.largeBodyMaxConcurrent ?? STACK_LARGE_BODY_MAX_CONCURRENT);
   // Attested Entry CVM caller (`peer.check` passed above): pre-allocate the declared Content-Length once
   // after `reserve` admits it, avoiding doubling reallocations and copies on 4–32 MiB peer hops.
   const read = await readBody(
     request,
-    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs), reserve: jsonReserve.reserve, weigh: jsonReserve.weigh, largeBody, whole: true },
+    { protocol, limit: cap, parseMax, rawMax: cap, waitMs: cfg.requestBodyMs, idleMs: bodyIdleMs(cfg.requestBodyMs), reserve: jsonReserve.reserve, largeBody, whole: true },
     undefined,
   );
   if (!read.ok) {
-    jsonReserve.release();
     share.release();
     if (read.error.code === "gateway_capacity") {
       if (read.error.status === 503) {
-        warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, peerReqId);
+        warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, peerRequestIdOf(request.headers) ?? undefined);
+      } else {
+        warnJsonPoolFull(LARGE_BODY_RETRY_AFTER_SECONDS, peerRequestIdOf(request.headers) ?? undefined);
       }
       return peerOverloaded(read.error.retryAfter === undefined ? undefined : Number(read.error.retryAfter));
-    }
-    if (read.error.status >= 500) {
-      return peerRefusal("entry_internal");
     }
     return peerRefusal("peer_body_mismatch");
   }
   // A body that cannot be read whole is not the one the envelope names.
   if (read.body.tier === "C") {
-    jsonReserve.release();
     share.release();
     return peerRefusal("peer_body_mismatch");
   }
   if (!jsonReserve.settle(read.body.bytes.length)) {
-    jsonReserve.release();
     share.release();
+    warnJsonPoolFull(LARGE_BODY_RETRY_AFTER_SECONDS, peerRequestIdOf(request.headers) ?? undefined);
     return peerOverloaded();
   }
   if (!peer.bodyMatches(checked.envelope, read.body.bytes)) {
-    jsonReserve.release();
     share.release();
     return peerRefusal("peer_body_mismatch");
-  }
-  let preScan: FusedBodyScan | undefined;
-  if (jsonReserve.finishScan !== undefined) {
-    try {
-      preScan = jsonReserve.finishScan(read.body.bytes);
-    } catch (error) {
-      jsonReserve.release();
-      share.release();
-      if (error instanceof BodyScanTrapError) {
-        return peerRefusal("entry_internal");
-      }
-      throw error;
-    }
   }
   try {
     return serveBackend({
@@ -221,7 +193,6 @@ export async function peerRoute(request: Request, env: LaneEnv, cfg: GatewayConf
       path,
       envelope: checked.envelope,
       body: read.body.bytes,
-      ...(preScan === undefined ? {} : { preScan }),
       ...(isCount ? { countTokens: true } : {}),
       cfg,
       state,

@@ -10,7 +10,6 @@ import type { BodyLayout } from "@gray/protocol";
 import { CONVERSATION_DOMAIN, deriveAffinity } from "../lane/affinity.ts";
 import { peerHopBody as composePeerHop, type PeerHopBody } from "../lane/claude-code-user-id.ts";
 import { laneOutcomeWord, latencyBand, policyStep } from "../lane/hooks.ts";
-import type { Peer } from "../lane/peer-model.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import type { RouteRecord } from "../snapshot.ts";
 import { laneFailureCode } from "./pure.ts";
@@ -53,13 +52,9 @@ export function laneRoutes(run: CountRunCore, route: RouteRecord): boolean {
   if (run.lane === null) return true;
   if (route.auth !== "lane_relay") return laneEndpointRoute(run, route);
   if (!stackRoute(run, route)) return true;
-  return stackPeersOf(run, route).length > 0;
-}
-
-/** The usable VMs of a stack route's relay on an entry; none for any other route. */
-export function stackPeersOf(run: CountRunCore, route: RouteRecord): readonly Peer[] {
   const peers = entryPeers(run);
-  return peers === null || route.lane === undefined || route.lane === null || !stackRoute(run, route) ? [] : peers.registry.usable(route.lane.relayId);
+  const lane = route.lane;
+  return peers !== null && lane !== undefined && lane !== null && peers.registry.usable(lane.relayId).length > 0;
 }
 
 /**

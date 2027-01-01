@@ -27,7 +27,7 @@
  * Rust's one pattern without running it as one V8 pattern (`replaceIdentifiers`), so that its time
  * stays linear in the message as Rust's engine is, on any provider's error body.
  */
-import { asArray, asStr, get, isObject, item, JsonError, parseSerdeBytes, utf8Length, type Json } from "@gray/json";
+import { asArray, asStr, get, item, JsonError, parseSerdeBytes, utf8Length, type Json } from "@gray/json";
 import { madeNoImage } from "@gray/protocol";
 import { DateTime, Settings } from "luxon";
 import { ApiError } from "./api-error.ts";
@@ -110,18 +110,13 @@ export interface ProviderFault {
   readonly words: boolean;
 }
 
-const lazyRx = (source: string | (() => string), flags: string): (() => RegExp) => {
-  let compiled: RegExp | null = null;
-  return () => (compiled ??= new RegExp(typeof source === "function" ? source() : source, flags));
-};
-
 const WHITE_SPACE = String.raw`\p{White_Space}`;
-const TRIM = lazyRx(`^${WHITE_SPACE}+|${WHITE_SPACE}+$`, "gu");
-const SPACES = lazyRx(`${WHITE_SPACE}+`, "u");
+const TRIM = new RegExp(`^${WHITE_SPACE}+|${WHITE_SPACE}+$`, "gu");
+const SPACES = new RegExp(`${WHITE_SPACE}+`, "u");
 
 /** `str::trim`: Unicode White_Space at both ends (a BOM is not white space; U+0085 is). */
 export function rustTrim(text: string): string {
-  return text.replace(TRIM(), "");
+  return text.replace(TRIM, "");
 }
 
 const lossy = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
@@ -144,74 +139,6 @@ function serdeValue(body: Uint8Array): Json | undefined {
 /** A body Google's OpenAI-compatible endpoint (and Vertex) wraps in an array, as its first item (`items.first().unwrap_or(value)`). */
 export function firstItem(value: Json): Json {
   return Array.isArray(value) && value.length > 0 ? (value as readonly Json[])[0]! : value;
-}
-
-/** Whether `body` parses as a JSON object or array (the upstream API's own structured response). */
-function isStructuredJson(body: Uint8Array): boolean {
-  const parsed = serdeValue(body);
-  return parsed !== undefined && (isObject(parsed) || Array.isArray(parsed));
-}
-
-/** Plain-text Cloudflare 10xx edge error body (`error code: 1010` BIC, `error code: 1006` IP ban, `error code: 1020` WAF, ...). */
-const CLOUDFLARE_ERROR_CODE_BODY = /^error code:\s*(10\d{2})$/i;
-
-/**
- * Closed pattern for Cloudflare edge block codes safe to emit in structured logs:
- * - exact 4-digit `10xx` digits extracted from plain-text `error code: 10xx` (e.g. `"1010"`, `"1006"`),
- * - `"challenge"` when matched via `cf-mitigated` without a plain-text `10xx` code, or
- * - `"html"` when matched via a Cloudflare HTML block/challenge page without a plain-text `10xx` code.
- * Never carries response body text.
- */
-export const CLOUDFLARE_EDGE_BLOCK_CODE_PATTERN = /^(?:10\d{2}|challenge|html)$/;
-
-/**
- * Unmistakable Cloudflare HTML block/challenge signatures on a non-JSON 403 page. Matched by linear
- * substring scan on a bounded prefix so hostile 64 KiB HTML cannot stall V8.
- */
-const CLOUDFLARE_HTML_MARKERS: readonly string[] = [
-  "cdn-cgi/challenge-platform",
-  "cf-error-details",
-  "cf-error-code",
-  "attention required! | cloudflare",
-  "cloudflare ray id",
-  "used cloudflare to restrict access",
-];
-
-/**
- * Classifies an HTTP 403 response as a Cloudflare edge/WAF/BIC block and returns its fixed/numeric
- * diagnostic code (`"1010"`, `"1006"`, ..., `"challenge"`, or `"html"`), or `null` when the response
- * is not a Cloudflare edge block:
- * - A valid JSON object/array body never matches, even when proxied behind Cloudflare (`server: cloudflare`,
- *   `cf-ray`, `cf-mitigated`).
- * - A plain-text 403 whose trimmed body matches `error code: 10xx` returns the exact 4-digit `10xx` code,
- *   with or without `server: cloudflare`.
- * - A non-JSON 403 with `cf-mitigated` (e.g. `challenge`) and no plain-text `10xx` code returns `"challenge"`.
- * - An HTML 403 (`<...`) carrying a Cloudflare HTML block/challenge marker (or `<title>just a moment...</title>`
- *   with `server: cloudflare`) returns `"html"`. Non-Cloudflare origin HTML (such as nginx 403) returns `null`
- *   even when proxied behind `server: cloudflare`.
- */
-export function cloudflareEdgeBlockCode(status: number, headers: HeaderReader, body: Uint8Array): string | null {
-  if (status !== 403 || isStructuredJson(body)) return null;
-  const trimmed = rustTrim(utf8Lossy(body));
-  const codeMatch = CLOUDFLARE_ERROR_CODE_BODY.exec(trimmed);
-  if (codeMatch !== null) return codeMatch[1]!;
-  const mitigated = headers("cf-mitigated");
-  if (mitigated !== null && rustTrim(mitigated).length > 0) return "challenge";
-  if (trimmed.length === 0) return null;
-  if (trimmed.startsWith("<")) {
-    const prefix = trimmed.slice(0, 16_384).toLowerCase();
-    if (CLOUDFLARE_HTML_MARKERS.some((marker) => prefix.includes(marker))) return "html";
-    const server = headers("server");
-    if (server !== null && rustTrim(server).toLowerCase() === "cloudflare" && prefix.includes("<title>just a moment...</title>")) {
-      return "html";
-    }
-  }
-  return null;
-}
-
-/** Whether an HTTP 403 response is a Cloudflare edge/WAF/BIC block rather than the upstream API's own response. */
-export function isCloudflareEdgeBlock(status: number, headers: HeaderReader, body: Uint8Array): boolean {
-  return cloudflareEdgeBlockCode(status, headers, body) !== null;
 }
 
 /**
@@ -251,34 +178,33 @@ export function providerMessage(body: Uint8Array): { readonly message: string | 
 }
 
 /** Phrases providers use for a request longer than the context window (Rust `.` is any character but `\n`). */
-const OVERFLOW = lazyRx(
-  () =>
-    [
-      "prompt is too long",
-      "input is too long",
-      "context[_ ]length[_ ]exceeded",
-      "context[_ ]window",
-      "maximum context length",
-      "context length is only",
-      "longer than the model'?s context",
-      "exceeds the (?:model'?s )?(?:maximum )?(?:context|input)",
-      "input token count[^\\n]*exceeds",
-      "too many (?:input )?tokens",
-      "reduce the length of the messages",
-      // Anthropic: "input length and `max_tokens` exceed context limit: 197202 + 8192 > 200000".
-      "exceeds? (?:the )?context limit",
-      // xAI: "This model's maximum prompt length is 131072 but the request contains 150000 tokens."
-      "maximum prompt length",
-      // "The input (250000 tokens) exceeds the maximum allowed input length (200000 tokens)."
-      "exceeds the maximum allowed input length",
-      // "Requested tokens (140000) exceed model context limit (131072)."
-      "exceeds? (?:the )?model context limit",
-    ].join("|"),
+const OVERFLOW = new RegExp(
+  [
+    "prompt is too long",
+    "input is too long",
+    "context[_ ]length[_ ]exceeded",
+    "context[_ ]window",
+    "maximum context length",
+    "context length is only",
+    "longer than the model'?s context",
+    "exceeds the (?:model'?s )?(?:maximum )?(?:context|input)",
+    "input token count[^\\n]*exceeds",
+    "too many (?:input )?tokens",
+    "reduce the length of the messages",
+    // Anthropic: "input length and `max_tokens` exceed context limit: 197202 + 8192 > 200000".
+    "exceeds? (?:the )?context limit",
+    // xAI: "This model's maximum prompt length is 131072 but the request contains 150000 tokens."
+    "maximum prompt length",
+    // "The input (250000 tokens) exceeds the maximum allowed input length (200000 tokens)."
+    "exceeds the maximum allowed input length",
+    // "Requested tokens (140000) exceed model context limit (131072)."
+    "exceeds? (?:the )?model context limit",
+  ].join("|"),
   "iu",
 );
 
 export function isContextOverflow(message: string): boolean {
-  return OVERFLOW().test(message);
+  return OVERFLOW.test(message);
 }
 
 /** Codes of the provider's own key, credit, quota or account refused upstream (`providerFault`). */
@@ -623,18 +549,6 @@ export function credentialRefused(model: string): ApiError {
 }
 
 /**
- * `502 upstream_rejected` for a Cloudflare edge/WAF/BIC HTTP 403 block that never reached the upstream origin.
- * Never claims upstream auth failed and never fabricates a content-policy reason.
- */
-export function edgeRejected(model: string, status = 403): ApiError {
-  return new ApiError(502, "upstream_rejected")
-    .withMessage(
-      `The upstream serving \`${model}\` rejected this request (HTTP ${status}), and no other provider could take the request. This is not a problem with your API key or your Gray balance; retry later, or choose another model.`,
-    )
-    .withMeta("provider_status", BigInt(status));
-}
-
-/**
  * `503 upstream_model_unavailable`: the provider's upstream refused the balance, payment or allowance of the provider's
  * account (a 402, a billing or quota code), which holds the model at that provider, or the whole provider when its
  * contract code says its account is out (rests.ts `restScopeOf`). Neither the client's key nor its balance was refused.
@@ -710,15 +624,6 @@ export function upstreamUnavailable(): ApiError {
  */
 export function requestRefusedByRoutes(): ApiError {
   return new ApiError(422, "request_refused_by_routes").noRetry();
-}
-
-/**
- * `422 provider_request_forbidden` (public code `request_refused_by_routes`): two independent suppliers returned the
- * same ambiguous 403 refusal for this request, so Gray stopped before trying more supplier accounts.
- * Non-retryable (`x-should-retry: false`), no `retry-after`, carries `metadata.provider_status: 403`.
- */
-export function providerRequestForbidden(): ApiError {
-  return new ApiError(422, "provider_request_forbidden").withMeta("provider_status", 403n).noRetry();
 }
 
 /**
@@ -805,10 +710,9 @@ export function diagnose(status: number, body: Uint8Array): Diagnosis {
   // Advice to the supplier only, which routes nothing: the words are read whatever ERROR_TEXT_FALLBACK says.
   const fault = providerFault(read, body, true)?.disposition;
   const message = providerMessage(body).message;
-  const cfEdgeBlock = isCloudflareEdgeBlock(known, () => null, body);
   return {
     message: message === undefined ? undefined : redact(message),
-    fault: madeNoImage(known, body) ? "no_image" : fault === "credential" ? "account" : fault === "failure" ? "model_unavailable" : read === "credential" && !cfEdgeBlock ? "account" : undefined,
+    fault: madeNoImage(known, body) ? "no_image" : fault === "credential" ? "account" : fault === "failure" ? "model_unavailable" : read === "credential" ? "account" : undefined,
   };
 }
 
@@ -869,10 +773,9 @@ export function withoutRequestIds(message: string): string {
   let out = "";
   let from = 0;
   for (let open = message.indexOf("(", from); open !== -1; open = message.indexOf("(", open + 1)) {
-    const opening = REQUEST_ID_OPENING();
-    opening.lastIndex = open;
-    if (!opening.test(message)) continue;
-    const close = message.indexOf(")", opening.lastIndex);
+    REQUEST_ID_OPENING.lastIndex = open;
+    if (!REQUEST_ID_OPENING.test(message)) continue;
+    const close = message.indexOf(")", REQUEST_ID_OPENING.lastIndex);
     // No `)` after it: none after any later `(` either.
     if (close === -1) break;
     // The white space right before the parenthesis belongs to the match (`\s*`), not before the last match's end.
@@ -929,7 +832,7 @@ function quotedOriginals(message: string, restored: readonly (readonly [string, 
  * from one `(` only: a sticky pattern whose every part but the tail is bounded, so each try reads at most a few
  * dozen characters. The tail, `[^)]*\)`, is found with `indexOf`.
  */
-const REQUEST_ID_OPENING = lazyRx(String.raw`\((?:[\p{L}${W_INNER}\- ]{1,32}${S})?request[ _\-]?id${B}`, "iuy");
+const REQUEST_ID_OPENING = new RegExp(String.raw`\((?:[\p{L}${W_INNER}\- ]{1,32}${S})?request[ _\-]?id${B}`, "iuy");
 
 /** One UTF-16 unit of Unicode White_Space (every White_Space character is in the BMP). */
 const WHITE_UNIT = /^\p{White_Space}$/u;
@@ -951,7 +854,7 @@ const OTHER_PATTERNS = [
   String.raw`${B}(?:${D}{1,3}\.){3}${D}{1,3}(?::${D}+)?${B}`,
   String.raw`${B}bearer${S}+${NOT_S}+`,
   String.raw`${B}(?:sk|rk|pk|ak)[\-_][a-z0-9_\-]{8,}`,
-  String.raw`${B}gray_(?:key|drt)_[0-9a-f]+`,
+  String.raw`${B}gray_key_[0-9a-f]+`,
   String.raw`${B}AIza[0-9a-z_\-]{20,}`,
   String.raw`${B}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}${B}`,
   String.raw`${B}(?:req|request|msg|chatcmpl|resp|org|user|acct|account|proj|project|key|sess|trace)[_\-][a-z0-9]{6,}[a-z0-9_\-]*`,
@@ -968,13 +871,13 @@ const HANDLE_PATTERN = String.raw`${B}gtc1_[a-z0-9][0-9a-z]{27}${B}`;
  */
 export const REDACT_PATTERN = [HANDLE_PATTERN, URL_PATTERN, EMAIL_PATTERN, ...OTHER_PATTERNS].join("|");
 
-const OTHERS = lazyRx(() => OTHER_PATTERNS.join("|"), "giu");
-const HANDLES = lazyRx(HANDLE_PATTERN, "giu");
-const URL_RUNS = lazyRx(String.raw`(?<!${URL_SCHEME})${URL_SCHEME}+`, "giu");
+const OTHERS = new RegExp(OTHER_PATTERNS.join("|"), "giu");
+const HANDLES = new RegExp(HANDLE_PATTERN, "giu");
+const URL_RUNS = new RegExp(String.raw`(?<!${URL_SCHEME})${URL_SCHEME}+`, "giu");
 const URL_NOT_FIRST = /[0-9+.\-]*/uy;
-const EMAIL_RUNS = lazyRx(String.raw`(?<!${EMAIL_LOCAL})${EMAIL_LOCAL}+`, "giu");
-const EMAIL_TAIL_AT = lazyRx(EMAIL_TAIL, "yiu");
-const WHITE_SPACE_AT = lazyRx(WHITE_SPACE, "gu");
+const EMAIL_RUNS = new RegExp(String.raw`(?<!${EMAIL_LOCAL})${EMAIL_LOCAL}+`, "giu");
+const EMAIL_TAIL_AT = new RegExp(EMAIL_TAIL, "yiu");
+const WHITE_SPACE_AT = new RegExp(WHITE_SPACE, "gu");
 
 /** A match: where it starts and where it ends, in UTF-16 units. */
 type Span = readonly [number, number];
@@ -1040,9 +943,8 @@ function urlAlternative(text: string): RunAlternative {
   let space = text.length;
   const nextSpace = (from: number): number => {
     if (from < searchedFrom || from > space) {
-      const ws = WHITE_SPACE_AT();
-      ws.lastIndex = from;
-      const hit = ws.exec(text);
+      WHITE_SPACE_AT.lastIndex = from;
+      const hit = WHITE_SPACE_AT.exec(text);
       searchedFrom = from;
       space = hit === null ? text.length : hit.index;
     }
@@ -1053,17 +955,16 @@ function urlAlternative(text: string): RunAlternative {
     const stop = nextSpace(end + 3);
     return stop > end + 3 ? stop : undefined;
   };
-  return new RunAlternative(text, URL_RUNS(), tail, URL_NOT_FIRST);
+  return new RunAlternative(text, URL_RUNS, tail, URL_NOT_FIRST);
 }
 
 /** The e-mail alternative's matches in `text`. A tail reads only the run after its `@`, so tails never overlap. */
 function emailAlternative(text: string): RunAlternative {
   const tail = (end: number): number | undefined => {
-    const tailAt = EMAIL_TAIL_AT();
-    tailAt.lastIndex = end;
-    return tailAt.test(text) ? tailAt.lastIndex : undefined;
+    EMAIL_TAIL_AT.lastIndex = end;
+    return EMAIL_TAIL_AT.test(text) ? EMAIL_TAIL_AT.lastIndex : undefined;
   };
-  return new RunAlternative(text, EMAIL_RUNS(), tail, undefined);
+  return new RunAlternative(text, EMAIL_RUNS, tail, undefined);
 }
 
 /**
@@ -1079,7 +980,7 @@ export function replaceIdentifiers(message: string): string {
   const urls = message.includes("://") ? urlAlternative(message) : undefined;
   const emails = message.includes("@") ? emailAlternative(message) : undefined;
   const handles = /gtc1_/i.test(message);
-  if (urls === undefined && emails === undefined && !handles) return message.replace(OTHERS(), "[redacted]");
+  if (urls === undefined && emails === undefined && !handles) return message.replace(OTHERS, "[redacted]");
   let out = "";
   let from = 0;
   let handle: Span | null | undefined = handles ? undefined : null;
@@ -1088,17 +989,15 @@ export function replaceIdentifiers(message: string): string {
   let other: Span | null | undefined;
   for (;;) {
     if (handle === undefined || (handle !== null && handle[0] < from)) {
-      const handlesRx = HANDLES();
-      handlesRx.lastIndex = from;
-      const hit = handlesRx.exec(message);
+      HANDLES.lastIndex = from;
+      const hit = HANDLES.exec(message);
       handle = hit === null ? null : [hit.index, hit.index + hit[0].length];
     }
     if (urls !== undefined && (url === undefined || (url !== null && url[0] < from))) url = urls.find(from);
     if (emails !== undefined && (email === undefined || (email !== null && email[0] < from))) email = emails.find(from);
     if (other === undefined || (other !== null && other[0] < from)) {
-      const othersRx = OTHERS();
-      othersRx.lastIndex = from;
-      const hit = othersRx.exec(message);
+      OTHERS.lastIndex = from;
+      const hit = OTHERS.exec(message);
       other = hit === null ? null : [hit.index, hit.index + hit[0].length];
     }
     let pick: Span | null = null;
@@ -1118,7 +1017,7 @@ const ALPHANUMERIC = /[\p{Alphabetic}\p{N}]/u;
  */
 export function redact(message: string): string | undefined {
   const replaced = replaceIdentifiers(message);
-  let text = replaced.split(SPACES()).filter((word) => word.length > 0).join(" ");
+  let text = replaced.split(SPACES).filter((word) => word.length > 0).join(" ");
   const characters = [...text];
   if (characters.length > MESSAGE_LIMIT) text = `${characters.slice(0, MESSAGE_LIMIT).join("")}…`;
   const substance = text.replaceAll("[redacted]", "");

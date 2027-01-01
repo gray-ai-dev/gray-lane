@@ -9,7 +9,6 @@ import type { RateBound } from "@gray/holds";
 import type { ApiRequest } from "@gray/media";
 import { Dispatcher, skipLabel } from "../dispatcher.ts";
 import { otherShard, releasePermit, releaseRetry, reserveRetry, shardFor } from "../endpoints.ts";
-import { candidateOutputAndInputHold, imageEditInputMediaTermsOf, inputMediaTermsOf } from "../money.ts";
 import { NO_ISSUER, settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
 import { rankKey, shardRestView } from "../rests.ts";
@@ -18,26 +17,6 @@ import type { GatewaySnapshot } from "../snapshot.ts";
 import type { HeadPermit, ApiRunCore } from "./state.ts";
 import { endpoints, wait } from "./io.ts";
 import { acquire, holdOff, passRoute, leaveOut } from "./route-steps.ts";
-
-/**
- * Defense-in-depth failover check for protocols with additive input-media surcharges (`open_ai_videos`,
- * `open_ai_image_edits`): ensures the fallback route's worst-case `outputHold + inputMediaHold` stays within
- * the admitted credit hold (`run.boundM`).
- */
-function withinCompositeBound(run: ApiRunCore, api: ApiRequest, route: Route): boolean {
-  const feeBps = run.deps.cfg.platformFeeBps;
-  if (api.videoPricing !== undefined) {
-    const terms = inputMediaTermsOf(route.record.quote, feeBps, api.videoPricing);
-    const calc = candidateOutputAndInputHold(api.bound, { rate: route.rate, cacheTtlAsRequested: route.record.cacheTtlAsRequested }, terms, run.ceiling);
-    return calc.ok && calc.total <= run.boundM;
-  }
-  if (run.protocol === "open_ai_image_edits" && api.inputImages !== undefined) {
-    const terms = imageEditInputMediaTermsOf(route.record.quote, feeBps, api.inputImages);
-    const calc = candidateOutputAndInputHold(api.bound, { rate: route.rate, cacheTtlAsRequested: route.record.cacheTtlAsRequested }, terms, run.ceiling);
-    return calc.ok && calc.total <= run.boundM;
-  }
-  return true;
-}
 
 /**
  * Tier A: the plan's route for this attempt, or the best of the candidates ranked afresh, acquired at
@@ -81,7 +60,7 @@ export async function otherOperator(
   // its end and an open circuit's cooldown (the shard's `resting`, as inference.ts reads it).
   const breakerRefused = (route: Route, acquired: Extract<HeadPermit, { readonly ok: false }>): void => {
     // Every refusal of a first call's permit, by its own reason, for the soak's `route_refusal` points (inference.ts).
-    run.routeRefusals.push({ endpointId: route.record.endpointId, protocol: route.record.protocol, rankKey: rankKeyOf(route.record, run.stream, run.rankRegion), group: run.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
+    run.routeRefusals.push({ endpointId: route.record.endpointId, rankKey: rankKeyOf(route.record, run.stream, run.rankRegion), group: run.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
     if (acquired.reason === "busy" && acquired.retryAfterMs !== null) run.rebuildingEnds = Math.min(run.rebuildingEnds ?? Number.POSITIVE_INFINITY, clock() + acquired.retryAfterMs);
     if (acquired.reason !== "breaker_recovering" && acquired.reason !== "breaker_open" && acquired.reason !== "resting" && acquired.reason !== "relay_decline_rest") return;
     const rawEnds = acquired.awaitedMs ?? acquired.retryAfterMs;
@@ -165,8 +144,8 @@ export async function otherOperator(
       passRoute(run, d, route, "time_left");
       continue;
     }
-    // Failover never moves to a route priced above the admitted bound (`CustomerRate::within` + composite input-media hold).
-    if (!withinBound(route, bound) || !withinCompositeBound(run, api, route)) {
+    // Failover never moves to a route priced above the admitted bound (`CustomerRate::within`).
+    if (!withinBound(route, bound)) {
       if (await keptOut(route)) continue;
       passRoute(run, d, route, "price_above_bound");
       continue;
@@ -219,7 +198,7 @@ export async function sameOperator(
   const waited = waitMs(choice.outcome, d.waits(target.record.operator), config, Math.random());
   if (!waited.ok) return { kind: "stop", stop: waited.stop };
   if (clock() + waited.ms >= deadline) return { kind: "stop", stop: "deadline" };
-  if (!withinBound(target, bound) || !withinCompositeBound(run, api, target)) return { kind: "stop", stop: "price" };
+  if (!withinBound(target, bound)) return { kind: "stop", stop: "price" };
   if (d.holdsOff(target) !== undefined) return { kind: "stop", stop: "account_block" };
   // Model APIs run only at the confidential entry: decouple retry reservation from `REQUEST_PRE_BUDGET_MS`, matching `acquire`.
   const reserveWait = Math.max(1, Math.min(cfg.endpointAcquireWaitMs, deadline - clock()));

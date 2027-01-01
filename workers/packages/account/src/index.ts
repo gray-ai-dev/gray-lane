@@ -16,7 +16,6 @@ export const PACKAGE = "@gray/account";
 export * from "./address.ts";
 export * from "./client.ts";
 export * from "./key-cap.ts";
-export * from "./raise.ts";
 export * from "./rpm-window.ts";
 export * from "./settings.ts";
 export * from "./token.ts";

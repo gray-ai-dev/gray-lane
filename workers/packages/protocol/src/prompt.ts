@@ -6,9 +6,8 @@
  */
 import { sha256 } from "@noble/hashes/sha2.js";
 import { type Json, type JsonObject, asStr, compareUtf8, get, isArray, isObject, toJsonString } from "@gray/json";
-import { utf8Length } from "./text.ts";
 import type { Protocol } from "./types.ts";
-import { type Counting, type UnitMedia, scan, scanContentPart, scanFields } from "./images.ts";
+import { type Counting, type UnitMedia, scan, scanFields } from "./images.ts";
 import { anthropicBlockBreakpoint, geminiField } from "./request.ts";
 
 /** A unit as the body holds it (never a copy of it). */
@@ -134,23 +133,12 @@ export class PromptBlock {
   media(counting: Counting): UnitMedia {
     switch (this.unit.kind) {
       case "value":
-        return this.isTypedContentPart() ? scanContentPart(this.unit.value, counting) : scan(this.unit.value, counting);
+        return scan(this.unit.value, counting);
       case "message_fields":
         return scanFields(this.unit.fields, counting, "content");
       default:
         return scan(null, counting);
     }
-  }
-
-  /**
-   * Whether this `value` unit sits directly in a typed content-part list (Anthropic `system[]` /
-   * `messages[].content[]` or Chat `messages[].content[]`). Responses `input[]` holds message and
-   * tool items whose nested `content[]`/`output[]` lists are checked inside `scan`; Gemini `parts[]`
-   * do not carry a `type` discriminator.
-   */
-  private isTypedContentPart(): boolean {
-    if (this.place === "tools") return false;
-    return this.protocol === "anthropic_messages" || this.protocol === "open_ai_chat";
   }
 
   /** Whether automatic caching may place its breakpoint here (not thinking, not empty text). */
@@ -179,8 +167,8 @@ export class PromptBlock {
     return kind !== "thinking" && kind !== "redacted_thinking" && !(kind === "text" && text === "");
   }
 
-  /** The text the unit is hashed and counted as, in pieces: `[place, unit]`, compact, keys in order. */
-  private pieces(): string[] {
+  /** The bytes the unit is hashed and counted as: `[place, unit]`, compact, keys in order. */
+  serialized(): Uint8Array {
     const out: string[] = ["["];
     writeUnit(out, this.place, "kept");
     out.push(",");
@@ -200,18 +188,11 @@ export class PromptBlock {
         break;
     }
     out.push("]");
-    return out;
-  }
-
-  /** The unit's length in bytes as `digest` counts it, without hashing it. */
-  length(): number {
-    let length = 0;
-    for (const piece of this.pieces()) length += utf8Length(piece);
-    return length;
+    return encoder.encode(out.join(""));
   }
 
   digest(): UnitDigest {
-    const bytes = encoder.encode(this.pieces().join(""));
+    const bytes = this.serialized();
     return { len: bytes.length, sha256: sha256(bytes) };
   }
 }

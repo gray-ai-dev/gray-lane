@@ -20,8 +20,6 @@ export const PEER_REFUSAL_STATUS = Object.freeze({
   route_unconfigured: 404,
   /** Check 6: the route is another relay's. */
   foreign_relay: 403,
-  /** Internal error on the stack VM before dialing any vendor (e.g. body scanner trap): never blame the relay. */
-  entry_internal: 500,
 } as const);
 export type PeerRefusalCode = keyof typeof PEER_REFUSAL_STATUS;
 export const PEER_REFUSAL_CODES = Object.keys(PEER_REFUSAL_STATUS) as [PeerRefusalCode, ...PeerRefusalCode[]];
@@ -57,7 +55,6 @@ export const STACK_FAULT_OWNER: Readonly<Record<StackFaultWhy, StackFaultBy>> = 
   event_mismatch: "relay",
   event_unrecorded: "relay",
   feed_invalid: "relay",
-  first_byte_limit: "gray",
   no_event: "relay",
   no_vendor_answer: "relay",
   queued_unrecorded: "relay",
@@ -176,15 +173,12 @@ export function isEgressRelayChangeRefusal(code: string | null | undefined): cod
 /**
  * The word a receipt's `peer.failed` records for an unsent hop code. `peer_session_full` (peerlink's capacity refusal:
  * every session of the boot at its stream cap, or the stack VM's accept backlog full) is recorded as
- * `peer_session_refused`, and `entry_internal` (stack VM internal refusal before dialing any vendor) is recorded as
- * `peer_invalid`, which are the words every published verifier takes: `PEER_FAILED_CODES` (and `lane-verify`'s grammar
- * with it) stays as it is. The routing reads the wire code. Every other code is its own word.
+ * `peer_session_refused`, which is true of it and is the word every published verifier takes: `PEER_FAILED_CODES` (and
+ * `lane-verify`'s grammar with it) stays as it is. The routing reads the wire code. Every other code is its own word.
  * lane/IMPLEMENTATION_NOTES.md "peer.failed for a full session".
  */
-export function peerFailedReceiptCode<C extends string>(code: C): C | "peer_session_refused" | "peer_invalid" {
-  if (code === "peer_session_full") return "peer_session_refused";
-  if (code === "entry_internal") return "peer_invalid";
-  return code;
+export function peerFailedReceiptCode<C extends string>(code: C): C | "peer_session_refused" {
+  return code === "peer_session_full" ? "peer_session_refused" : code;
 }
 
 /** Stack VM's 503 overload refusal before any frame (`workers/gateway/src/lane/backend.ts` `peerOverloaded`). */
@@ -230,8 +224,6 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   peer_pin_mismatch: "peer_hop_infra",
   peer_aborted: "peer_hop_infra",
   peer_audience: "peer_hop_infra",
-  // The stack VM has no room for the body: a state of the VM, which says nothing of the route.
-  peer_overloaded: "peer_hop_infra",
 
   // --- Entry / egress / request / policy refusals (excluded from route availability failures) ---
   egress_route_refused: "entry_egress_refusal",
@@ -269,6 +261,7 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   peer_unknown: "route_availability_failure",
   route_unconfigured: "route_availability_failure",
   foreign_relay: "route_availability_failure",
+  peer_overloaded: "route_availability_failure",
   peer_failed_after_send: "route_availability_failure",
   peer_invalid: "route_availability_failure",
   answer_too_large: "route_availability_failure",
@@ -281,7 +274,6 @@ export const STACK_NOT_DIALED_CLASS: Readonly<Record<KnownStackNotDialedCode, St
   event_mismatch: "route_availability_failure",
   event_unrecorded: "route_availability_failure",
   feed_invalid: "route_availability_failure",
-  first_byte_limit: "entry_egress_refusal",
   no_event: "route_availability_failure",
   no_vendor_answer: "route_availability_failure",
   queued_unrecorded: "route_availability_failure",

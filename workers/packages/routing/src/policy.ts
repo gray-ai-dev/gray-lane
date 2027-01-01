@@ -13,30 +13,6 @@
  */
 import { compareUtf8, isObject, parseStrict, setMember, utf8Length, type Json, type JsonObject } from "@gray/json";
 import {
-  ADAPTIVE_LOAD_EXPONENT_MAX,
-  ADAPTIVE_LOAD_EXPONENT_MIN,
-  ADAPTIVE_LOAD_KNEE_MAX,
-  ADAPTIVE_LOAD_PENALTY_MAX,
-  ADAPTIVE_SOFT_TAIL_MAX_PRICE_MULTIPLE,
-  ADAPTIVE_SOFT_TAIL_MAX_RATIO,
-  ADAPTIVE_SOFT_TAIL_MAX_TAU_FACTOR,
-  ADAPTIVE_SOFT_TAIL_MIN_TAU_FACTOR,
-  ADAPTIVE_TTFT_BUCKET_MIN_SAMPLES_MAX,
-  ADAPTIVE_TTFT_BUCKET_MIN_SAMPLES_MIN,
-  ADAPTIVE_WORKLOAD_MIN_REQUESTS_MAX,
-  ADAPTIVE_WORKLOAD_MIN_REQUESTS_MIN,
-  ADAPTIVE_WORKLOAD_PRIOR_REQUESTS_MAX,
-  DEFAULT_ADAPTIVE_ROUTING,
-  isDefaultAdaptiveRouting,
-  type AdaptiveRoutingPolicy,
-} from "./adaptive.ts";
-import {
-  tauOf,
-  validateRoutePreferencePublish,
-  type RoutePreferencePublishOptions,
-} from "./utility-core.ts";
-export { tauOf, validateRoutePreferencePublish, type RoutePreferencePublishOptions };
-import {
   DEFAULT_ROUTING_POLICY,
   MAX_ROUTE_PREFERENCE_TTL_MS,
   ROUTE_PREFERENCE_BOUNDS,
@@ -123,6 +99,11 @@ export function routingPolicyOfText(text: string | null, version: number): Polic
   return routingPolicyOf(document, version);
 }
 
+/** τ of `policy`: its own, else Δ / 2. */
+export function tauOf(policy: RoutingPolicy): number {
+  return policy.tau ?? policy.delta / 2;
+}
+
 /** The record parameters `policy` gives the endpoint roots. */
 export function recordParamsOf(policy: RoutingPolicy): RecordParams {
   return { version: policy.version, ...policy.record, threshold: policy.start.threshold };
@@ -198,24 +179,6 @@ export function routingPolicyDocument(policy: RoutingPolicy): JsonObject {
     reference_prices: prices,
     route_preference: preference,
     relaxed_floor: { band: policy.relaxedFloor.band, min: policy.relaxedFloor.min },
-    // Stated only when non-default so existing policy documents and older TEE entries stay unaffected until enabled.
-    ...(isDefaultAdaptiveRouting(policy.adaptive) ? {} : { adaptive: adaptiveDocument(policy.adaptive!) }),
-  };
-}
-
-function adaptiveDocument(a: AdaptiveRoutingPolicy): JsonObject {
-  return {
-    soft_tail_ratio: a.softTailRatio,
-    soft_tail_tau_factor: a.softTailTauFactor,
-    soft_tail_max_price_multiple: a.softTailMaxPriceMultiple,
-    load_penalty_scale: a.loadPenaltyScale,
-    load_knee: a.loadKnee,
-    load_exponent: a.loadExponent,
-    ttft_size_buckets: a.ttftSizeBuckets,
-    ttft_bucket_min_samples: BigInt(a.ttftBucketMinSamples),
-    observed_workload: a.observedWorkload,
-    workload_min_requests: BigInt(a.workloadMinRequests),
-    workload_prior_requests: BigInt(a.workloadPriorRequests),
   };
 }
 
@@ -231,6 +194,57 @@ function preferenceDocument(p: RoutePreference): Json {
     ...(named.length === 0 && p.weight !== null ? {} : { models }),
     ...(p.weight === null ? {} : { weight: p.weight }),
   };
+}
+
+/** Options for publish-time validation of `route_preference` entries (`validateRoutePreferencePublish`). */
+export interface RoutePreferencePublishOptions {
+  /** Currently stored `route_preference` entries; unchanged legacy entries without `expires_at` remain allowed. */
+  readonly existing?: Readonly<Record<string, RoutePreference>>;
+}
+
+function sameModelWeights(a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function sameLegacyPreference(next: RoutePreference, prev: RoutePreference | undefined): boolean {
+  if (prev === undefined) return false;
+  if ((next.expiresAtMs ?? null) !== null || (prev.expiresAtMs ?? null) !== null) return false;
+  return next.weight === prev.weight && sameModelWeights(next.models, prev.models);
+}
+
+/**
+ * Publish-time validation for manual `route_preference` entries on `PUT /api/v1/ops/routing-policy` (2026-12-17):
+ * - Unchanged legacy entries without `expires_at` (matching `options.existing[id]` byte-for-byte) stay allowed so
+ *   operators can edit unrelated policy fields.
+ * - Any new or modified entry requires `expires_at` strictly in the future (`> nowMs`) and at most
+ *   `MAX_ROUTE_PREFERENCE_TTL_MS` (14 days) from `nowMs`, so manual overrides cannot stay stuck indefinitely.
+ * Returns null when valid, else a refusal message matching `routingPolicyOf`'s wording.
+ */
+export function validateRoutePreferencePublish(
+  policy: Pick<RoutingPolicy, "routePreference">,
+  nowMs: number,
+  options: RoutePreferencePublishOptions = {},
+): string | null {
+  const existing = options.existing ?? {};
+  const maxExpiresAtMs = nowMs + MAX_ROUTE_PREFERENCE_TTL_MS;
+  for (const id of Object.keys(policy.routePreference).sort(compareUtf8)) {
+    const entry = policy.routePreference[id]!;
+    const path = `route_preference[${JSON.stringify(id)}].expires_at`;
+    const exp = entry.expiresAtMs ?? null;
+    if (exp === null) {
+      if (sameLegacyPreference(entry, existing[id])) continue;
+      return `routing policy: ${path} is required when publishing route_preference`;
+    }
+    if (exp <= nowMs) return `routing policy: ${path} must be in the future`;
+    if (exp > maxExpiresAtMs) return `routing policy: ${path} must be at most 14 days from now`;
+  }
+  return null;
 }
 
 function presetDocument(p: PresetValues): JsonObject {
@@ -838,19 +852,12 @@ class Doc {
   wholeWithin(key: string, fallback: number, [least, most]: Bounds): number {
     return this.whole(key, fallback, least, most);
   }
-
-  boolean(key: string, fallback: boolean): boolean {
-    const value = this.get(key);
-    if (value === undefined) return fallback;
-    if (typeof value !== "boolean") throw refused(`${this.at(key)} must be a boolean`);
-    return value;
-  }
 }
 
 function read(document: Json, version: number): RoutingPolicy {
   const defaults = DEFAULT_ROUTING_POLICY;
   if (!isObject(document)) throw refused("the document must be a JSON object");
-  const root = Doc.of(document, "", ["delta", "tau", "unselected_share", "failure_cost_kappa", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor", "capacity_aimd", "adaptive"]);
+  const root = Doc.of(document, "", ["delta", "tau", "unselected_share", "failure_cost_kappa", "session_idle_ms", "start", "record", "presets", "reference_prices", "route_preference", "relaxed_floor", "capacity_aimd"]);
   const delta = root.number("delta", defaults.delta, (x) => x >= 0 && x <= LN_10, "a number from 0 to ln 10");
   const tau = root.optionalNumber("tau", defaults.tau, (x) => x > 0 && x <= 10, "null or a number above 0 and at most 10");
   // Null is Δ / 2, which a Δ of 0 makes 0: the draw's weights divide by τ.
@@ -871,98 +878,7 @@ function read(document: Json, version: number): RoutingPolicy {
   if (capacityAimd !== undefined && capacityAimd !== null && !isObject(capacityAimd)) {
     throw refused("capacity_aimd must be null or an object");
   }
-  const adaptive = adaptiveRules(root.member("adaptive"), DEFAULT_ADAPTIVE_ROUTING);
-  return {
-    version,
-    delta,
-    tau,
-    unselectedShare,
-    failureCostKappa,
-    sessionIdleMs,
-    start,
-    record,
-    presets,
-    referencePrices,
-    routePreference,
-    relaxedFloor,
-    ...(isDefaultAdaptiveRouting(adaptive) ? {} : { adaptive }),
-  };
-}
-
-function adaptiveRules(member: Member, defaults: AdaptiveRoutingPolicy): AdaptiveRoutingPolicy {
-  if (member === null) return defaults;
-  const d = Doc.of(member.value, member.path, [
-    "soft_tail_ratio",
-    "soft_tail_tau_factor",
-    "soft_tail_max_price_multiple",
-    "load_penalty_scale",
-    "load_knee",
-    "load_exponent",
-    "ttft_size_buckets",
-    "ttft_bucket_min_samples",
-    "observed_workload",
-    "workload_min_requests",
-    "workload_prior_requests",
-  ]);
-  const softTailRatio = d.number("soft_tail_ratio", defaults.softTailRatio, (x) => x >= 0 && x <= ADAPTIVE_SOFT_TAIL_MAX_RATIO, `a number from 0 to ${ADAPTIVE_SOFT_TAIL_MAX_RATIO}`);
-  const softTailTauFactor = d.number(
-    "soft_tail_tau_factor",
-    defaults.softTailTauFactor,
-    (x) => x >= ADAPTIVE_SOFT_TAIL_MIN_TAU_FACTOR && x <= ADAPTIVE_SOFT_TAIL_MAX_TAU_FACTOR,
-    `a number from ${ADAPTIVE_SOFT_TAIL_MIN_TAU_FACTOR} to ${ADAPTIVE_SOFT_TAIL_MAX_TAU_FACTOR}`,
-  );
-  const softTailMaxPriceMultiple = d.number(
-    "soft_tail_max_price_multiple",
-    defaults.softTailMaxPriceMultiple,
-    (x) => x >= 1 && x <= ADAPTIVE_SOFT_TAIL_MAX_PRICE_MULTIPLE,
-    `a number from 1 to ${ADAPTIVE_SOFT_TAIL_MAX_PRICE_MULTIPLE}`,
-  );
-  const loadPenaltyScale = d.number(
-    "load_penalty_scale",
-    defaults.loadPenaltyScale,
-    (x) => x >= 0 && x <= ADAPTIVE_LOAD_PENALTY_MAX,
-    "a number from 0 to ln 1.25",
-  );
-  const loadKnee = d.number("load_knee", defaults.loadKnee, (x) => x >= 0 && x <= ADAPTIVE_LOAD_KNEE_MAX, `a number from 0 to ${ADAPTIVE_LOAD_KNEE_MAX}`);
-  const loadExponent = d.number(
-    "load_exponent",
-    defaults.loadExponent,
-    (x) => x >= ADAPTIVE_LOAD_EXPONENT_MIN && x <= ADAPTIVE_LOAD_EXPONENT_MAX,
-    `a number from ${ADAPTIVE_LOAD_EXPONENT_MIN} to ${ADAPTIVE_LOAD_EXPONENT_MAX}`,
-  );
-  const ttftSizeBuckets = d.boolean("ttft_size_buckets", defaults.ttftSizeBuckets);
-  const ttftBucketMinSamples = d.whole(
-    "ttft_bucket_min_samples",
-    defaults.ttftBucketMinSamples,
-    ADAPTIVE_TTFT_BUCKET_MIN_SAMPLES_MIN,
-    ADAPTIVE_TTFT_BUCKET_MIN_SAMPLES_MAX,
-  );
-  const observedWorkload = d.boolean("observed_workload", defaults.observedWorkload);
-  const workloadMinRequests = d.whole(
-    "workload_min_requests",
-    defaults.workloadMinRequests,
-    ADAPTIVE_WORKLOAD_MIN_REQUESTS_MIN,
-    ADAPTIVE_WORKLOAD_MIN_REQUESTS_MAX,
-  );
-  const workloadPriorRequests = d.whole(
-    "workload_prior_requests",
-    defaults.workloadPriorRequests,
-    0,
-    ADAPTIVE_WORKLOAD_PRIOR_REQUESTS_MAX,
-  );
-  return {
-    softTailRatio,
-    softTailTauFactor,
-    softTailMaxPriceMultiple,
-    loadPenaltyScale,
-    loadKnee,
-    loadExponent,
-    ttftSizeBuckets,
-    ttftBucketMinSamples,
-    observedWorkload,
-    workloadMinRequests,
-    workloadPriorRequests,
-  };
+  return { version, delta, tau, unselectedShare, failureCostKappa, sessionIdleMs, start, record, presets, referencePrices, routePreference, relaxedFloor };
 }
 
 type Member = { readonly value: Json; readonly path: string } | null;

@@ -94,11 +94,6 @@ export interface Supply<O extends { readonly eligible_until: number } = { readon
    * (@gray/snapshot `declineRunKey`): such a route's reason is `declining`, whatever its standing.
    */
   readonly declining?: ReadonlySet<string>;
-  /**
-   * The routes their model check holds back from customers, by `offerKey`: such a route's reason is `model_check_held`
-   * where its standing alone would say it is about to return (`recovering`); any other standing keeps its own.
-   */
-  readonly held?: ReadonlySet<string>;
 }
 
 /** `withdrawn_by_gray`: a record of Gray's own maintenance (an interrupted re-check, a master key rotation). */
@@ -239,45 +234,20 @@ export function laneStanding<O extends { readonly eligible_until: number }>(stat
   return priceStanding(endpoint.id, model, protocol, supply);
 }
 
-/** One mapping of a model and why it has no route. */
-export interface RouteReason {
-  readonly endpoint_id: string;
-  readonly protocol: Protocol;
-  readonly reason: CatalogReason;
-}
-
 /**
- * Why each mapping of `model` under one of the `protocols` it was listed under has no route (a mapping under another
- * protocol never served what the customer lost): held by its model check before declining, and either before its
- * standing's own reason, but for a held one whose standing keeps it out by itself.
+ * `reasons`: why `model` has no route, one reason per mapping of it under one of the `protocols` it was listed
+ * under (a mapping under another protocol never served what the customer lost), in the declaration order of
+ * catalog.rs `Reason` (the server's BTreeSet).
  */
-export function routeReasons<O extends { readonly eligible_until: number }>(model: string, protocols: readonly string[], supply: Supply<O>): RouteReason[] {
-  const out: RouteReason[] = [];
+export function reasons<O extends { readonly eligible_until: number }>(model: string, protocols: readonly string[], supply: Supply<O>): CatalogReason[] {
+  const out = new Set<CatalogReason>();
   for (const state of supply.states) {
     const judge = state.lane === true ? laneStanding : standing;
     for (const [mapped, protocol] of state.mappings) {
       if (mapped !== model || !protocols.includes(protocol)) continue;
-      const own = catalogReason(judge(state, model, protocol, supply));
-      const reason =
-        own === "recovering" && supply.held?.has(offerKey(state.endpoint_id, model, protocol)) === true
-          ? "model_check_held"
-          : supply.declining?.has(`${state.endpoint_id}\u0000${model}\u0000${protocol}`) === true
-            ? "declining"
-            : own;
-      out.push({ endpoint_id: state.endpoint_id, protocol, reason });
+      out.add(supply.declining?.has(`${state.endpoint_id}\u0000${model}\u0000${protocol}`) === true ? "declining" : catalogReason(judge(state, model, protocol, supply)));
     }
   }
-  return out;
-}
-
-/** `given` once each, in the declaration order of catalog.rs `Reason` (the server's BTreeSet). */
-export const orderedReasons = (given: Iterable<string>): CatalogReason[] => {
-  const all = new Set(given);
-  return CATALOG_REASONS.filter((r) => all.has(r));
-};
-
-/** `reasons`: why `model` has no route, one reason per distinct cause among its mappings' (`routeReasons`), in order. */
-export function reasons<O extends { readonly eligible_until: number }>(model: string, protocols: readonly string[], supply: Supply<O>): CatalogReason[] {
-  const found = routeReasons(model, protocols, supply);
-  return found.length === 0 ? ["provider_withdrawn"] : orderedReasons(found.map((r) => r.reason));
+  if (out.size === 0) out.add("provider_withdrawn");
+  return CATALOG_REASONS.filter((r) => out.has(r));
 }

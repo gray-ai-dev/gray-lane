@@ -20,10 +20,6 @@ type config struct {
 	// Front role (front.go): where clients connect, and workerd behind it.
 	listen string
 	to     string
-	// The entries of one machine instead of one workerd (front_sets.go).
-	sets []string
-	// Pass everything on as if the front were absent, and count (front_observe.go).
-	observe bool
 
 	// The session's multiplexer (§3.4).
 	keepAliveInterval time.Duration
@@ -154,8 +150,6 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	fs.DurationVar(&cfg.authTunnelMaxLifetime, "auth-tunnel-max-lifetime", cfg.authTunnelMaxLifetime, "entry: hard lifetime cap for an authenticated-ticket tunnel")
 	fs.StringVar(&cfg.listen, "listen", "", "front: the <host>:<port> or *:<port> clients connect to")
 	fs.StringVar(&cfg.to, "to", "", "front: the <host>:<port> of workerd")
-	sets := fs.String("sets", "", "front: in place of -to, the comma-separated <host>:<port> of each entry of this machine")
-	fs.BoolVar(&cfg.observe, "observe", false, "front: change nothing, and count the clients that end their side and still take the answer")
 	fs.StringVar(&cfg.lane, "lane", cfg.lane, "vm: the lane's address every stream is piped to")
 	fs.IntVar(&cfg.sessionsPerEntry, "sessions-per-entry", cfg.sessionsPerEntry, "vm: sessions kept to each entry")
 	fs.DurationVar(&cfg.stagger, "stagger", cfg.stagger, "vm: delay between an entry's session dials")
@@ -187,9 +181,6 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	})
 	if envErr != nil {
 		return cfg, envErr
-	}
-	if *sets != "" {
-		cfg.sets = strings.Split(*sets, ",")
 	}
 	addrs, err := parseEntryAddrs(*entryAddrs)
 	if err != nil {
@@ -243,24 +234,9 @@ func validPort(port string) bool {
 
 func (c config) validate() error {
 	if c.role == "front" {
-		if (c.to == "") == (len(c.sets) == 0) {
-			return errors.New("the front takes -to or -sets")
-		}
-		targets := []struct{ name, addr string }{{"listen", c.listen}}
-		if c.to != "" {
-			targets = append(targets, struct{ name, addr string }{"to", c.to})
-		}
-		seen := map[string]bool{}
-		for _, set := range c.sets {
-			if seen[set] {
-				return errors.New("sets names one entry twice")
-			}
-			seen[set] = true
-			targets = append(targets, struct{ name, addr string }{"sets", set})
-		}
-		for _, a := range targets {
+		for _, a := range []struct{ name, addr string }{{"listen", c.listen}, {"to", c.to}} {
 			host, port, err := net.SplitHostPort(a.addr)
-			if err != nil || host == "" || !validPort(port) || (host == "*" && a.name != "listen") {
+			if err != nil || host == "" || !validPort(port) || (host == "*" && a.name == "to") {
 				return fmt.Errorf("%s must be <host>:<port>", a.name)
 			}
 		}
@@ -269,8 +245,8 @@ func (c config) validate() error {
 	if c.role != "entry" && c.role != "vm" {
 		return errors.New("role must be entry, vm or front")
 	}
-	if c.listen != "" || c.to != "" || len(c.sets) != 0 || c.observe {
-		return errors.New("listen, to, sets and observe are front settings")
+	if c.listen != "" || c.to != "" {
+		return errors.New("listen and to are front settings")
 	}
 	// macOS limits a unix socket path to 103 bytes, Linux to 107; take the smaller.
 	if !filepath.IsAbs(c.socket) || filepath.Clean(c.socket) != c.socket || len(c.socket) > 103 {

@@ -26,7 +26,7 @@ import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import { attemptTtftHolds, type AttemptTtftMs } from "@gray/perf-metrics";
 import { recordParamsWithinBounds } from "./policy.ts";
 import { fedRecord, fedSummary, type FedRecord } from "./feed-summary.ts";
-import { addAttempt, emptyDelta, deltaEmpty, emptyRecord, mergeDelta, recordFromJson, scoringSummaryOf, summaryOf, ttftBySizeSummaryValid, type AttemptMeasure } from "./record.ts";
+import { addAttempt, emptyDelta, deltaEmpty, emptyRecord, mergeDelta, recordFromJson, scoringSummaryOf, summaryOf, type AttemptMeasure } from "./record.ts";
 import { feedColumnSample, feedColumnsCount, SampleColumns, type FeedColumns } from "./samples.ts";
 import { DEFAULT_RECORD_PARAMS, type FeedCircuit, type FeedRecord, type LongRecord, type RecordParams, type RecordSummary, type ScoringSummary } from "./utility-types.ts";
 
@@ -1097,24 +1097,7 @@ export function recordSummaryValid(value: unknown): value is RecordSummary {
   const amount = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
   const ms = (v: unknown) => v === null || amount(v);
-  return (
-    amount(r.s) &&
-    amount(r.f) &&
-    amount(r.tokens) &&
-    amount(r.decodeMs) &&
-    ms(r.ttftP50) &&
-    ms(r.ttftP90) &&
-    ms(r.ttftP99) &&
-    count(r.ttftCount) &&
-    count(r.tpsCount) &&
-    (r.at === null || count(r.at)) &&
-    (r.ttftAt === undefined || count(r.ttftAt)) &&
-    (r.tpsAt === undefined || count(r.tpsAt)) &&
-    (r.ttftWarming === undefined || r.ttftWarming === true) &&
-    (r.tpsWarming === undefined || r.tpsWarming === true) &&
-    (r.ttftBySize === undefined || ttftBySizeSummaryValid(r.ttftBySize)) &&
-    (r.loadRatio === undefined || (typeof r.loadRatio === "number" && Number.isFinite(r.loadRatio) && r.loadRatio >= 0 && r.loadRatio <= 1))
-  );
+  return amount(r.s) && amount(r.f) && amount(r.tokens) && amount(r.decodeMs) && ms(r.ttftP50) && ms(r.ttftP90) && ms(r.ttftP99) && count(r.ttftCount) && count(r.tpsCount) && (r.at === null || count(r.at));
 }
 
 /** Whether `value` is a root's record in a feed answer (`FeedRecord`, r17): a root's name of 1 to 512 bytes, a summary. */
@@ -2043,13 +2026,10 @@ export function candidatesFromJson(value: Json | undefined): Candidate[] {
 export {
   AFFINITY_PER_WORKSPACE,
   AFFINITY_WORKSPACES,
-  CONFIDENTIAL_AND_TRUSTED_HOSTS_CONFLICT,
-  HANDLE_ROUTING_REFUSED,
   LANE_LIVE_ROUTING_DEFAULT_FIELDS,
   PREFERENCE_FIELDS,
   type PreferenceField,
   type PriceOverflowMode,
-  type PublishedRouteEntry,
   type RelayChangesMode,
   STORED_DEFAULT_FIELD_ROLLOUT,
   type StoredDefaultFieldRollout,
@@ -2063,7 +2043,6 @@ export {
   type RequestRoutingTaken,
   type RouteTag,
   type Tags,
-  type TierOptIn,
   isRoutingRef,
   parseTagPattern,
   tagSentinel,
@@ -2071,14 +2050,11 @@ export {
   affinityKey,
 } from "./preferences.ts";
 export {
-  CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE,
   DEFAULT_PRICE_OVERFLOW_MULTIPLE,
-  MAX_CAPACITY_FALLBACK_BANDS,
   OFFICIAL_PRICE_MAX_AGE_MS,
   OFFICIAL_PRICE_MAX_FUTURE_SKEW_MS,
   PRICE_OVERFLOW_BOUNDARY_SLACK,
   STANDARD_WORKLOAD,
-  allowsCapacityCrossBandFallback,
   evaluateOfficialReferenceAnchor,
   exceedsDefaultPriceOverflowGuard,
   isGenerationPriceAnchorProtocol,
@@ -2090,7 +2066,6 @@ export {
   routeRatesWithinOfficialReference,
   standardWorkloadCost,
   tokenWorkloadCostUsd,
-  type CapacityCrossBandFallbackInput,
   type OfficialCheckedLongContext,
   type OfficialCheckedRouteRates,
   type OfficialCheckedTokenRate,
@@ -2116,56 +2091,7 @@ export {
 export * from "./utility-types.ts";
 export { BUFFERED, isBufferedPoint, type BufferedFigures, type BufferedPoint, type RecordedEstimate } from "@gray/perf-metrics";
 export { modeSourceOf, parseRoutingRequest, resolveRoutingParams, type ModeSource } from "./params.ts";
-export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, activeTtftSizeBucket, bandedFloor, congestionPriceCap, drawNumber, drawsExploration, effectiveMetrics, effectiveWorkloadForRoute, excludesEveryRankedCandidate, exploreCandidates, explorePriceCap, failedConstraint, failureMultiplier, lnUtility, nitroHasQualifyingLead, presetBandFloor, rankByUtility, rankedEstimate, relaxedFloor, resolvedWorkloadForInput, routePreferenceOf, translatedForfeitsCache, workloadCost } from "./utility.ts";
-export {
-  ADAPTIVE_LOAD_EXPONENT_MAX,
-  ADAPTIVE_LOAD_EXPONENT_MIN,
-  ADAPTIVE_LOAD_KNEE_MAX,
-  ADAPTIVE_LOAD_KNEE_MAX_BPS,
-  ADAPTIVE_LOAD_PENALTY_MAX,
-  ADAPTIVE_LOAD_PENALTY_MAX_BPS,
-  ADAPTIVE_RANK_REASONS,
-  ADAPTIVE_SOFT_TAIL_MAX_PRICE_MULTIPLE,
-  ADAPTIVE_SOFT_TAIL_MAX_PRICE_MULTIPLE_BPS,
-  ADAPTIVE_SOFT_TAIL_MAX_RATIO,
-  ADAPTIVE_SOFT_TAIL_MAX_TAU_FACTOR,
-  ADAPTIVE_SOFT_TAIL_MIN_TAU_FACTOR,
-  ADAPTIVE_TTFT_BASIS_SOURCES,
-  ADAPTIVE_TTFT_BUCKET_MIN_SAMPLES_MAX,
-  ADAPTIVE_TTFT_BUCKET_MIN_SAMPLES_MIN,
-  ADAPTIVE_WORKLOAD_MIN_REQUESTS_MAX,
-  ADAPTIVE_WORKLOAD_MIN_REQUESTS_MIN,
-  ADAPTIVE_WORKLOAD_PRIOR_REQUESTS_MAX,
-  ADAPTIVE_WORKLOAD_SOURCES,
-  DEFAULT_ADAPTIVE_ROUTING,
-  TTFT_SIZE_BUCKETS,
-  TTFT_SIZE_MEDIUM_MAX_BYTES,
-  TTFT_SIZE_SMALL_MAX_BYTES,
-  adaptiveLoadActive,
-  adaptivePolicyOf,
-  adaptiveSoftTailAllowed,
-  combinedPressurePenalty,
-  combinedPressurePenaltyBps,
-  isDefaultAdaptiveRouting,
-  loadAdaptivePenalty,
-  resolveEffectiveWorkload,
-  softTailPriceCapFor,
-  softTailWeight,
-  ttftSizeBucketOf,
-  withinSoftTailPriceCap,
-  workloadSourceOf,
-  type AdaptiveRankReason,
-  type AdaptiveRoutingPolicy,
-  type AdaptiveSoftTailGateInput,
-  type AdaptiveWorkloadShape,
-  type ModelObservedWorkload,
-  type ObservedWorkloadTotals,
-  type ResolvedWorkload,
-  type TtftBasisSource,
-  type TtftSizeBucket,
-  type WorkloadSource,
-  type WorkloadSourceInput,
-} from "./adaptive.ts";
+export { COST_FLOOR_USD, TPS_FLOOR, TTFT_FLOOR_MS, bandedFloor, congestionPriceCap, drawNumber, drawsExploration, effectiveMetrics, effectiveWorkloadForRoute, excludesEveryRankedCandidate, exploreCandidates, explorePriceCap, failedConstraint, failureMultiplier, lnUtility, presetBandFloor, rankByUtility, rankedEstimate, relaxedFloor, routePreferenceOf, translatedForfeitsCache, workloadCost } from "./utility.ts";
 export { ACCOUNT_FAULT_GUARD_MAX, ACCOUNT_FAULT_GUARD_WINDOW, ACCOUNT_FAULT_MEMORY_ROUTES, AccountFaultMemory, accountFaultCounted, type AccountFaultVerdict } from "./account-fault-guard.ts";
 export { DECLINE_MEMORY_PER_ROUTE, DECLINE_MEMORY_ROUTES, DECLINE_WEIGHT_FLOOR, DECLINE_WEIGHT_STEP, DECLINE_WEIGHT_WINDOW_MS, DeclineMemory, declineDrawFactor } from "./decline-weight.ts";
 export {
@@ -2202,8 +2128,8 @@ export {
   type SoftCapacitySignal,
   type SoftCapacityState,
 } from "./soft-capacity.ts";
-export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, expireStaleMetrics, idleDecayed, mergeDelta, recordFromJson, reviseEstimate, STALE_RESET_MIN_WEIGHT, STALE_TPS_MS, STALE_TTFT_MS, summaryEstimateOf, summaryEstimateValid, summaryOf, ttftBucket, ttftBySizeSummaryCopy, ttftBySizeSummaryValid, type AttemptMeasure } from "./record.ts";
-export { EXPLORE_SEED_BUCKET_MS, hourlyExploreSeed, SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
+export { addAttempt, addEstimation, bucketValue, deltaEmpty, emptyDelta, emptyRecord, estimateFiguresValid, estimateSummary, idleDecayed, mergeDelta, recordFromJson, reviseEstimate, STALE_TPS_MS, summaryEstimateOf, summaryEstimateValid, summaryOf, ttftBucket, type AttemptMeasure } from "./record.ts";
+export { SessionStore, sessionKey, sessionRedraw, sessionSeed, type SessionRecord, type SessionRouteState } from "./session.ts";
 export { catalogOfficialPrice, catalogReferencePrice, hasOfficialPriceTimeOfDayOverrides, nextOfficialPriceWindowTransitionMs, officialReferencePricesOf, recordParamsOf, recordParamsWithinBounds, referencePricesOf, routingPolicyDocument, routingPolicyOf, routingPolicyOfText, tauOf, validateRoutePreferencePublish, type CatalogOfficialPriceOptions, type CatalogOfficialPricing, type CatalogOfficialPricingOverride, type CatalogPricing, type OfficialPriceOverrideAudit, type PolicyRead, type RoutePreferencePublishOptions } from "./policy.ts";
 export * from "./request-routing.ts";
 export { confidentialRouting } from "./request-routing-confidential.ts";

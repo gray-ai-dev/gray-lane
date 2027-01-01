@@ -11,10 +11,6 @@ import { parsePlain } from "@gray/json";
  * Egress is `down` only once `downAfter` asks in a row got no answer at all (a refused connection on its socket, or the
  * timeout), so one slow answer never takes the replica out of the load balancer.
  *
- * The timeout counts the time this isolate could have read an answer in. A large body's steps keep it busy for a second and
- * more, several in a row, and after one the late timers run before what came in is read: by the clock alone an egress that
- * answered at once would be down. So the time is counted in ticks, each of which the event loop has to come round for.
- *
  * A 200 also gives egress's own large-body slots (`large_body_inflight`, `large_body_max`) and its `egress_limit`
  * refusals so far: `largeBodiesFull` is true while every slot is held and the refusals grew within `windowMs`.
  */
@@ -29,19 +25,10 @@ export const EGRESS_HEALTH_URL = "http://egress/v1/egress/health";
 export const EGRESS_PROBE_EVERY_MS = 2_000;
 
 /**
- * 1 s per ask: a `/readyz` that has to ask waits for it, 1.5 s at most, and the monitor gives the whole check 3 s
+ * 1 s per ask: a `/readyz` that has to ask waits for it, and the monitor gives the whole check 3 s
  * (`lane_replica_monitor.timeout`), so the answer still comes inside the monitor's deadline.
  */
 export const EGRESS_PROBE_TIMEOUT_MS = 1_000;
-
-/** The timeout's ticks: a busy isolate's whole absence passes as one. */
-export const EGRESS_PROBE_TICKS = 10;
-
-/**
- * An ask still running after 20 s is joined no more, and the next check asks anew. A busy isolate draws an ask out to
- * about ten of its steps, which ends well before; past this, whatever ran the ask is gone and it would never settle.
- */
-export const EGRESS_PROBE_LOST_MS = 20_000;
 
 /** Two asks in a row without an answer: egress is down. One is a slow answer or a restart in progress. */
 export const EGRESS_DOWN_AFTER_FAILURES = 2;
@@ -100,8 +87,6 @@ export interface EgressWatchDeps {
   readonly everyMs: number;
   readonly timeoutMs: number;
   readonly downAfter: number;
-  /** A test's own event loop. */
-  readonly timers?: { readonly setTimeout: (run: () => void, ms: number) => unknown; readonly clearTimeout: (timer: never) => void };
 }
 
 export class EgressWatch {
@@ -116,56 +101,20 @@ export class EgressWatch {
     this.#deps = deps;
   }
 
-  /**
-   * Asks egress unless an ask ran within `everyMs` (or one is running: it joins it), and waits half as long again as
-   * `timeoutMs` for it at most: an ask that a busy isolate draws out goes on, and the caller has what was known before.
-   * `background` is the request's `waitUntil`: workerd ends a request's fetches and timers with the request, and an ask
-   * that outlives the check which began it (the caller's wait is over, or the caller hung up) would never settle.
-   * Never throws.
-   */
-  async check(background: (work: Promise<void>) => void): Promise<void> {
-    const asking = this.#begin(background);
-    if (asking === null) return;
-    const { setTimeout: after, clearTimeout: clear } = this.#timers;
-    let timer: unknown;
-    try {
-      await Promise.race([asking, new Promise<void>((resolve) => (timer = after(resolve, this.#deps.timeoutMs * 1.5)))]);
-    } catch {
-      // The ask itself never throws: workerd says so of one whose request has ended. The next check asks anew.
-      if (this.#running === asking) this.#running = null;
-    } finally {
-      clear(timer as never);
-    }
-  }
-
-  get #timers() {
-    return this.#deps.timers ?? { setTimeout: (run: () => void, ms: number): unknown => setTimeout(run, ms), clearTimeout: (timer: never) => clearTimeout(timer) };
-  }
-
-  #begin(background: (work: Promise<void>) => void): Promise<void> | null {
-    const now = this.#deps.clock();
-    const since = this.#askedAt === null ? Number.POSITIVE_INFINITY : now - this.#askedAt;
-    if (this.#running !== null && since < EGRESS_PROBE_LOST_MS) return this.#running;
-    if (since < this.#deps.everyMs) return null;
-    this.#askedAt = now;
-    const asking: Promise<void> = this.#ask().finally(() => {
-      if (this.#running === asking) this.#running = null;
+  /** Asks egress unless an ask ran within `everyMs` (or one is running: it joins it). Never throws. */
+  check(): Promise<void> {
+    if (this.#running !== null) return this.#running;
+    if (this.#askedAt !== null && this.#deps.clock() - this.#askedAt < this.#deps.everyMs) return Promise.resolve();
+    this.#askedAt = this.#deps.clock();
+    this.#running = this.#ask().finally(() => {
+      this.#running = null;
     });
-    this.#running = asking;
-    background(asking);
-    return asking;
+    return this.#running;
   }
 
   async #ask(): Promise<void> {
     const controller = new AbortController();
-    const { setTimeout: after, clearTimeout: clear } = this.#timers;
-    let left = EGRESS_PROBE_TICKS;
-    const tick = (): void => {
-      left -= 1;
-      if (left === 0) controller.abort();
-      else timer = after(tick, this.#deps.timeoutMs / EGRESS_PROBE_TICKS);
-    };
-    let timer = after(tick, this.#deps.timeoutMs / EGRESS_PROBE_TICKS);
+    const timer = setTimeout(() => controller.abort(), this.#deps.timeoutMs);
     try {
       const response = await this.#deps.fetch(EGRESS_HEALTH_URL, { method: "GET", signal: controller.signal });
       // An answer of any status: the process is up.
@@ -186,7 +135,7 @@ export class EgressWatch {
       this.#failures += 1;
       this.#counts = null;
     } finally {
-      clear(timer as never);
+      clearTimeout(timer);
     }
   }
 

@@ -30,7 +30,7 @@ export const BILLING_UNITS = ["images", "videos", "seconds", "characters", "requ
 /** supply.rs GEMINI_MODALITIES. */
 export const GEMINI_MODALITIES = ["TEXT", "IMAGE", "AUDIO", "VIDEO", "DOCUMENT"] as const;
 /** Accelerated service tiers that may appear in evidence when non-standard pricing applied. */
-export const EVIDENCE_SERVICE_TIERS = ["fast", "priority", "turbo"] as const;
+export const EVIDENCE_SERVICE_TIERS = ["fast", "priority"] as const;
 export type EvidenceServiceTier = (typeof EVIDENCE_SERVICE_TIERS)[number];
 /** Per-call billable hosted tool names that may appear in evidence usage and prices. */
 export const EVIDENCE_HOSTED_TOOLS = ["web_search", "google_search", "code_execution", "file_search"] as const;
@@ -41,10 +41,9 @@ export type HostedToolCounts = Readonly<Partial<Record<EvidenceHostedTool, bigin
 export type HostedToolPrices = Readonly<Partial<Record<EvidenceHostedTool, bigint>>>;
 /** Effective per-tool `max_uses` limits from the client request (`null` = unbounded default 20). */
 export type HostedToolMaxUses = Readonly<Partial<Record<EvidenceHostedTool, bigint | null>>>;
-/** Composite input-media billing units on `open_ai_videos` (all kinds) and `open_ai_image_edits` (`input_images` only). */
+/** Composite input-media billing units on `open_ai_videos` (Video Protocol v2.5). */
 export const EVIDENCE_INPUT_MEDIA_KINDS = ["input_images", "input_video_seconds", "input_audio_seconds"] as const;
 export type EvidenceInputMediaKind = (typeof EVIDENCE_INPUT_MEDIA_KINDS)[number];
-const IMAGE_EDIT_INPUT_MEDIA_KINDS: readonly EvidenceInputMediaKind[] = ["input_images"];
 export type InputMediaCounts = Readonly<Partial<Record<EvidenceInputMediaKind, bigint>>>;
 export type InputMediaPrices = Readonly<Partial<Record<EvidenceInputMediaKind, bigint>>>;
 
@@ -833,69 +832,25 @@ function nestedCount(raw: Json, details: string, key: string): bigint | null {
 }
 const add = (a: bigint, b: bigint) => (a + b > U64_MAX ? refuse("amount") : a + b);
 
-/** Absent is unreported; explicit null or non-u64 is refused (matching @gray/protocol `total_tokens`). */
-function nonNullableOptionalCount(parent: Json, key: string): bigint | null {
-  const v = get(parent, key);
-  if (v === undefined) return null;
-  return asU64(v) ?? refuse("transition");
-}
-
-/**
- * Self-proving, fail-closed output counter matching @gray/protocol `billedTokens` (2027-01-02
- * independent reasoning tokens), without changing the hashed `FinalizationEvidence` schema.
- */
-function openAiBilledOutput(input: bigint, baseOut: bigint, reasoning: bigint | null, total: bigint | null): bigint {
-  if (reasoning === null || reasoning === 0n) return baseOut;
-  if (total === null) {
-    if (reasoning > baseOut) refuse("transition");
-    return baseOut;
-  }
-  const baseSum = add(input, baseOut);
-  if (total <= baseSum) return baseOut;
-  const withReasoning = add(baseSum, reasoning);
-  if (total === withReasoning) return add(baseOut, reasoning);
-  return refuse("transition");
-}
-
 function chat(raw: Json): UsageCounters {
   const detail = nestedCount(raw, "prompt_tokens_details", "cached_tokens");
   const hit = optionalCount(raw, "prompt_cache_hit_tokens");
   const top = optionalCount(raw, "cached_tokens");
   if (detail !== null && hit !== null && detail !== hit) refuse("transition");
-  // Narrow parity rule with @gray/protocol billedTokens (2026-12-28): a top-level `cached_tokens` of
-  // exactly 0 counts as unreported when `prompt_tokens_details.cached_tokens` or `prompt_cache_hit_tokens`
-  // is above 0. No `hit + miss` sum check is added here so previously stored evidence validates as before.
-  const effectiveTop = top === 0n && ((detail !== null && detail > 0n) || (hit !== null && hit > 0n)) ? null : top;
-  if (effectiveTop !== null && ((detail !== null && effectiveTop !== detail) || (hit !== null && effectiveTop !== hit))) refuse("transition");
-  const cacheRead = detail ?? hit ?? effectiveTop ?? 0n;
-  const input = requiredCount(raw, "prompt_tokens");
-  const baseOut = requiredCount(raw, "completion_tokens");
-  const output = openAiBilledOutput(
-    input,
-    baseOut,
-    nestedCount(raw, "completion_tokens_details", "reasoning_tokens"),
-    nonNullableOptionalCount(raw, "total_tokens"),
-  );
+  if (top !== null && ((detail !== null && top !== detail) || (hit !== null && top !== hit))) refuse("transition");
+  const cacheRead = detail ?? hit ?? top ?? 0n;
   return counters({
-    input_tokens: input,
-    output_tokens: output,
+    input_tokens: requiredCount(raw, "prompt_tokens"),
+    output_tokens: requiredCount(raw, "completion_tokens"),
     cache_read_input_tokens: cacheRead,
     cache_write_input_tokens: nestedCount(raw, "prompt_tokens_details", "cache_write_tokens") ?? 0n,
   });
 }
 
 function responses(raw: Json): UsageCounters {
-  const input = requiredCount(raw, "input_tokens");
-  const baseOut = requiredCount(raw, "output_tokens");
-  const output = openAiBilledOutput(
-    input,
-    baseOut,
-    nestedCount(raw, "output_tokens_details", "reasoning_tokens"),
-    nonNullableOptionalCount(raw, "total_tokens"),
-  );
   return counters({
-    input_tokens: input,
-    output_tokens: output,
+    input_tokens: requiredCount(raw, "input_tokens"),
+    output_tokens: requiredCount(raw, "output_tokens"),
     cache_read_input_tokens: nestedCount(raw, "input_tokens_details", "cached_tokens") ?? 0n,
     cache_write_input_tokens: nestedCount(raw, "input_tokens_details", "cache_write_tokens") ?? 0n,
   });
@@ -1162,27 +1117,8 @@ function validateOrThrow(e: FinalizationEvidence, amount: bigint, options?: Evid
       if (!validCount) refuse("transition");
     }
   }
-  const allowedInputMedia: readonly EvidenceInputMediaKind[] =
-    e.protocol === "open_ai_videos"
-      ? EVIDENCE_INPUT_MEDIA_KINDS
-      : e.protocol === "open_ai_image_edits"
-        ? IMAGE_EDIT_INPUT_MEDIA_KINDS
-        : [];
-  const hasInputMediaTerms =
-    e.usage.input_media !== undefined ||
-    e.customer_input_media_prices !== undefined ||
-    e.quote?.input_media_prices !== undefined;
-  if (hasInputMediaTerms) {
-    if (allowedInputMedia.length === 0) refuse("transition");
-    if (e.protocol === "open_ai_image_edits" && e.unit !== "images") refuse("transition");
-    for (const map of [e.usage.input_media, e.customer_input_media_prices, e.quote?.input_media_prices]) {
-      if (map === undefined) continue;
-      for (const k of EVIDENCE_INPUT_MEDIA_KINDS) {
-        if (map[k] !== undefined && !allowedInputMedia.includes(k)) refuse("transition");
-      }
-    }
-  }
   if (e.usage.input_media !== undefined) {
+    if (e.protocol !== "open_ai_videos") refuse("transition");
     const rawInputMedia = get(raw, "input_media");
     for (const k of EVIDENCE_INPUT_MEDIA_KINDS) {
       const count = e.usage.input_media[k];

@@ -1,19 +1,14 @@
 import { thinkingSent } from "@gray/control/opencode-thinking";
-import { takesSampling } from "@gray/snapshot";
+import { SAMPLING_PARAMETERS, takesSampling } from "@gray/snapshot";
 import { rustTrim } from "@gray/errors";
 import { compareUtf8 } from "@gray/json";
 import { type CustomerRate, defaultMaxOutput } from "@gray/holds";
-import { billingUnit, endpointPath, geminiModelValue as geminiModel, isGeneration, modality, PROTOCOLS, SERVICE_TIER_NAMES, type Protocol } from "@gray/protocol";
-import { CHAT_PARAMETERS, type ChatParameter } from "@gray/protocol/chat-parameters";
-import { isNitroRouteTier } from "@gray/routing";
-import { CONFIDENTIAL_APIS, confidentialView } from "./confidential.ts";
-import type { LaneFidesUpstreams } from "./lane/types.ts";
-import { pricedQuoteOf, routingGenerationPriceOf, windowCustomerRatesOf } from "./money.ts";
-import { CONFIDENTIAL_SUFFIX } from "./preference.ts";
+import { billingUnit, endpointPath, geminiModelValue as geminiModel, isGeneration, modality, PROTOCOLS, type Protocol } from "@gray/protocol";
+import { pricedQuoteOf, windowCustomerRatesOf } from "./money.ts";
 import { jaroWinkler } from "./similarity.ts";
-import { listsRoute, routeTierOf } from "@gray/snapshot";
+import { listsRoute } from "@gray/snapshot";
 import { type GatewaySnapshot, type ModelInfo, takesTraffic } from "./snapshot.ts";
-import { entryRulesOver, NO_TRANSLATION, type TranslationRules } from "./translate.ts";
+import type { TranslationRules } from "./translate.ts";
 
 /**
  * The model catalog the model API publishes (crates/gray-gateway/src/model_catalog.rs): which models a
@@ -58,10 +53,8 @@ export interface Listed {
   native: boolean;
   /** The protocols its live, priced routes speak. */
   readonly protocols: Set<Protocol>;
-  /** Each route's customer rate (standard routes when standard supply exists, else all live routes). */
-  rates: CustomerRate[];
-  /** Optional accelerated service-tier all-in buyer rates (`fast`, `priority`) across live routes. */
-  serviceTiers?: Map<string, CustomerRate[]>;
+  /** Each route's customer rate. */
+  readonly rates: CustomerRate[];
   /** Optional UTC time-of-day schedules collected from routes declaring `timeWindows` (all-in buyer rates). */
   timeWindows?: Map<string, ListedTimeWindow>;
   /** The largest output allowance one of its routes declared (`inference::output_overhead`). */
@@ -158,14 +151,6 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
   const models = new Map<string, Listed>();
   // Each model's coding-agent passes (`servesOpencode`), read once the routes' proofs are pooled.
   const passes = new Map<string, [Protocol, string][]>();
-  // Standard untiered route rates per model: base model `pricing` reflects standard routes when present.
-  const standardRates = new Map<string, CustomerRate[]>();
-  const addTierRate = (entry: Listed, tierName: string, rate: CustomerRate) => {
-    entry.serviceTiers ??= new Map();
-    const list = entry.serviceTiers.get(tierName);
-    if (list === undefined) entry.serviceTiers.set(tierName, [rate]);
-    else list.push(rate);
-  };
   for (const r of live) {
     const model = r.model;
     // `customer_rate`: the route's approved quote with the platform fee, resolved at `nowMs`, its unit price the `*` one.
@@ -189,20 +174,6 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
     entry.protocolTiers.set(r.protocol, Math.max(entry.protocolTiers.get(r.protocol) ?? 0, tier));
     entry.protocols.add(r.protocol);
     entry.rates.push(priced.rate);
-    const routeTier = routeTierOf(r);
-    if (routeTier === null) {
-      const list = standardRates.get(model);
-      if (list === undefined) standardRates.set(model, [priced.rate]);
-      else list.push(priced.rate);
-    } else if (isNitroRouteTier(routeTier)) {
-      addTierRate(entry, routeTier, priced.rate);
-      // `service_tier: "priority"` routes to dedicated `tier: "fast"` endpoints as well as `tier: "priority"` (not `lane_relay`).
-      if (routeTier === "fast" && r.auth !== "lane_relay") addTierRate(entry, "priority", priced.rate);
-    }
-    for (const tierName of SERVICE_TIER_NAMES) {
-      const tierPriced = routingGenerationPriceOf(r.quote, feeBps, tierName, false, nowMs);
-      if (tierPriced !== undefined) addTierRate(entry, tierName, tierPriced.rate);
-    }
     const windowRates = windowCustomerRatesOf(r.quote, feeBps);
     if (windowRates.length > 0) {
       entry.timeWindows ??= new Map();
@@ -233,112 +204,8 @@ export function listedIn(snapshot: GatewaySnapshot, policy: TranslationRules, sc
       }
     }
   }
-  for (const [model, entry] of models) {
-    const std = standardRates.get(model);
-    if (std !== undefined && std.length > 0) entry.rates = std;
-    entry.codingAgent = servesOpencode(passes.get(model) ?? [], model, entry.capabilities.has("reasoning"));
-  }
+  for (const [model, entry] of models) entry.codingAgent = servesOpencode(passes.get(model) ?? [], model, entry.capabilities.has("reasoning"));
   return new Map([...models].sort(([a], [b]) => compareUtf8(a, b)));
-}
-
-/** What confidential model listing reads of the entry's `fides-cvm/v1` registry. */
-export type ConfidentialFides = Pick<LaneFidesUpstreams, "isFidesRoute"> & Partial<Pick<LaneFidesUpstreams, "prepareFides">>;
-
-/** One confidential (`x:confidential`) model entry derived strictly from live attested fides routes. */
-export interface ConfidentialListed {
-  /** Plain model id (`x`) whose facts and limits apply to `x:confidential`. */
-  readonly baseId: string;
-  /** The confidential routes' own listing: price, capabilities, caps, and client restrictions alone. */
-  readonly listed: Listed;
-  /** The confidential APIs (`CONFIDENTIAL_APIS`) clients can call `x:confidential` through. */
-  readonly apis: readonly Protocol[];
-}
-
-/** One entry ready to render as an OpenAI `/v1/models` object (`openaiModelValue`). */
-export interface OpenaiModelEntry {
-  readonly id: string;
-  /** Snapshot model id whose `facts` and `models` limits apply (`id` for ordinary models, `x` for `x:confidential`). */
-  readonly factsId: string;
-  readonly listed: Listed;
-  readonly apis: readonly Protocol[];
-}
-
-function hasLiteralModel(snapshot: GatewaySnapshot, id: string): boolean {
-  return snapshot.routes.some((r) => r.model === id) || snapshot.mapped?.some((m) => m.model === id) === true;
-}
-
-/**
- * Confidential (`x:confidential`) model entries live in `snapshot` for a key of `scope`, derived strictly from
- * `confidentialView(snapshot, fides)` on `CONFIDENTIAL_APIS` (Chat, Responses, Messages).
- *
- * Pricing, capabilities, output caps, and client restrictions come strictly from live, verified confidential routes
- * alone (never diluted by ordinary routes for `x`). A model already ending in `:confidential`, or whose derived
- * `x:confidential` id already exists as a literal model in `snapshot.routes` or `snapshot.mapped` (matching
- * `stripConfidential`), is never duplicated.
- */
-export function confidentialListedIn(
-  snapshot: GatewaySnapshot,
-  scope: readonly string[] | null,
-  nowMs: number,
-  feeBps: number,
-  fides: ConfidentialFides | undefined,
-): Map<string, ConfidentialListed> {
-  if (fides === undefined) return new Map();
-  const view = confidentialView(snapshot, fides);
-  const liveRoutes = view.routes.filter(
-    (r) =>
-      r.reservedFor === undefined &&
-      CONFIDENTIAL_APIS.includes(r.protocol) &&
-      r.modelCheckHeld !== true &&
-      takesTraffic(r, nowMs) &&
-      listsRoute(r) &&
-      (fides.prepareFides === undefined || fides.prepareFides(r.endpointId, r.upstreamModel).ok) &&
-      pricedQuoteOf(r.quote, feeBps, [], nowMs) !== undefined,
-  );
-  if (liveRoutes.length === 0) return new Map();
-  const scopedView: GatewaySnapshot = { ...view, routes: liveRoutes };
-  const baseListed = listedIn(scopedView, NO_TRANSLATION, scope, null, nowMs, feeBps);
-  if (baseListed.size === 0) return new Map();
-  const confPolicy = entryRulesOver(
-    liveRoutes.map((r) => ({ model: r.model, protocol: r.protocol, endpoint: true })),
-    view.entryTranslation === "off",
-  );
-  const out = new Map<string, ConfidentialListed>();
-  for (const [baseId, listed] of baseListed) {
-    if (baseId.endsWith(CONFIDENTIAL_SUFFIX)) continue;
-    const confidentialId = `${baseId}${CONFIDENTIAL_SUFFIX}`;
-    if (hasLiteralModel(snapshot, confidentialId)) continue;
-    const apis = reachable(confPolicy, baseId, listed.protocols).filter((p) => CONFIDENTIAL_APIS.includes(p));
-    if (apis.length === 0) continue;
-    out.set(confidentialId, { baseId, listed, apis });
-  }
-  return new Map([...out].sort(([a], [b]) => compareUtf8(a, b)));
-}
-
-/**
- * Every model `/v1/models` and `/v1/models/{id}` publish for `scope`, in UTF-8 byte order:
- * ordinary listed models plus, at the confidential entry (`confidential` set), live `x:confidential` entries.
- */
-export function openaiCatalogEntries(
-  snapshot: GatewaySnapshot,
-  policy: TranslationRules,
-  scope: readonly string[] | null,
-  nowMs: number,
-  feeBps: number,
-  confidential?: { readonly fides: ConfidentialFides },
-): Map<string, OpenaiModelEntry> {
-  const ordinary = listedIn(snapshot, policy, scope, null, nowMs, feeBps);
-  const entries = new Map<string, OpenaiModelEntry>();
-  for (const [id, listed] of ordinary) {
-    entries.set(id, { id, factsId: id, listed, apis: reachable(policy, id, listed.protocols) });
-  }
-  if (confidential !== undefined) {
-    for (const [id, conf] of confidentialListedIn(snapshot, scope, nowMs, feeBps, confidential.fides)) {
-      if (entries.has(id)) continue;
-      entries.set(id, { id, factsId: conf.baseId, listed: conf.listed, apis: conf.apis });
-    }
-  }
-  return new Map([...entries].sort(([a], [b]) => compareUtf8(a, b)));
 }
 
 const GENERATION: readonly Protocol[] = ["open_ai_chat", "open_ai_responses", "anthropic_messages", "gemini"];
@@ -441,20 +308,21 @@ export function outputModalities(facts: Facts, listed: Pick<Listed, "capabilitie
 }
 
 /**
- * `supported_parameters`: the OpenRouter parameter names its routes proved (@gray/protocol chat-parameters.ts): the length control every generation
+ * `supported_parameters`: the OpenRouter parameter names its routes proved: the length control every generation
  * route takes, the sampling controls the model takes (`facts.sampling`, the reference catalog's, which follows each
  * vendor's deprecation: Claude 5.5 takes no temperature), and tools, structured output and reasoning where a probe
  * report verified them; none for a model with no generation API.
  */
 export function supportedParameters(listed: Pick<Listed, "capabilities" | "protocols">, facts: Pick<Facts, "sampling" | "reasoning_levels"> = {}): string[] {
   if (![...listed.protocols].some(isGeneration)) return [];
-  const lists = (p: ChatParameter): boolean => {
-    if (p.needs === null) return true;
-    if (p.needs === "sampling") return takesSampling(facts.sampling, p.name);
-    if (p.needs === "reasoning_levels") return listed.capabilities.has("reasoning") && (facts.reasoning_levels?.length ?? 0) > 0;
-    return listed.capabilities.has(p.needs);
-  };
-  return CHAT_PARAMETERS.filter(lists).map((p) => p.name).sort(compareUtf8);
+  const out = ["max_tokens", ...SAMPLING_PARAMETERS.filter((p) => takesSampling(facts.sampling, p))];
+  const named: readonly (readonly [string, readonly string[]])[] = [
+    ["tools", ["tools", "tool_choice"]],
+    ["structured_output", ["response_format", "structured_outputs"]],
+    ["reasoning", (facts.reasoning_levels?.length ?? 0) > 0 ? ["reasoning", "include_reasoning", "reasoning_effort"] : ["reasoning", "include_reasoning"]],
+  ];
+  for (const [capability, names] of named) if (listed.capabilities.has(capability)) out.push(...names);
+  return out.sort(compareUtf8);
 }
 
 /** A JSON value of the listings: objects are written with their keys in byte order, as serde_json's `Map` (a BTreeMap) writes them. */
@@ -520,31 +388,6 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
       });
     });
   }
-  let serviceTiersJson: Record<string, CatalogJson> | undefined;
-  if (listed.serviceTiers !== undefined && listed.serviceTiers.size > 0) {
-    const out: Record<string, CatalogJson> = {};
-    for (const tierName of [...listed.serviceTiers.keys()].sort(compareUtf8)) {
-      const tp = pricesOf(listed.serviceTiers.get(tierName)!);
-      const tPricing: Record<string, CatalogJson> = {};
-      const tPricingPerMillion: Record<string, CatalogJson> = {};
-      const tComponents: readonly (readonly [string, bigint | undefined])[] = [
-        ["prompt", tp.input],
-        ["completion", tp.output],
-        ["input_cache_read", tp.cacheRead],
-        ["input_cache_write", tp.cacheWrite],
-      ];
-      for (const [key, rate] of tComponents) {
-        if (rate !== undefined) {
-          tPricing[key] = perToken(rate);
-          tPricingPerMillion[key] = perMillion(rate);
-        }
-      }
-      if (Object.keys(tPricing).length > 0) {
-        out[tierName] = sorted({ pricing: sorted(tPricing), pricing_per_million: sorted(tPricingPerMillion) });
-      }
-    }
-    if (Object.keys(out).length > 0) serviceTiersJson = sorted(out);
-  }
   const name = facts.name ?? id;
   const slash = id.indexOf("/");
   const contextLength = facts.context_length ?? null;
@@ -565,7 +408,6 @@ export function openaiModelValue(id: string, listed: Listed, facts: Facts, apis:
     architecture: sorted({ input_modalities: inputModalities(facts, listed), output_modalities: outputModalities(facts, listed) }),
     pricing: sorted(pricing),
     pricing_per_million: sorted(pricingPerMillion),
-    ...(serviceTiersJson === undefined ? {} : { service_tiers: serviceTiersJson }),
     ...(timeWindowsJson === undefined ? {} : { time_windows: timeWindowsJson }),
     top_provider: sorted({ context_length: contextLength, max_completion_tokens: facts.max_output_tokens ?? null }),
     supported_parameters: supportedParameters(listed, facts),

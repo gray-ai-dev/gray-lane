@@ -3,8 +3,6 @@ import { z } from "zod";
 import { acmeChallengeAnswerSchema, acmeChallengeSchema } from "./acme-challenge.ts";
 import {
   ATTESTED_FLOOR_ADVANCE_MAX_BYTES,
-  ATTESTED_ALLOWLIST_ADVANCE_MAX_BYTES,
-  attestedAllowlistAdvanceRequestSchema,
   attestedFloorAdvanceAnswerSchema,
   attestedFloorAdvanceRequestSchema,
   attestedFloorLiftQuarantineAnswerSchema,
@@ -18,14 +16,12 @@ import {
   sessionsPutAnswerSchema,
   sessionsPutRequestSchema,
 } from "./attested-sessions.ts";
-import { EVIDENCE_PUT_MAX_BYTES, evidenceGetAnswerSchema, evidenceGetRequestSchema, evidencePutAnswerSchema, evidencePutRequestSchema } from "./fides-evidence.ts";
 import { CONTINUATION_BIND_MAX_BYTES, continuationBindAnswerSchema, continuationBindRequestSchema, continuationPinAnswerSchema, continuationPinRequestSchema } from "./continuation.ts";
 import { entryRoleAnswerSchema, entryRoleRequestSchema } from "./entry-role.ts";
 import { entryStackKeysAnswerSchema, entryStackKeysRequestSchema } from "./entry-stack-keys.ts";
 import { endpointCredentialAnswerSchema, endpointCredentialRequestSchema } from "./endpoint-credential.ts";
-import { admitInputSchema, admitResultSchema, countInputSchema, countResultSchema, keyRevokedInputSchema, keyRevokedResultSchema, raiseInputSchema, raiseResultSchema, releaseInputSchema, releaseResultSchema, settleInputSchema, settleResultSchema } from "./account.ts";
+import { admitInputSchema, admitResultSchema, countInputSchema, countResultSchema, keyRevokedInputSchema, keyRevokedResultSchema, releaseInputSchema, releaseResultSchema, settleInputSchema, settleResultSchema } from "./account.ts";
 import { attestCollateralAnswerSchema, attestCollateralRequestSchema, releaseListsAnswerSchema, releaseListsRequestSchema } from "./background.ts";
-import { attestGpuCollateralAnswerSchema, attestGpuCollateralRequestSchema } from "./gpu-collateral.ts";
 import {
   ENDPOINT_FILE_REST_MAX_BYTES,
   acquireInputSchema,
@@ -73,7 +69,6 @@ import { stackRulesAnswerSchema, stackRulesRequestSchema } from "./stack-rules.t
 import { stackTestsAnswerSchema, stackTestsRequestSchema } from "./stack-tests.ts";
 import { ticketUseAnswerSchema, ticketUseInputSchema } from "./ticket.ts";
 import {
-  VIDEO_ANSWER_READ_SCHEMAS,
   VIDEO_PUT_MAX_BYTES,
   videoDueAnswerSchema,
   videoDueRequestSchema,
@@ -119,8 +114,7 @@ export const BRIDGE_SMALL_REQUEST_MAX_BYTES = 64 * 1024;
  * (`VIDEO_PUT_MAX_BYTES`); `continuation.bind` references with optional sealed zero-retention state
  * (`CONTINUATION_BIND_MAX_BYTES`); `receipts.put` up to 64 sealed objects (`RECEIPTS_PUT_MAX_BYTES`);
  * `attested.floor_advance` a hardware-signed `ca_evidence` and `genesis_entry` checkpoint
- * (`ATTESTED_FLOOR_ADVANCE_MAX_BYTES`), and `attested.allowlist_advance` an owner-signed allowlist
- * (`ATTESTED_ALLOWLIST_ADVANCE_MAX_BYTES`); every other op's document is a few KB.
+ * (`ATTESTED_FLOOR_ADVANCE_MAX_BYTES`); every other op's document is a few KB.
  */
 export function bridgeRequestMaxBytes(op: BridgeOp): number {
   if (op === "scheduler.forward") return SCHEDULER_FORWARD_REQUEST_MAX_BYTES;
@@ -131,9 +125,7 @@ export function bridgeRequestMaxBytes(op: BridgeOp): number {
   if (op === "video.put") return VIDEO_PUT_MAX_BYTES;
   if (op === "continuation.bind") return CONTINUATION_BIND_MAX_BYTES;
   if (op === "receipts.put") return RECEIPTS_PUT_MAX_BYTES;
-  if (op === "evidence.put") return EVIDENCE_PUT_MAX_BYTES;
   if (op === "attested.floor_advance") return ATTESTED_FLOOR_ADVANCE_MAX_BYTES;
-  if (op === "attested.allowlist_advance") return ATTESTED_ALLOWLIST_ADVANCE_MAX_BYTES;
   return op.startsWith("records.") ? BRIDGE_REQUEST_MAX_BYTES : BRIDGE_SMALL_REQUEST_MAX_BYTES;
 }
 
@@ -240,7 +232,6 @@ export const LANE_FINAL_MARK_WAIT_MS = LANE_FINAL_MARK_FLOOR_MS + 2 * LANE_BRIDG
 export const BRIDGE_REQUEST_SCHEMAS = {
   "account.admit": admitInputSchema,
   "account.count": countInputSchema,
-  "account.raise": raiseInputSchema,
   "account.settle": settleInputSchema,
   "account.release": releaseInputSchema,
   "account.keyRevoked": keyRevokedInputSchema,
@@ -271,7 +262,6 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "stack.instance": stackInstanceRequestSchema,
   "release.lists": releaseListsRequestSchema,
   "attest.collateral": attestCollateralRequestSchema,
-  "attest.gpu_collateral": attestGpuCollateralRequestSchema,
   "lane.acme_failed": laneAcmeFailedSchema,
   "lane.alert": laneAlertSchema,
   "ticket.use": ticketUseInputSchema,
@@ -290,10 +280,7 @@ export const BRIDGE_REQUEST_SCHEMAS = {
   "debt.mode": debtModeRequestSchema,
   "sessions.put": sessionsPutRequestSchema,
   "sessions.get": sessionsGetRequestSchema,
-  "evidence.put": evidencePutRequestSchema,
-  "evidence.get": evidenceGetRequestSchema,
   "attested.floor_advance": attestedFloorAdvanceRequestSchema,
-  "attested.allowlist_advance": attestedAllowlistAdvanceRequestSchema,
   "attested.floor_read": attestedFloorReadRequestSchema,
   "attested.floor_lift_quarantine": attestedFloorLiftQuarantineRequestSchema,
 } as const satisfies Record<BridgeOp, z.ZodType>;
@@ -301,7 +288,6 @@ export const BRIDGE_REQUEST_SCHEMAS = {
 export const BRIDGE_RESPONSE_SCHEMAS = {
   "account.admit": admitResultSchema,
   "account.count": countResultSchema,
-  "account.raise": raiseResultSchema,
   "account.settle": settleResultSchema,
   "account.release": releaseResultSchema,
   "account.keyRevoked": keyRevokedResultSchema,
@@ -332,7 +318,6 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "stack.instance": stackInstanceAnswerSchema,
   "release.lists": releaseListsAnswerSchema,
   "attest.collateral": attestCollateralAnswerSchema,
-  "attest.gpu_collateral": attestGpuCollateralAnswerSchema,
   "lane.acme_failed": laneAcmeFailedAnswerSchema,
   "lane.alert": laneAlertAnswerSchema,
   "ticket.use": ticketUseAnswerSchema,
@@ -351,10 +336,7 @@ export const BRIDGE_RESPONSE_SCHEMAS = {
   "debt.mode": debtModeAnswerSchema,
   "sessions.put": sessionsPutAnswerSchema,
   "sessions.get": sessionsGetAnswerSchema,
-  "evidence.put": evidencePutAnswerSchema,
-  "evidence.get": evidenceGetAnswerSchema,
   "attested.floor_advance": attestedFloorAdvanceAnswerSchema,
-  "attested.allowlist_advance": attestedFloorAdvanceAnswerSchema,
   "attested.floor_read": attestedFloorReadAnswerSchema,
   "attested.floor_lift_quarantine": attestedFloorLiftQuarantineAnswerSchema,
 } as const satisfies Record<BridgeOp, z.ZodType>;
@@ -426,9 +408,8 @@ export function encodeBridgeResponse<O extends BridgeOp>(op: O, value: BridgeRes
   return bytes;
 }
 
-/** Read one answer: size (`bridgeResponseMaxBytes`), strict UTF-8, serde JSON, then the op's response schema (a video job's record: `videoJobReadSchema`). Throws `BridgeWireError`. */
+/** Read one answer: size (`bridgeResponseMaxBytes`), strict UTF-8, serde JSON, then the op's response schema. Throws `BridgeWireError`. */
 export function parseBridgeResponse<O extends BridgeOp>(op: O, body: Uint8Array): BridgeResponseOf<O> {
   const value = parseJson(decode(body, bridgeResponseMaxBytes(op)), "invalid_document");
-  const reads: Partial<Record<BridgeOp, z.ZodType>> = VIDEO_ANSWER_READ_SCHEMAS;
-  return checked(value, reads[op] ?? BRIDGE_RESPONSE_SCHEMAS[op], `answer to ${op}`) as BridgeResponseOf<O>;
+  return checked(value, BRIDGE_RESPONSE_SCHEMAS[op], `answer to ${op}`) as BridgeResponseOf<O>;
 }

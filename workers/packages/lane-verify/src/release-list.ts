@@ -68,15 +68,9 @@
  * retired it), for at least 31 days. Relays and live attestations read `os_images` only, so retirement is as before for
  * them; `releaseListAt` adds a retired image for a time no later than its `retired_at` plus the clock margin
  * (`retirementProblem` keeps the entries).
- *
- * Attested upstreams stand in two top-level members, by protocol: `c8s/attest-lb/v1` in `attested_upstreams`, every other
- * one in `attested_upstreams_v2`. The older member is closed: a reader refuses the whole list for a protocol or a member it
- * does not know there. Readers before `attested_upstreams_v2` ignore it, so it may only add: nothing that restricts what they
- * accept goes there. In it, a protocol or a member this reader does not know leaves the list standing and that one anchor
- * `unsupported`: it verifies nothing, and nothing is sent to its hosts. A wrong value of a known member refuses the list.
  */
 import { bytesToLowerHex, ed25519PublicKey, ed25519Sign, ed25519Verify, jcsBytes, jcsText, lowerHexBytes, sha256BareHex, utf8Bytes } from "@gray/attest";
-import { get, isObject, parseSerde, parseStrict, type Json, type JsonObject } from "@gray/json";
+import { get, isObject, parseSerde, parseStrict, type Json } from "@gray/json";
 import { MAX_CREDENTIAL_LEASE_SECONDS } from "@gray/relay-connector/lease";
 import type { QuoteMeasurements } from "./attestation.ts";
 import {
@@ -87,9 +81,6 @@ import {
   type C8sCheckpointAnchor,
   type C8sTrustAnchorSet,
 } from "./c8s/index.ts";
-import type { FidesUpstreamAnchor } from "./fides/anchor.ts";
-import { parseSshPublicKey } from "./fides/sshsig.ts";
-import { FIDES_CVM_PROTOCOL } from "./fides/types.ts";
 import {
   RELEASE_FRESHNESS_DEFAULT_VALIDITY_SECONDS,
   checkReleaseFreshness,
@@ -98,15 +89,6 @@ import {
   signReleaseFreshnessDocument,
   type ReleaseFreshness,
 } from "./release-freshness.ts";
-import {
-  checkReleaseKeyGrant,
-  mergeReleaseListMemory,
-  releaseGrantMinimum,
-  type ReleaseGrantFacts,
-  type ReleaseGrantInput,
-  type ReleaseGrantRefusalCode,
-  type ReleaseListMemory,
-} from "./release-grant.ts";
 
 export const RELEASE_LIST_SCHEMA = "gray-lane-release-list/1";
 
@@ -145,20 +127,6 @@ const ATTESTED_UPSTREAM_KEYS: ReadonlySet<string> = new Set([
   "expected_front_door_workload",
   "retire_after",
 ]);
-const FIDES_UPSTREAM_KEYS: ReadonlySet<string> = new Set([
-  "protocol",
-  "id",
-  "trusted_hosts",
-  "owner_keys",
-  "min_allowlist_version",
-  "expected_weights",
-  "retire_after",
-]);
-const FIDES_WEIGHTS_KEYS: ReadonlySet<string> = new Set(["model", "revision", "manifest_sha256"]);
-const FIDES_MAX_OWNER_KEYS = 16;
-const FIDES_MAX_WEIGHTS = 64;
-/** A model or revision name: visible ASCII. */
-const VISIBLE_NAME = /^[\x21-\x7e]{1,256}$/;
 const ATTESTED_UPSTREAM_TA_IMAGE_KEYS: ReadonlySet<string> = new Set([
   "name",
   "mrtd",
@@ -178,29 +146,8 @@ export interface AttestedUpstreamTaImage {
   readonly launch_file_digest?: string;
 }
 
-/** The top-level member for the anchors of every protocol but `c8s/attest-lb/v1`. */
-export const ATTESTED_UPSTREAMS_V2 = "attested_upstreams_v2";
-
-/** One signed attested-upstream trust anchor, by `protocol`, of `attested_upstreams` or `attested_upstreams_v2`. */
-export type AttestedUpstreamAnchor = C8sUpstreamAnchor | FidesUpstreamAnchor | UnsupportedUpstreamAnchor;
-
-/**
- * An `attested_upstreams_v2` entry with a protocol or a member this reader does not know. Its own `protocol` is no listed
- * one, so nothing that looks for a protocol's anchors takes it.
- */
-export interface UnsupportedUpstreamAnchor {
-  readonly protocol: "unsupported";
-  /** The entry's `protocol`. */
-  readonly listed_protocol: string;
-  /** What is not known: `protocol`, or the path of a member inside the entry. */
-  readonly unsupported: string;
-  readonly id: string;
-  readonly trusted_hosts: readonly string[];
-  readonly retire_after?: bigint | null;
-}
-
-/** An `attested_upstreams` entry whose `protocol` is `c8s/attest-lb/v1`. */
-export interface C8sUpstreamAnchor {
+/** One signed attested-upstream trust anchor carried under top-level `attested_upstreams`. */
+export interface AttestedUpstreamAnchor {
   readonly protocol: typeof C8S_ATTEST_LB_VERSION;
   readonly id: string;
   readonly cluster: string;
@@ -213,18 +160,13 @@ export interface C8sUpstreamAnchor {
 }
 
 /** Converts a signed release-list `attested_upstreams` entry to a full C8s trust-anchor set. */
-export function attestedUpstreamTrustAnchor(anchor: C8sUpstreamAnchor): C8sTrustAnchorSet {
+export function attestedUpstreamTrustAnchor(anchor: AttestedUpstreamAnchor): C8sTrustAnchorSet {
   return attestedUpstreamToTrustAnchor(anchor);
 }
 
 /** Converts a signed release-list `attested_upstreams` entry to a C8s checkpoint anchor. */
-export function attestedUpstreamCheckpointAnchor(anchor: C8sUpstreamAnchor): C8sCheckpointAnchor {
+export function attestedUpstreamCheckpointAnchor(anchor: AttestedUpstreamAnchor): C8sCheckpointAnchor {
   return attestedUpstreamToCheckpointAnchor(anchor);
-}
-
-/** The anchors of the `c8s/attest-lb/v1` protocol among `anchors`. */
-export function c8sUpstreamAnchors(anchors: readonly AttestedUpstreamAnchor[]): C8sUpstreamAnchor[] {
-  return anchors.filter((anchor): anchor is C8sUpstreamAnchor => anchor.protocol === C8S_ATTEST_LB_VERSION);
 }
 
 /** S11a/S55: the public parts of a relay-stack compose, which every relay's token service checks against. */
@@ -287,7 +229,7 @@ export interface ReleaseList {
   readonly composeHashes: readonly string[];
   readonly osImageHashes: readonly string[];
   readonly osImageMeasurements: Readonly<Record<string, QuoteMeasurements>>;
-  /** Signed attested-upstream anchors (`attested_upstreams`, then `attested_upstreams_v2`; empty when the list has neither). */
+  /** Signed attested-upstream anchors (`attested_upstreams`; always empty when absent from the list). */
   readonly attestedUpstreams: readonly AttestedUpstreamAnchor[];
 }
 
@@ -316,7 +258,7 @@ export function parseReleaseList(value: Json): ParseReleaseListResult {
   const seenImages = new Set<string>();
   const osImages = parseOsImages(get(value, "os_images"), problems, seenImages);
   const retiredOsImages = parseRetiredOsImages(get(value, "retired_os_images"), problems, seenImages);
-  const attestedUpstreams = parseAttestedUpstreams(get(value, "attested_upstreams"), get(value, ATTESTED_UPSTREAMS_V2), problems);
+  const attestedUpstreams = parseAttestedUpstreams(get(value, "attested_upstreams"), problems);
   if (releases.length === 0) problems.push({ path: "releases", message: "the release list has no compose hashes" });
   if (problems.length > 0) return { ok: false, problems };
 
@@ -686,150 +628,35 @@ function isValidOperatorKeysPem(pem: string): boolean {
   return true;
 }
 
-function parseTrustedHosts(value: Json | undefined, path: string, problems: ReleaseListProblem[]): string[] {
-  const trustedHosts: string[] = [];
-  if (!Array.isArray(value) || value.length === 0 || value.length > ATTESTED_UPSTREAM_MAX_HOSTS) {
-    problems.push({ path, message: `expected 1 to ${ATTESTED_UPSTREAM_MAX_HOSTS} trusted hostnames` });
-    return trustedHosts;
+function parseAttestedUpstreams(value: Json | undefined, problems: ReleaseListProblem[]): AttestedUpstreamAnchor[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    problems.push({ path: "attested_upstreams", message: "attested_upstreams is not an array" });
+    return [];
   }
-  const seenHosts = new Set<string>();
-  for (let h = 0; h < value.length; h += 1) {
-    const host = value[h];
-    if (typeof host !== "string" || !isValidTrustedHost(host)) {
-      problems.push({ path: `${path}[${h}]`, message: "not a valid lower-case DNS hostname (no wildcards, ports, or IPv4 literals)" });
-      continue;
-    }
-    if (seenHosts.has(host)) {
-      problems.push({ path: `${path}[${h}]`, message: `duplicate trusted host "${host}"` });
-      continue;
-    }
-    seenHosts.add(host);
-    trustedHosts.push(host);
-  }
-  return trustedHosts;
-}
-
-function parseRetireAfter(value: Json | undefined, path: string, problems: ReleaseListProblem[]): bigint | null | undefined {
-  if (value === undefined || value === null) return value;
-  if (typeof value === "bigint" && value >= 0n) return value;
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
-  problems.push({ path, message: "not Unix seconds (a non-negative integer) or null" });
-  return undefined;
-}
-
-/**
- * The members only a `fides-cvm/v1` anchor has. What it returns is used only when `problems` did not grow. A member of a
- * model build that is not known goes to `unknown`, as its path inside the entry.
- */
-function parseFidesMembers(
-  item: JsonObject,
-  path: string,
-  problems: ReleaseListProblem[],
-  unknown: string[],
-): Pick<FidesUpstreamAnchor, "owner_keys" | "min_allowlist_version" | "expected_weights"> {
-  const ownerKeys: string[] = [];
-  const keys = get(item, "owner_keys");
-  if (!Array.isArray(keys) || keys.length === 0 || keys.length > FIDES_MAX_OWNER_KEYS) {
-    problems.push({ path: `${path}.owner_keys`, message: `expected 1 to ${FIDES_MAX_OWNER_KEYS} OpenSSH public keys` });
-  } else {
-    keys.forEach((line, i) => {
-      if (typeof line !== "string" || !isSshPublicKeyLine(line)) {
-        problems.push({ path: `${path}.owner_keys[${i}]`, message: "not an OpenSSH Ed25519 or FIDO2 public key (type and base64, no comment)" });
-      } else if (ownerKeys.includes(line)) {
-        problems.push({ path: `${path}.owner_keys[${i}]`, message: "duplicate owner key" });
-      } else {
-        ownerKeys.push(line);
-      }
-    });
-  }
-
-  const rawVersion = get(item, "min_allowlist_version");
-  const minVersion = typeof rawVersion === "bigint" ? Number(rawVersion) : rawVersion;
-  if (typeof minVersion !== "number" || !Number.isSafeInteger(minVersion) || minVersion < 1) {
-    problems.push({ path: `${path}.min_allowlist_version`, message: "not a positive integer" });
-  }
-
-  const weights: FidesUpstreamAnchor["expected_weights"][number][] = [];
-  const builds = get(item, "expected_weights");
-  if (!Array.isArray(builds) || builds.length === 0 || builds.length > FIDES_MAX_WEIGHTS) {
-    problems.push({ path: `${path}.expected_weights`, message: `expected 1 to ${FIDES_MAX_WEIGHTS} model builds` });
-  } else {
-    builds.forEach((build, i) => {
-      const at = `${path}.expected_weights[${i}]`;
-      if (!isObject(build)) {
-        problems.push({ path: at, message: "expected an object of model, revision and manifest_sha256" });
-        return;
-      }
-      const extra = Object.keys(build).filter((key) => !FIDES_WEIGHTS_KEYS.has(key));
-      unknown.push(...extra.map((key) => `expected_weights[${i}].${key}`));
-      const model = get(build, "model");
-      const revision = get(build, "revision");
-      const manifest = get(build, "manifest_sha256");
-      if (typeof model !== "string" || !VISIBLE_NAME.test(model)) problems.push({ path: `${at}.model`, message: "not a model name" });
-      else if (typeof revision !== "string" || !VISIBLE_NAME.test(revision)) problems.push({ path: `${at}.revision`, message: "not a revision" });
-      else if (typeof manifest !== "string" || !HASH_HEX.test(manifest)) problems.push({ path: `${at}.manifest_sha256`, message: "not 32 bytes as 64 lower-case hex characters" });
-      // A build with a member that is not known is compared with none: the member may be the difference.
-      else if (extra.length > 0) return;
-      else if (weights.some((w) => w.model === model && w.revision === revision && w.manifest_sha256 === manifest)) problems.push({ path: at, message: "duplicate model build" });
-      else weights.push({ model, revision, manifest_sha256: manifest });
-    });
-  }
-  return { owner_keys: ownerKeys, min_allowlist_version: minVersion as number, expected_weights: weights };
-}
-
-function isSshPublicKeyLine(line: string): boolean {
-  if (!/^[a-z0-9@.-]+ [A-Za-z0-9+/]+={0,2}$/.test(line)) return false;
-  try {
-    parseSshPublicKey(line);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function parseAttestedUpstreams(v1: Json | undefined, v2: Json | undefined, problems: ReleaseListProblem[]): AttestedUpstreamAnchor[] {
-  const entries: { readonly item: Json; readonly path: string; readonly closed: boolean }[] = [];
-  for (const [member, value] of [["attested_upstreams", v1], [ATTESTED_UPSTREAMS_V2, v2]] as const) {
-    if (value === undefined) continue;
-    if (!Array.isArray(value)) {
-      problems.push({ path: member, message: `${member} is not an array` });
-      return [];
-    }
-    if (entries.length + value.length > ATTESTED_UPSTREAM_MAX_COUNT) {
-      problems.push({ path: member, message: `${member} exceeds maximum of ${ATTESTED_UPSTREAM_MAX_COUNT} entries` });
-      return [];
-    }
-    value.forEach((item, index) => entries.push({ item, path: `${member}[${index}]`, closed: member === "attested_upstreams" }));
+  if (value.length > ATTESTED_UPSTREAM_MAX_COUNT) {
+    problems.push({ path: "attested_upstreams", message: `attested_upstreams exceeds maximum of ${ATTESTED_UPSTREAM_MAX_COUNT} entries` });
+    return [];
   }
   const seenIds = new Set<string>();
   const seenGenesises = new Set<string>();
-  const closedHosts = new Set<string>();
-  const openHosts = new Set<string>();
   const out: AttestedUpstreamAnchor[] = [];
-  for (const { item, path, closed } of entries) {
+  for (let index = 0; index < value.length; index += 1) {
+    const path = `attested_upstreams[${index}]`;
+    const item = value[index];
     if (!isObject(item)) {
       problems.push({ path, message: "not an object" });
       continue;
     }
     const before = problems.length;
-    const protocol = get(item, "protocol");
-    const c8s = protocol === C8S_ATTEST_LB_VERSION;
-    const fides = protocol === FIDES_CVM_PROTOCOL;
-    const unknown: string[] = [];
-    if (closed && !c8s) {
-      problems.push({ path: `${path}.protocol`, message: `expected ${C8S_ATTEST_LB_VERSION}${fides ? `; ${FIDES_CVM_PROTOCOL} belongs in ${ATTESTED_UPSTREAMS_V2}` : ""}` });
-    } else if (!closed && c8s) {
-      problems.push({ path: `${path}.protocol`, message: `${C8S_ATTEST_LB_VERSION} belongs in attested_upstreams` });
-    } else if (typeof protocol !== "string" || !VISIBLE_NAME.test(protocol)) {
-      problems.push({ path: `${path}.protocol`, message: "not a protocol name" });
-    } else if (!c8s && !fides) {
-      unknown.push("protocol");
-    }
-    const members = fides ? FIDES_UPSTREAM_KEYS : ATTESTED_UPSTREAM_KEYS;
     for (const key of Object.keys(item)) {
-      if (members.has(key) || unknown[0] === "protocol") continue;
-      if (closed) problems.push({ path: `${path}.${key}`, message: `unexpected member "${key}"` });
-      else unknown.push(key);
+      if (!ATTESTED_UPSTREAM_KEYS.has(key)) {
+        problems.push({ path: `${path}.${key}`, message: `unexpected member "${key}"` });
+      }
+    }
+    const protocol = get(item, "protocol");
+    if (protocol !== C8S_ATTEST_LB_VERSION) {
+      problems.push({ path: `${path}.protocol`, message: `expected ${C8S_ATTEST_LB_VERSION}` });
     }
     const id = get(item, "id");
     if (typeof id !== "string" || !ATTESTED_UPSTREAM_ID.test(id)) {
@@ -838,22 +665,6 @@ function parseAttestedUpstreams(v1: Json | undefined, v2: Json | undefined, prob
       problems.push({ path: `${path}.id`, message: `duplicate attested upstream id "${id}"` });
     } else {
       seenIds.add(id);
-    }
-    const trustedHosts = parseTrustedHosts(get(item, "trusted_hosts"), `${path}.trusted_hosts`, problems);
-    // Two anchors of `attested_upstreams` with one host read as before: the entry gives the host to neither.
-    const taken = trustedHosts.find((host) => openHosts.has(host) || (!closed && closedHosts.has(host)));
-    if (taken !== undefined) problems.push({ path: `${path}.trusted_hosts`, message: `another anchor names host "${taken}"` });
-    for (const host of trustedHosts) (closed ? closedHosts : openHosts).add(host);
-    const retireAfter = parseRetireAfter(get(item, "retire_after"), `${path}.retire_after`, problems);
-    if (!closed) {
-      const rest = fides ? parseFidesMembers(item, path, problems, unknown) : null;
-      if (problems.length === before) {
-        const common = { id: id as string, trusted_hosts: trustedHosts, ...(retireAfter !== undefined ? { retire_after: retireAfter } : {}) };
-        out.push(rest === null || unknown.length > 0
-          ? { protocol: "unsupported", listed_protocol: protocol as string, unsupported: unknown[0]!, ...common }
-          : { protocol: FIDES_CVM_PROTOCOL, ...common, ...rest });
-      }
-      continue;
     }
     const cluster = get(item, "cluster");
     if (typeof cluster !== "string" || !RFC1123_LABEL.test(cluster)) {
@@ -866,6 +677,27 @@ function parseAttestedUpstreams(v1: Json | undefined, v2: Json | undefined, prob
       problems.push({ path: `${path}.genesis`, message: `duplicate attested upstream genesis "${genesis}"` });
     } else {
       seenGenesises.add(genesis);
+    }
+
+    const trustedHostsVal = get(item, "trusted_hosts");
+    const trustedHosts: string[] = [];
+    if (!Array.isArray(trustedHostsVal) || trustedHostsVal.length === 0 || trustedHostsVal.length > ATTESTED_UPSTREAM_MAX_HOSTS) {
+      problems.push({ path: `${path}.trusted_hosts`, message: `expected 1 to ${ATTESTED_UPSTREAM_MAX_HOSTS} trusted hostnames` });
+    } else {
+      const seenHosts = new Set<string>();
+      for (let h = 0; h < trustedHostsVal.length; h += 1) {
+        const host = trustedHostsVal[h];
+        if (typeof host !== "string" || !isValidTrustedHost(host)) {
+          problems.push({ path: `${path}.trusted_hosts[${h}]`, message: "not a valid lower-case DNS hostname (no wildcards, ports, or IPv4 literals)" });
+          continue;
+        }
+        if (seenHosts.has(host)) {
+          problems.push({ path: `${path}.trusted_hosts[${h}]`, message: `duplicate trusted host "${host}"` });
+          continue;
+        }
+        seenHosts.add(host);
+        trustedHosts.push(host);
+      }
     }
 
     const operatorKeysPem = get(item, "operator_keys_pem");
@@ -965,6 +797,20 @@ function parseAttestedUpstreams(v1: Json | undefined, v2: Json | undefined, prob
         path: `${path}.expected_front_door_workload`,
         message: "must be null or a non-empty string of at most 128 characters without control characters",
       });
+    }
+
+    const rawRetire = get(item, "retire_after");
+    let retireAfter: bigint | null | undefined;
+    if (rawRetire === undefined) {
+      retireAfter = undefined;
+    } else if (rawRetire === null) {
+      retireAfter = null;
+    } else if (typeof rawRetire === "bigint" && rawRetire >= 0n) {
+      retireAfter = rawRetire;
+    } else if (typeof rawRetire === "number" && Number.isSafeInteger(rawRetire) && rawRetire >= 0) {
+      retireAfter = BigInt(rawRetire);
+    } else {
+      problems.push({ path: `${path}.retire_after`, message: "not Unix seconds (a non-negative integer) or null" });
     }
 
     if (problems.length === before) {
@@ -1167,19 +1013,7 @@ export type ReleaseListRefusalCode =
   | "os_image_dev"
   | "expired"
   | "stale"
-  | "future"
-  | ReleaseGrantRefusalCode
-  /** A list signed under a key grant counts only with a freshness document for its exact bytes. */
-  | "grant_needs_freshness"
-  /** The reader has accepted a newer list, or another one of the same second. */
-  | "list_older_than_seen";
-
-/** Codes that time or a missing document explains: the check could not be made, and nothing is shown to be false. */
-const UNCHECKED_LIST_CODES: ReadonlySet<string> = new Set<ReleaseListRefusalCode>(["grant_not_begun", "grant_ended", "grant_replaced", "grant_needs_freshness", "list_older_than_seen"]);
-
-export function isUncheckedReleaseList(code: string): boolean {
-  return UNCHECKED_LIST_CODES.has(code);
-}
+  | "future";
 
 /** What made a verified list current (D137): its own `issued_at`, or a freshness document for its bytes. */
 export type ReleaseListCurrentBy = "issued_at" | "freshness";
@@ -1231,10 +1065,6 @@ export type VerifyReleaseListResult =
       readonly keyId: string;
       readonly signature: string;
       readonly signedBytes: Uint8Array;
-      /** The grant whose key signed the list, or null when the release key did. Never read from `key_id`. */
-      readonly grant: ReleaseGrantFacts | null;
-      /** What the reader now knows, to be kept for its next read (`remembered`). */
-      readonly memory: ReleaseListMemory;
     }
   | {
       readonly ok: false;
@@ -1290,18 +1120,6 @@ export interface ReleaseFreshnessInput {
 export interface VerifyReleaseListTextOptions extends VerifyReleaseListOptions {
   /** Without it a list is current for `maxAgeSeconds` after its `issued_at`, as before D137. */
   readonly freshness?: ReleaseFreshnessInput;
-  /**
-   * Take a list signed under a key grant (release-grant.ts). Only for the entry's own list, never for the list of the
-   * providers' machines. Without it such a list is refused as `bad_signature`.
-   */
-  readonly grants?: ReleaseGrantOptions;
-  /** What the reader kept of the newest list it accepted; an older one is refused. */
-  readonly remembered?: ReleaseListMemory | null;
-}
-
-export interface ReleaseGrantOptions {
-  /** The environment the reader knows it reads (`production`), or null. */
-  readonly environment: string | null;
 }
 
 /** The bytes a release list's signature covers: JCS of the document with `signature` removed. */
@@ -1389,22 +1207,16 @@ interface ReleaseListEnvelope {
   readonly keyId: string;
   readonly signature: string;
   readonly signedBytes: Uint8Array;
-  readonly grant: ReleaseGrantFacts | null;
-  readonly grantMinimum: bigint | null;
 }
-
-/** What a list signed under a key grant is checked against, when the reader takes grants. */
-type GrantContext = Pick<ReleaseGrantInput, "text" | "freshnessKey" | "environment" | "now" | "maxFuture" | "remembered">;
 
 type EnvelopeResult = { readonly ok: true; readonly envelope: ReleaseListEnvelope } | { readonly ok: false; readonly code: ReleaseListRefusalCode; readonly message: string };
 
 /**
  * The envelope's shape, the signature (a forged document is refused as `bad_signature` even if its
  * timestamps are also wrong), the list's rules and its horizon (D135). No clock: `verifyReleaseList`
- * adds the currency check, `signReleaseFreshness` its own. With `grants`, a list the release key did not sign
- * may be signed under a grant of it; that check does read the clock.
+ * adds the currency check, `signReleaseFreshness` its own.
  */
-async function verifyReleaseListEnvelope(value: Json, publicKey: Uint8Array, grants: GrantContext | null = null): Promise<EnvelopeResult> {
+async function verifyReleaseListEnvelope(value: Json, publicKey: Uint8Array): Promise<EnvelopeResult> {
   if (!isObject(value)) return { ok: false, code: "malformed", message: "a signed release list is a JSON object" };
   const signatureValue = get(value, "signature");
   if (!isObject(signatureValue)) return { ok: false, code: "missing_signature", message: "the release list carries no signature object" };
@@ -1437,13 +1249,7 @@ async function verifyReleaseListEnvelope(value: Json, publicKey: Uint8Array, gra
   const signatureBytes = lowerHexBytes(signatureHex);
   if (signatureBytes === null) return { ok: false, code: "bad_signature", message: "the signature is not hex" };
   const verified = await ed25519Verify(publicKey, signedBytes, signatureBytes);
-  let grant: ReleaseGrantFacts | null = null;
-  if (!verified) {
-    if (grants === null || get(value, "key_grant") === undefined) return { ok: false, code: "bad_signature", message: "the signature does not verify over the canonical list bytes" };
-    const granted = await checkReleaseKeyGrant({ ...grants, list: value, signedBytes, signature: signatureBytes, issuedAt, rootKey: publicKey });
-    if (!granted.ok) return granted;
-    grant = granted.grant;
-  }
+  if (!verified) return { ok: false, code: "bad_signature", message: "the signature does not verify over the canonical list bytes" };
   const expiresValue = get(value, "expires_at");
   const expiresAt = expiresValue === undefined ? null : issuedAtOf(expiresValue);
   if (expiresValue !== undefined && expiresAt === null) return { ok: false, code: "bad_expires_at", message: "expires_at is a non-negative integer of Unix seconds" };
@@ -1457,7 +1263,7 @@ async function verifyReleaseListEnvelope(value: Json, publicKey: Uint8Array, gra
   // refused here too, not only at the signer and in `verifyAttestation`.
   const unmeasured = missingOsMeasurements(parsed.list);
   if (unmeasured !== null) return { ok: false, code: "missing_os_measurements", message: unmeasured };
-  return { ok: true, envelope: { list: parsed.list, issuedAt, expiresAt, keyId, signature: signatureHex, signedBytes, grant, grantMinimum: releaseGrantMinimum(value) ?? null } };
+  return { ok: true, envelope: { list: parsed.list, issuedAt, expiresAt, keyId, signature: signatureHex, signedBytes } };
 }
 
 /** D135: `expires_at` after `issued_at` and at most `RELEASE_LIST_MAX_HORIZON_SECONDS` after it; null when it holds. */
@@ -1472,7 +1278,7 @@ function horizonProblem(issuedAt: bigint, expiresAt: bigint | null): string | nu
 
 type CurrencyResult =
   | { readonly ok: true; readonly currentUntil: bigint; readonly currentBy: ReleaseListCurrentBy; readonly freshness: ReleaseFreshnessReport }
-  | { readonly ok: false; readonly code: "future" | "expired" | "stale" | "malformed" | "grant_needs_freshness"; readonly message: string; readonly staleness?: ReleaseListStaleness; readonly freshness?: ReleaseFreshnessReport };
+  | { readonly ok: false; readonly code: "future" | "expired" | "stale" | "malformed"; readonly message: string; readonly staleness?: ReleaseListStaleness; readonly freshness?: ReleaseFreshnessReport };
 
 const NO_FRESHNESS = (state: ReleaseFreshnessState, message: string | null = null): ReleaseFreshnessReport => ({ state, issuedAt: null, expiresAt: null, currentUntil: null, message });
 
@@ -1493,8 +1299,7 @@ const STALENESS: Readonly<Record<ReleaseFreshnessState, ReleaseListStaleness>> =
  * until the later of its own end, `issued_at + maxAge + 1` (a list exactly `maxAge` old still counts), and
  * a freshness document's end (release-freshness.ts `checkReleaseFreshness`), capped by `expires_at`; a
  * document counts only for a list that has `expires_at`. The returned `currentUntil` is the first second
- * it is no longer current. A list signed under a key grant has no window of its own: it is current while a
- * document counts, and not otherwise.
+ * it is no longer current.
  */
 async function releaseListCurrency(
   envelope: ReleaseListEnvelope,
@@ -1526,13 +1331,6 @@ async function releaseListCurrency(
   }
   if (expiresAt !== null && now >= expiresAt) {
     return { ok: false, code: "expired", message: `the list expired at ${expiresAt} (now ${now}); a new list or an offline re-sign extends it`, staleness: "list_expired", freshness };
-  }
-  if (envelope.grant !== null) {
-    if (freshness.state !== "ok" || freshness.currentUntil === null) {
-      const why = freshness.message ?? "this reader pins no freshness key";
-      return { ok: false, code: "grant_needs_freshness", message: `the list is signed under a key grant and has no freshness document that counts: ${why}`, staleness: STALENESS[freshness.state], freshness };
-    }
-    return { ok: true, currentUntil: expiresAt !== null && expiresAt < freshness.currentUntil ? expiresAt : freshness.currentUntil, currentBy: "freshness", freshness };
   }
   const own = issuedAt + maxAge + 1n;
   const byFreshness = freshness.state === "ok" && freshness.currentUntil !== null && freshness.currentUntil > own;
@@ -1570,7 +1368,7 @@ export async function verifyReleaseListText(text: string, options: VerifyRelease
   } catch {
     return { ok: false, code: "malformed", message: "the release list is not JSON" };
   }
-  return verifyWithCurrency(value, text, options);
+  return verifyWithCurrency(value, releaseListSha256(text), options);
 }
 
 /**
@@ -1604,33 +1402,13 @@ function bounds(options: { readonly maxAgeSeconds?: bigint | number; readonly ma
   };
 }
 
-async function verifyWithCurrency(value: Json, text: string | null, options: VerifyReleaseListTextOptions): Promise<VerifyReleaseListResult> {
-  const remembered = options.remembered ?? null;
-  let grants: GrantContext | null = null;
-  if (options.grants !== undefined && text !== null) {
-    const now = bigintSeconds(options.now);
-    const maxFuture = nonNegative(options.maxFutureSkewSeconds ?? RELEASE_LIST_DEFAULT_MAX_FUTURE_SECONDS);
-    if (now === null || maxFuture === null) return { ok: false, code: "malformed", message: "the verifier's now and skew are Unix seconds" };
-    grants = { text, freshnessKey: options.freshness?.publicKey ?? null, environment: options.grants.environment, now, maxFuture, remembered };
-  }
-  const checked = await verifyReleaseListEnvelope(value, options.publicKey, grants);
+async function verifyWithCurrency(value: Json, listSha256: string | null, options: VerifyReleaseListTextOptions): Promise<VerifyReleaseListResult> {
+  const checked = await verifyReleaseListEnvelope(value, options.publicKey);
   if (!checked.ok) return checked;
-  const listSha256 = text === null ? null : releaseListSha256(text);
   const current = await releaseListCurrency(checked.envelope, listSha256, options);
   if (!current.ok) return current;
-  const { list, issuedAt, expiresAt, keyId, signature, signedBytes, grant, grantMinimum } = checked.envelope;
-  const older = olderThanSeen(issuedAt, listSha256, remembered);
-  if (older !== null) return { ok: false, code: "list_older_than_seen", message: older };
-  const memory = mergeReleaseListMemory(remembered, { issuedAt, listSha256, grantNumber: grant?.number ?? null, grantSha256: grant?.sha256 ?? null, grantMinimum });
-  return { ok: true, list, issuedAt, expiresAt, currentUntil: current.currentUntil, currentBy: current.currentBy, freshness: current.freshness, keyId, signature, signedBytes, grant, memory };
-}
-
-/** Why a list is not the newest the reader has seen, or null. Two lists of one second cannot both be the newest. */
-function olderThanSeen(issuedAt: bigint, listSha256: string | null, remembered: ReleaseListMemory | null): string | null {
-  if (remembered === null || remembered.issuedAt === null || listSha256 === null) return null;
-  if (issuedAt < remembered.issuedAt) return `the list is of ${issuedAt}; one of ${remembered.issuedAt} was accepted before`;
-  if (issuedAt === remembered.issuedAt && listSha256 !== remembered.listSha256) return `another list of the same second, ${issuedAt}, was accepted before`;
-  return null;
+  const { list, issuedAt, expiresAt, keyId, signature, signedBytes } = checked.envelope;
+  return { ok: true, list, issuedAt, expiresAt, currentUntil: current.currentUntil, currentBy: current.currentBy, freshness: current.freshness, keyId, signature, signedBytes };
 }
 
 /** One release list read from text: the signed envelope when it is one, the legacy unsigned shape otherwise. */
@@ -1646,10 +1424,6 @@ export interface ReadReleaseListResult {
   readonly currentBy: ReleaseListCurrentBy | null;
   readonly freshness: ReleaseFreshnessReport | null;
   readonly keyId: string | null;
-  /** The grant whose key signed the list; null when the release key did, or nobody. */
-  readonly grant: ReleaseGrantFacts | null;
-  /** To be kept for the next read (`remembered`); null for a legacy unsigned list. */
-  readonly memory: ReleaseListMemory | null;
 }
 
 export type ReadReleaseListRefusalCode = ReleaseListRefusalCode | "missing_key";
@@ -1663,9 +1437,6 @@ export interface ReadReleaseListOptions {
   readonly maxFutureSkewSeconds?: bigint | number;
   /** D137: the freshness role for a signed list (`verifyReleaseListText`). */
   readonly freshness?: ReleaseFreshnessInput;
-  /** As in `VerifyReleaseListTextOptions`. */
-  readonly grants?: ReleaseGrantOptions;
-  readonly remembered?: ReleaseListMemory | null;
   /**
    * Refuse the unsigned legacy shape. The relay SDK sets this: every list it reads is a signed
    * envelope. A customer CLI may leave it false to read an older list, but a document that carries
@@ -1699,13 +1470,11 @@ export async function readReleaseListText(
     if (options.publicKey === undefined) {
       return { ok: false, code: "missing_key", message: "the release list is signed; pass Gray's release-signing public key to verify it" };
     }
-    const verified = await verifyWithCurrency(value, text, {
+    const verified = await verifyWithCurrency(value, releaseListSha256(text), {
       publicKey: options.publicKey,
       now: options.now,
       ...bounds(options),
       ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
-      ...(options.grants === undefined ? {} : { grants: options.grants }),
-      ...(options.remembered === undefined ? {} : { remembered: options.remembered }),
     });
     if (!verified.ok) return verified;
     return {
@@ -1718,8 +1487,6 @@ export async function readReleaseListText(
       currentBy: verified.currentBy,
       freshness: verified.freshness,
       keyId: verified.keyId,
-      grant: verified.grant,
-      memory: verified.memory,
     };
   }
   if (options.requireSignature === true) {
@@ -1727,7 +1494,7 @@ export async function readReleaseListText(
   }
   const parsed = parseReleaseList(value);
   if (!parsed.ok) return { ok: false, code: "malformed", message: parsed.problems.map((problem) => `${problem.path}: ${problem.message}`).join("; ") };
-  return { ok: true, list: parsed.list, signed: false, issuedAt: null, expiresAt: null, currentUntil: null, currentBy: null, freshness: null, keyId: null, grant: null, memory: null };
+  return { ok: true, list: parsed.list, signed: false, issuedAt: null, expiresAt: null, currentUntil: null, currentBy: null, freshness: null, keyId: null };
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1740,8 +1507,6 @@ export type ReleaseFreshnessRefusal =
   | "list_unbounded"
   | "list_expired"
   | "list_regressed"
-  /** Another list of the same second as the newest one the signer has vouched for. */
-  | "list_equivocated"
   | "key_mismatch"
   | "key_is_release_key"
   | "bad_validity"
@@ -1765,10 +1530,6 @@ export interface SignReleaseFreshnessOptions {
   readonly maxFutureSkewSeconds?: bigint | number;
   /** The document published beside the list now, if any: a list older than the one it names is a rollback. */
   readonly publishedText?: string | null;
-  /** Vouch for a list signed under a key grant too; only for the entry's own list. */
-  readonly grants?: ReleaseGrantOptions;
-  /** The signer's floor: what it kept of the lists it has vouched for. Nothing below it is vouched for. */
-  readonly remembered?: ReleaseListMemory | null;
 }
 
 export type SignReleaseFreshnessResult =
@@ -1785,8 +1546,6 @@ export type SignReleaseFreshnessResult =
       readonly published: ReleaseFreshness | null;
       /** Why the published document was not read, when there was one and it did not verify. */
       readonly publishedProblem: string | null;
-      /** The floor to keep once the document is published. */
-      readonly memory: ReleaseListMemory;
     }
   | { readonly ok: false; readonly code: ReleaseFreshnessRefusal; readonly message: string };
 
@@ -1822,9 +1581,7 @@ export async function signReleaseFreshness(listText: string, options: SignReleas
   } catch {
     return { ok: false, code: "list_invalid", message: "the list is not JSON" };
   }
-  const remembered = options.remembered ?? null;
-  const grants = options.grants === undefined ? null : { text: listText, freshnessKey: options.freshnessPublicKey, environment: options.grants.environment, now, maxFuture, remembered };
-  const checked = await verifyReleaseListEnvelope(value, options.releasePublicKey, grants);
+  const checked = await verifyReleaseListEnvelope(value, options.releasePublicKey);
   if (!checked.ok) return { ok: false, code: "list_invalid", message: `${checked.code}: ${checked.message}` };
   const { issuedAt: listIssuedAt, expiresAt: listExpiresAt } = checked.envelope;
   if (listIssuedAt > now + maxFuture) return { ok: false, code: "list_invalid", message: `the list's issued_at ${listIssuedAt} is more than ${maxFuture} s after now ${now}` };
@@ -1845,10 +1602,6 @@ export async function signReleaseFreshness(listText: string, options: SignReleas
     };
   }
   const listSha256 = releaseListSha256(listText);
-  const older = olderThanSeen(listIssuedAt, listSha256, remembered);
-  if (older !== null) return { ok: false, code: listIssuedAt === remembered?.issuedAt ? "list_equivocated" : "list_regressed", message: older };
-  const { grant, grantMinimum } = checked.envelope;
-  const memory = mergeReleaseListMemory(remembered, { issuedAt: listIssuedAt, listSha256, grantNumber: grant?.number ?? null, grantSha256: grant?.sha256 ?? null, grantMinimum });
   const issuedAt = now;
   const expiresAt = now + validity < listExpiresAt ? now + validity : listExpiresAt;
   let signed: { readonly text: string };
@@ -1866,7 +1619,7 @@ export async function signReleaseFreshness(listText: string, options: SignReleas
   } catch (error) {
     return { ok: false, code: "bad_input", message: error instanceof Error ? error.message : String(error) };
   }
-  return { ok: true, text: signed.text, listSha256, listIssuedAt, listExpiresAt, issuedAt, expiresAt, published, publishedProblem, memory };
+  return { ok: true, text: signed.text, listSha256, listIssuedAt, listExpiresAt, issuedAt, expiresAt, published, publishedProblem };
 }
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {

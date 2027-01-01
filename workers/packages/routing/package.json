@@ -7,10 +7,7 @@
     ".": "./src/index.ts",
     "./feed-summary": "./src/feed-summary.ts",
     "./price-band": "./src/price-band.ts",
-    "./scoreboard-sim": "./src/scoreboard-sim.ts",
-    "./standing": "./src/standing.ts",
-    "./trusted-hosts": "./src/trusted-hosts.ts",
-    "./utility-core": "./src/utility-core.ts"
+    "./trusted-hosts": "./src/trusted-hosts.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

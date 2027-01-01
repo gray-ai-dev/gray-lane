@@ -52,11 +52,6 @@ export interface Steering {
    * (`issuer_routes`): while one is a candidate the request carries no other route's due probe (`orderPlan`, `settleHead`).
    */
   readonly issuerRoutes: ReadonlySet<string>;
-  /**
-   * The request carries provider-bound state (`lockOperatorOnDial`): an attempt that may have done work keeps it at that
-   * operator, so a due probe that fails for it has no failover. It carries one only as a warm session does (`orderPlan`).
-   */
-  readonly operatorLocked: boolean;
 }
 
 /**
@@ -64,8 +59,7 @@ export interface Steering {
  * it is steered away from, as their gates read now, and the session and issuer targets, which skip them. `session` is
  * the endpoint of the request's session provider when its session may go back there (its circuit lets it serve),
  * `issued` the routes of the issuer of its latest tool call (null: none), `sessionKind` what the session's key was made
- * of (null: no key), `operatorLocked` whether the request stays with the operator it dials (`Steering.operatorLocked`).
- * Neither target holds under a customer order or with affinity off.
+ * of (null: no key). Neither target holds under a customer order or with affinity off.
  */
 export function steering<R extends PlanRoute>(
   routes: readonly R[],
@@ -74,7 +68,6 @@ export function steering<R extends PlanRoute>(
   session: () => string | null,
   issued: ReadonlySet<string> | null,
   sessionKind: SessionKind | null,
-  operatorLocked = false,
 ): Steering {
   // A vendor's block on a supplier's upstream account (D4), for this request's client and tool shape: a supplier whose
   // gate holds it off goes after every supplier that does not, unless the customer named an order. Read before the
@@ -89,7 +82,7 @@ export function steering<R extends PlanRoute>(
   const preferred = preference.affinityAllowed ? issued : null;
   const issuerTarget = new Set<string>();
   if (preferred !== null) for (const r of routes) if (preferred.has(r.record.endpointId) && !away(r)) issuerTarget.add(r.record.endpointId);
-  return { blocked, sessionTarget, sessionKind, issued: preferred, issuerTarget, issuerRoutes, operatorLocked };
+  return { blocked, sessionTarget, sessionKind, issued: preferred, issuerTarget, issuerRoutes };
 }
 
 /**
@@ -254,14 +247,10 @@ export async function orderPlan<R extends PlanRoute>(ordered: Ordered, byId: Map
   // open while every request keeps its session elsewhere. The route's lease keeps it to one request at a time, a decline
   // keeps the next one off for a ceiling (`overdue`), and the session's provider goes right behind the probe.
   const warm = sessionHit && !keySession;
-  // A request bound to the operator it dials (`operatorLocked`) keeps a due probe back the same way while a route no block
-  // steers it away from can serve it: a probe that fails after the upstream may have worked ends such a request, with no
-  // failover. Not its tool-call issuer's own probe: another operator would likely refuse the ids.
-  const bound = steering.operatorLocked && routes.some((r) => !away(r));
   if (!preference.ordered && ordered.leased === null) {
     for (const id of ordered.due) {
       const due = byId.get(id);
-      if ((warm || (bound && !steering.issuerRoutes.has(id))) && leases.overdue?.(id, nowMs) !== true) continue;
+      if (warm && leases.overdue?.(id, nowMs) !== true) continue;
       if (due === undefined || !mayProbe(id) || away(due) || !(await leases.claimRecovery(id, requestKey, nowMs))) continue;
       byId.delete(id);
       routes.unshift(due);

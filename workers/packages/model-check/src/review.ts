@@ -12,9 +12,7 @@
  *   (`insufficient`, `not_covered`).
  * - A confirmation ends when the method clears the finding by its own rule (#2654: a clean full round clears
  *   `not_model`, the window clears `mixed`), and whenever an operator restores the route.
- * - A dismissal is of the one conclusion the operator saw, with no time limit (ruled 2026-12-24): the finding asks for
- *   review again only once the check computes a new conclusion that is still adverse, a round that decided the window
- *   suspected or fired the alarm (`mixed` turned `not_model` is one too). That round's write drops the dismissal.
+ * - A dismissal quiets the finding's alert for `REVIEW_DISMISS_MS`; a later `mixed` turned `not_model` voids it at once.
  *
  * Pure: no I/O and no clock.
  */
@@ -27,6 +25,9 @@ export type ReviewState = (typeof REVIEW_STATES)[number];
 /** A finding an operator reviews. */
 export type AdverseStatus = "mixed" | "not_model";
 
+/** How long a dismissal keeps its finding from asking for review again: 24 hours (ruled 2026-12-15). */
+export const REVIEW_DISMISS_MS = 24 * 3_600_000;
+
 /** A route's review as the gate reads it (control_model_check_reviews). */
 export interface RouteReview {
   readonly state: ReviewState;
@@ -34,6 +35,10 @@ export interface RouteReview {
   readonly confirmedStatus: AdverseStatus | null;
   /** The finding dismissed (state `dismissed`), else null. */
   readonly dismissedStatus: AdverseStatus | null;
+  /** Until when a dismissal stands (state `dismissed`), else null. */
+  readonly dismissedUntilMs: number | null;
+  /** The route's latest method observation when the decision was made: evidence after it is new. */
+  readonly findingObservedAtMs: number;
 }
 
 /** Whether `s` is an adverse finding. */
@@ -78,29 +83,30 @@ export function publishedVerdict(verdict: RoundVerdict | null, published: Status
 }
 
 /**
- * What a round's write does with the route's review once the route stands at `raw` after it, `verdict` being what a
- * `verdict` method's round concluded (null: a screen's round, or one that concluded nothing): a confirmation of a
- * finding the method cleared ends (`restore`, the route is published green again); a dismissal is dropped (`drop`: the
- * route asks for review at once) when its finding cleared, when the round reached a new adverse conclusion, or when a
- * dismissed `mixed` turned `not_model`; anything else is kept.
+ * What a round's write does with the route's review once the route stands at `raw` after it: a confirmation of a
+ * finding the method cleared ends (`restore`, the route is published green again); a dismissal of a finding that
+ * cleared, or of a `mixed` that turned `not_model`, is dropped (`drop`: the next finding asks for review at once);
+ * anything else is kept.
  */
-export function reviewAfterRound(review: Pick<RouteReview, "state" | "dismissedStatus"> | null, raw: Status, verdict: RoundVerdict | null): "keep" | "restore" | "drop" {
+export function reviewAfterRound(review: Pick<RouteReview, "state" | "dismissedStatus"> | null, raw: Status): "keep" | "restore" | "drop" {
   if (review === null) return "keep";
   if (!isAdverse(raw)) return review.state === "confirmed" ? "restore" : review.state === "dismissed" ? "drop" : "keep";
-  if (review.state !== "dismissed") return "keep";
-  return isAdverse(verdict) || (review.dismissedStatus === "mixed" && raw === "not_model") ? "drop" : "keep";
+  return review.state === "dismissed" && review.dismissedStatus === "mixed" && raw === "not_model" ? "drop" : "keep";
 }
 
 /**
- * Whether a route standing at `raw` waits for an operator (the Ops queue and its alert): an adverse finding no operator
- * confirmed or dismissed. A new conclusion needs no check here: its round's write dropped the dismissal
- * (`reviewAfterRound`). A dismissed `mixed` that stands `not_model` waits all the same.
+ * Whether a route standing at `raw` waits for an operator at `nowMs` (the Ops queue and its alert): an adverse finding
+ * no operator confirmed, unless a dismissal still quiets it: one that has not expired and was not of a `mixed` that
+ * turned `not_model`, or one that expired with no evidence since (`latestObservedAtMs`, the route's latest method
+ * observation, no later than the decision's).
  */
-export function awaitingReview(raw: Status, review: RouteReview | null): boolean {
+export function awaitingReview(raw: Status, review: RouteReview | null, latestObservedAtMs: number, nowMs: number): boolean {
   if (!isAdverse(raw)) return false;
   if (review === null || review.state === "restored") return true;
   if (review.state === "confirmed") return false;
-  return review.dismissedStatus === "mixed" && raw === "not_model";
+  if (review.dismissedStatus === "mixed" && raw === "not_model") return true;
+  if (review.dismissedUntilMs !== null && nowMs < review.dismissedUntilMs) return false;
+  return latestObservedAtMs > review.findingObservedAtMs;
 }
 
 /** An operator's action on a route's review. */

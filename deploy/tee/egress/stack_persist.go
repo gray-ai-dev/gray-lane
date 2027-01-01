@@ -87,20 +87,7 @@ func (o *stackOps) ack(body []byte) string {
 	}
 	account := o.accounts[*wire.AccountID]
 	if account == nil {
-		// One aside (stack_left.go) is in the vault now: a push that brings it back brings the new family.
-		left := o.left[*wire.AccountID].account
-		known := left != nil && left.pending != nil && left.pending.seq == *wire.Seq
-		if known {
-			delete(o.left, *wire.AccountID)
-			if h := o.opsHealth(); h != nil {
-				h.noteToken(*wire.AccountID, "", false)
-			}
-			o.wakeLocked()
-		}
 		o.mu.Unlock()
-		if known {
-			return ""
-		}
 		return errStackOpsAckStale
 	}
 	if account.token != nil && account.token.seq == *wire.Seq {

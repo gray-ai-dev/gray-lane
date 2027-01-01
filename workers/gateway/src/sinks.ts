@@ -1,4 +1,3 @@
-import { requestFailedCause } from "./failed-cause.ts";
 import type { AttemptTtftMs, RequestTtftMs } from "@gray/perf-metrics";
 import { identify, withDeclared } from "@gray/client-apps";
 import { RELAY_ERROR_STATUS_CODE, VIA_ENTRY_HEADER, canonicalRouteAttemptCode, type RouteAttemptCode } from "@gray/lane-wire";
@@ -7,7 +6,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { attemptRecord, type AttemptRecord as ContentAttempt, type AttemptToolCallIds, type ContentReason, r2ContentStore, type WriterResult } from "@gray/content";
 import { ACCOUNT_BLOCKS, errorCategory } from "@gray/errors";
 import { TRANSLATED_CANDIDATE_REASON, type Constraint, type MetricSource, type RankingResult, type RecordedEstimate, type RequestRoutingRecord, type RoutingEvidence, type SessionState, type TtftPercentile, type UtilityEvidence } from "@gray/routing";
-import { type AnswerChecks, type CanonicalRequest, type OutputCheck, type Protocol, TRANSLATION_CODES, type ToolCallCheck, UNCOUNTED_CHECKS } from "@gray/protocol";
+import { type AnswerChecks, type CanonicalRequest, type OutputCheck, TRANSLATION_CODES, type ToolCallCheck, UNCOUNTED_CHECKS } from "@gray/protocol";
 import type { TrafficEvidenceWire } from "@gray/control";
 import { NOT_COUNTED, type Outcome as EndpointOutcome, type OutcomeMeasure } from "@gray/endpoint";
 import { CLIENT_RESPONSE_INVALID, CLIENT_STREAM_INVALID, TOOL_CALL_MISMATCH } from "@gray/translation";
@@ -22,10 +21,6 @@ import {
   MAX_ROW_ROUTES,
   REQUEST_INDEX_FORMAT,
   ROUTE_ATTEMPT_DECLINE_STATUSES,
-  withDeclinedBy,
-  withPeerFollowUp,
-  type AttemptDecliner,
-  type PeerFollowUpOutcome,
   type RetryClass,
   outboxEvents,
   outboxKey,
@@ -35,10 +30,8 @@ import {
   type RouteAttempt,
   type ServingEntry,
   type StackTrace,
-  type UsageRefusal,
   withDeliveredImages,
   withUsageNote,
-  withUsageRefusal,
 } from "@gray/request-index";
 import { providerRefOf } from "./content.ts";
 import { FREE_NO_USAGE, IMAGE_USAGE_UNSPLIT, MODEL_CHECK, type FreeReason } from "./free-reasons.ts";
@@ -233,8 +226,6 @@ export interface AttemptRecord {
    * billed at the image price.
    */
   readonly usageNote?: string | null;
-  /** Closed-vocabulary `billing_usage_invalid` reason and allowlisted API counter names, zero counts or content. */
-  readonly usageRefusal?: UsageRefusal | null;
   /**
    * Its dispatch, once it went out: the ranking group of the ranking that chose its route, what that ranking read
    * (routes.ts `rankedWith`: the base's age and span, null when none) and when it went out. The soak's per-dispatch point
@@ -296,16 +287,10 @@ export interface AttemptRecord {
    */
   readonly providerFailure?: boolean;
   /**
-   * An attempt exempt from route availability/uptime and declining runs (@gray/request-index
-   * `RouteAttempt.healthExempt`): either a ModelTrace fingerprint probe or a customer-pinned request. The index
-   * row's alone (`routeAttempts`); absent on every other attempt.
+   * A ModelTrace fingerprint probe's attempt, which tells its route's health nothing (@gray/request-index
+   * `RouteAttempt.healthExempt`). The index row's alone (`routeAttempts`); absent on every other attempt.
    */
   readonly healthExempt?: true;
-  /**
-   * Suppresses early-recheck and traffic-evidence signals (@gray/request-index `RouteAttempt.noRecheck`): ModelTrace
-   * fingerprint probes alone, never customer-pinned requests. The index row's alone (`routeAttempts`); absent otherwise.
-   */
-  readonly noRecheck?: true;
   /**
    * r25 (docs/live-speed.md): the images the served attempt of an image API delivered, as its answer's checks counted
    * them (media-answer.ts `MediaRead.deliveredImages`), set once its client has the answer (apis/answer.ts `answer`),
@@ -324,19 +309,12 @@ export interface AttemptRecord {
   readonly routeAttemptRelayStatus?: number;
   /** The decline's form on a `relay_declined` attempt (`end.decline_status`: 503 or 429), recorded as the route attempt's `declineStatus`. */
   readonly routeAttemptDeclineStatus?: number;
-  /** Who turned a declined token count away, recorded as the route attempt's `declinedBy`. */
-  readonly routeAttemptDeclinedBy?: AttemptDecliner;
   /**
    * A stack relay's account fault (`end.account_fault` with another account free, inference/stack-peer.ts `peerFailed`):
    * the account faults in its route's window of the guard, this one included, recorded as the route attempt's
    * `accountFaults`. Absent on every other attempt.
    */
   readonly routeAttemptAccountFaults?: number;
-  /**
-   * Outcome of the entry's `GET /v1/peer/attempts/<rid>` follow-up (`PEER_FOLLOW_UP_OUTCOMES`), recorded on
-   * `route_attempts.peer_follow_up` when a stack peer attempt ended without `end` and ran `peerFollowUp`.
-   */
-  readonly peerFollowUp?: PeerFollowUpOutcome;
 }
 
 /**
@@ -524,7 +502,7 @@ export function sessionColumns(evidence: RoutingEvidence): { readonly keyPresent
 
 /** What a request's retries were, beside its attempts (the server's request log and routing columns). */
 export interface RetryRecord {
-  /** The most upstream attempts the plan allowed, pre-dial declines aside (`attempts_allowed`; the wide event's `routing_attempts_allowed`). */
+  /** The most upstream attempts the plan allowed (`attempts_allowed`; the wide event's `routing_attempts_allowed`). */
   readonly attemptsAllowed: number | null;
   /** Why no further attempt went after a failure (`retry_stop`), or `served`. */
   readonly stop: string | null;
@@ -640,10 +618,6 @@ export interface RequestRecord {
   readonly toolCalls: number | null;
   readonly toolNames: readonly string[] | null;
   readonly reasoningTokens: number | null;
-  /** Whether the upstream's answer carried the model's reasoning or a count of it: one bit, nothing of the reasoning. Null: no answer read to its end. */
-  readonly responseReasoning: boolean | null;
-  /** The model name the upstream's answer gave, in a model id's form, for the record alone. Null: none was read, or it has another form. */
-  readonly responseModel: string | null;
   /** Requests in flight in this isolate when this one started, itself included (docs/cloudflare-native.md section 3, 监测). */
   readonly isolateInFlight: number;
   /** The most answer bytes the relay held back at once (the gated or final frames). */
@@ -719,7 +693,7 @@ export interface RequestRecord {
    * (endpoints.ts `borrowing`: a `busy` while the shard's borrow may still come, or a shard that did not answer, is not a
    * full route).
    */
-  readonly routeRefusals?: readonly { readonly endpointId: string; readonly protocol?: Protocol; readonly rankKey: string; readonly group: string; readonly reason: string; readonly atMs: number; readonly borrowing: boolean; readonly exploration?: boolean }[];
+  readonly routeRefusals?: readonly { readonly endpointId: string; readonly rankKey: string; readonly group: string; readonly reason: string; readonly atMs: number; readonly borrowing: boolean; readonly exploration?: boolean }[];
   /**
    * Why the client got its answer free (`FREE_NO_USAGE`); then `billing` is `free` and the outcome
    * `completed`. Absent or null otherwise.
@@ -1022,7 +996,6 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       ...a.measures,
       ...(a.providerFailure === undefined ? {} : { providerFailure: a.providerFailure }),
       ...(a.healthExempt === true ? { healthExempt: true as const } : {}),
-      ...(a.noRecheck === true ? { noRecheck: true as const } : {}),
       // r25: the images it delivered, where the count holds (@gray/request-index `deliveredImagesOf`).
       ...withDeliveredImages({ protocol, served: a.outcome === "success", deliveredImages: a.deliveredImages }),
       // r29: a buffered text attempt's route estimate as its ranking read it; nothing else of the ranking.
@@ -1032,15 +1005,10 @@ export function routeAttempts(r: Pick<RequestRecord, "attempts" | "model" | "pro
       ...(relayStatus === undefined ? {} : { relayStatus }),
       // The decline's form (`declineStatus`): the declining-route rule counts no 429 `stack_account_cooling` form.
       ...(declineStatus === undefined ? {} : { declineStatus }),
-      ...withDeclinedBy(code, a.routeAttemptDeclinedBy),
       // An account fault, with how many of its route's latest attempts were (@gray/request-index `accountFaultsOf`).
       ...withAccountFaults(a.routeAttemptAccountFaults),
       // Closed-list usage note (`ATTEMPT_USAGE_NOTES`), e.g. `partial_estimated_input` on early disconnect.
       ...withUsageNote(a.usageNote),
-      // Closed-vocabulary `billing_usage_invalid` summary (kind + allowlisted counter names only).
-      ...withUsageRefusal(a.usageRefusal),
-      // Closed-list follow-up state (`PEER_FOLLOW_UP_OUTCOMES`) when `peerFollowUp` queried the stack VM.
-      ...withPeerFollowUp(a.peerFollowUp),
     });
   }
   const sliced = out.slice(-MAX_ROW_ATTEMPTS);
@@ -1391,10 +1359,8 @@ export async function emitRecord(o: {
   } catch (error) {
     log("metric_write_failed", record.requestId, error);
   }
-  // Why it was answered 5xx: the Workers gateway alone, whose deploy's judge has to tell a supplier's failure from its own.
-  const cause = o.laneLog === null ? requestFailedCause(record) : null;
-  for (const line of [...upstreamAttemptFailedLogs(record, o.service), ...(cause === null ? [] : [cause])]) {
-    emitStructuredLog(o.laneLog === null ? line : o.laneLog(line), { stream: "warn", opaqueKeys: UPSTREAM_ATTEMPT_LOG_OPAQUE_KEYS });
+  for (const failedAttempt of upstreamAttemptFailedLogs(record, o.service)) {
+    emitStructuredLog(o.laneLog === null ? failedAttempt : o.laneLog(failedAttempt), { stream: "warn", opaqueKeys: UPSTREAM_ATTEMPT_LOG_OPAQUE_KEYS });
   }
   await settled;
 }
@@ -1763,9 +1729,9 @@ export function point(r: RequestRecord, service: { readonly instance: string; re
  * point per event, in the request points' dataset. Index and blob 1 name the series (`retry`,
  * `retry_outcome`, `retry_stop`, `refusal`); blob 2 the tier or the reason, blob 3 the class or the
  * outcome; double 1 is the count (1). No route, workspace or model is named (the server's label sets are
- * fixed the same way). A request makes a handful of retries at most (RETRY_MAX_ATTEMPTS and
- * MAX_PRE_DIAL_DECLINES), so it writes a handful, well within the 250 points one invocation may write (Analytics
- * Engine limits). The queries are in deploy/cloudflare-events/queries/retries.sql.
+ * fixed the same way). A request makes at most RETRY_MAX_ATTEMPTS - 1 retries, so it writes a handful at
+ * most, well within the 250 points one invocation may write (Analytics Engine limits). The queries are in
+ * deploy/cloudflare-events/queries/retries.sql.
  */
 export function retryPoint(event: RetryEvent): AnalyticsEngineDataPoint {
   switch (event.kind) {
@@ -1830,8 +1796,8 @@ export function unbudgeted(group: string): { readonly group: string; readonly ex
  * count, 2 how long the request waited for a base first (ms; -1 none). One per request whose ranking relaxed its
  * preset's own floor (`floorRelaxed`), `routing_floor_relaxed`: blob 2 the preset, blob 3 the isolate, blob 4 the ranking
  * group; doubles 1 the count, 2 the floor it was ranked with, 3 the preset's. A request
- * makes a handful of attempts and refusals at most (RETRY_MAX_ATTEMPTS, MAX_PRE_DIAL_DECLINES), well within the
- * 250 points one invocation may write.
+ * makes a handful of attempts and refusals at most (RETRY_MAX_ATTEMPTS), well within the 250 points one invocation may
+ * write.
  */
 export function rankingPoints(r: Pick<RequestRecord, "attempts" | "routeRefusals" | "isolateGapMs" | "checksUnapplied" | "floorRelaxed" | "routingGroup">, service: { readonly instance: string }): AnalyticsEngineDataPoint[] {
   const out: AnalyticsEngineDataPoint[] = [];
@@ -2130,8 +2096,6 @@ export function wideEvent(
     body_read_ms: r.bodyReadMs,
     request_tools: r.toolCount,
     response_tool_calls: r.toolCalls,
-    response_reasoning: r.responseReasoning,
-    response_model: r.responseModel,
     usage_reasoning_tokens: r.reasoningTokens,
     // The tool gate (wide_event/request.rs `trust_outcome`): off, rejected, flagged when it found
     // anything it let through, else pass.

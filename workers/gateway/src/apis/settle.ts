@@ -5,12 +5,11 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { settleWithRetry, type HoldToken, type SettleInput } from "@gray/account";
 import { ApiError } from "@gray/errors";
-import { accrualId, customerRates, evidenceHash, usageCost, type UsageCounters } from "@gray/ledger-keys";
-import type { JsonObject } from "@gray/json";
+import { accrualId, customerRates, evidenceHash, usageCost } from "@gray/ledger-keys";
 import type { ApiRequest, Billed, Metered } from "@gray/media";
 import { judgeEvidence, mediaEvidence } from "../evidence.ts";
 import { laneSafeLog } from "../lane/hooks.ts";
-import { chargeSidesMismatch, evidenceSides, imageEditInputMediaTermsOf, recordedSides, type InputMediaTerms } from "../money.ts";
+import { chargeSidesMismatch, evidenceSides, recordedSides } from "../money.ts";
 import type { SettleCode } from "../relay.ts";
 import { FREE_NO_USAGE } from "../sinks.ts";
 import { usageRefusalEvent, type UsageOutcome } from "../usage-refusal.ts";
@@ -68,23 +67,6 @@ export async function settle(
   }
   const m: Metered = billed.metered;
   const invalid = (reason: string, why: string) => ({ ok: false as const, error: new ApiError(502, "billing_usage_invalid"), code: "billing_usage_invalid" as const, reason, why });
-  let evidenceUsage: UsageCounters = m.counters;
-  let evidenceRaw: JsonObject = m.raw;
-  let inputMediaTerms: InputMediaTerms | null = null;
-  if (run.protocol === "open_ai_image_edits") {
-    // Strip any upstream-supplied `input_media` so only Gray's decoded input image count can enter evidence.
-    const { input_media: _untrustedInputMedia, ...cleanRaw } = m.raw;
-    evidenceRaw = cleanRaw;
-    if (m.unit === "images" && api.inputImages !== undefined) {
-      const resolved = imageEditInputMediaTermsOf(record.quote, run.deps.cfg.platformFeeBps, api.inputImages);
-      if (resolved === undefined) return invalid("usage_evidence_invalid", "invalid input_unit_prices on offer");
-      inputMediaTerms = resolved;
-      if (resolved !== null && resolved.counts?.input_images !== undefined) {
-        evidenceUsage = { ...m.counters, input_media: resolved.counts };
-        evidenceRaw = { ...cleanRaw, input_media: { input_images: resolved.counts.input_images } };
-      }
-    }
-  }
   const evidence = await mediaEvidence({
     model: api.model,
     protocol: run.protocol,
@@ -93,12 +75,11 @@ export async function settle(
     priced: candidate.priced,
     platformFeeBps: run.deps.cfg.platformFeeBps,
     ceiling: run.ceiling,
-    usage: evidenceUsage,
+    usage: m.counters,
     unit: m.unit ?? null,
-    rawUsage: evidenceRaw,
-    ...(inputMediaTerms === null ? {} : { supplierInputMediaPrices: inputMediaTerms.supplier, customerInputMediaPrices: inputMediaTerms.customer }),
+    rawUsage: m.raw,
   });
-  const cost = usageCost(evidence.usage, customerRates(evidence), undefined, evidence.customer_input_media_prices);
+  const cost = usageCost(evidence.usage, customerRates(evidence));
   if (cost === "amount") return invalid("upstream_usage_invalid", "the usage counters cannot be priced");
   if (cost > run.boundM) return invalid("usage_exceeds_bound", `the charge ${cost} is above the bound ${run.boundM}`);
   const verdict = judgeEvidence(evidence, cost);

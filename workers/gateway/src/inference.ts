@@ -49,8 +49,7 @@ export type { GenerationProtocol, Served, GatewayDeps } from "./inference/types.
  * Every outbound call goes through the request's `Outbound` (outbound.ts): at most six wait for
  * their response headers at once, retries included.
  *
- * A client that disconnects before a byte of the answer came stops the attempt at once, uncharged (the owner's rule of
- * 2026-12-24), and counts toward its key's free-disconnect limit. After one came the gateway keeps reading for up
+ * A client that disconnects does not stop an attempt already sent: the gateway keeps reading for up
  * to `afterClientLeftDrainMs(ACCOUNT_ADMIT_BUDGET_MS, CONTENT_TAIL_RESERVE_MS)` (default 18 s on
  * the main gateway, 15 s on the confidential entry, reserving settlement retries, record tail
  * reserve, clock skew, and strict slack inside the 30 s post-disconnect budget) and settles

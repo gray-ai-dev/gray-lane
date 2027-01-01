@@ -31,28 +31,8 @@ export function rustTrim(text: string): string {
   return text.slice(start, end);
 }
 
-const ENCODER = new TextEncoder();
-/** The shortest text whose bytes the runtime's encoder counts. */
-const ENCODED_FROM = 64;
-/** A long text is encoded this many UTF-16 units at a time, each piece over the last one: no copy of the whole is made. */
-const PIECE = 16_384;
-const SCRATCH = new Uint8Array(PIECE * 3);
-
-/** The number of UTF-8 bytes of a well-formed string; a lone high surrogate counts with what follows it as a pair. */
+/** The number of UTF-8 bytes of a well-formed string, without encoding it. */
 export function utf8Length(text: string): number {
-  // The encoder writes a lone surrogate as U+FFFD, so a text with one is counted below.
-  if (text.length >= ENCODED_FROM && text.isWellFormed()) {
-    let encoded = 0;
-    for (let from = 0; from < text.length; ) {
-      let to = Math.min(text.length, from + PIECE);
-      const last = text.charCodeAt(to - 1);
-      // A pair stays in one piece.
-      if (to < text.length && last >= 0xd800 && last <= 0xdbff) to -= 1;
-      encoded += ENCODER.encodeInto(text.slice(from, to), SCRATCH).written;
-      from = to;
-    }
-    return encoded;
-  }
   let bytes = 0;
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);

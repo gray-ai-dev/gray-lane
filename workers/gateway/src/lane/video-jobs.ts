@@ -2,7 +2,7 @@ import { releaseWithRetry, settleWithRetry, type ReleaseResult, type RetryTiming
 import { overloadedBackgroundTiming, waitOverloadedDelay, withheldTiming } from "../withheld.ts";
 import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { readVideoObject, reportedVideoSeconds, type VideoInputMediaUsage, type VideoObject } from "@gray/lane";
+import { readVideoObject, type VideoInputMediaUsage, type VideoObject } from "@gray/lane";
 import {
   VIDEO_CREDENTIAL_TIMEOUT_MS,
   VIDEO_LEASE_MS,
@@ -484,24 +484,21 @@ export type VideoVerdict =
 /**
  * Resolves billed composite input-media counts for a completed video job against the held bounds:
  * - `input_images`: deterministic from request upload, clamped to `held.input_images` (defaults to `held.input_images` if omitted)
- *   With `imagesFixed` (the job states `inputImagesUploaded`) the count held is what is charged: free images are off it
- *   already, and a provider's count may or may not include them.
  * - `input_video_seconds` / `input_audio_seconds`: read from `usage` (falling back to `usage.input_seconds` when only one duration meter is held), clamped to held bounds, 0 when unreported.
  */
 function resolveInputMediaBilled(
   reported: VideoInputMediaUsage | undefined,
   held: LaneVideoInputMediaCounts | undefined,
-  imagesFixed: boolean,
 ): LaneVideoInputMediaCounts | undefined {
   if (held === undefined) return undefined;
   const out: { input_images?: number; input_video_seconds?: number; input_audio_seconds?: number } = {};
   if (held.input_images !== undefined && held.input_images > 0) {
-    const raw = imagesFixed ? held.input_images : (reported?.input_images ?? held.input_images);
+    const raw = reported?.input_images ?? held.input_images;
     const clamped = Math.min(Math.max(0, raw), held.input_images);
     if (clamped > 0) out.input_images = clamped;
   }
   if (held.input_video_seconds !== undefined && held.input_video_seconds > 0) {
-    const raw = reportedVideoSeconds(reported, held.input_audio_seconds !== undefined) ?? 0;
+    const raw = reported?.input_video_seconds ?? (held.input_audio_seconds === undefined ? reported?.input_seconds : undefined) ?? 0;
     const clamped = Math.min(Math.max(0, raw), held.input_video_seconds);
     if (clamped > 0) out.input_video_seconds = clamped;
   }
@@ -530,7 +527,6 @@ export function completedVerdict(
   secondsRequested: number | null = null,
   inputMediaHeld?: LaneVideoInputMediaCounts,
   measuredSeconds: number | null = null,
-  imagesFixed = false,
 ): VideoVerdict {
   const read = object.seconds;
   if (read.kind === "absent") {
@@ -541,7 +537,7 @@ export function completedVerdict(
           : secondsHeld;
       const billed = Math.min(requestCap, Math.ceil(measuredSeconds));
       if (billed <= 0) return { kind: "release", reason: "invalid_usage", state: "completed", failure: null };
-      const inputMedia = resolveInputMediaBilled(object.inputMedia, inputMediaHeld, imagesFixed);
+      const inputMedia = resolveInputMediaBilled(object.inputMedia, inputMediaHeld);
       return { kind: "charge", seconds: billed, ...(inputMedia === undefined ? {} : { inputMedia }) };
     }
     return usageMissing === "refuse" ? { kind: "release", reason: "invalid_usage", state: "completed", failure: null } : { kind: "free" };
@@ -551,7 +547,7 @@ export function completedVerdict(
   }
   const billed = Math.min(Math.ceil(read.seconds), secondsHeld);
   if (billed <= 0) return { kind: "release", reason: "invalid_usage", state: "completed", failure: null };
-  const inputMedia = resolveInputMediaBilled(object.inputMedia, inputMediaHeld, imagesFixed);
+  const inputMedia = resolveInputMediaBilled(object.inputMedia, inputMediaHeld);
   return { kind: "charge", seconds: billed, ...(inputMedia === undefined ? {} : { inputMedia }) };
 }
 
@@ -603,7 +599,6 @@ export function videoStep(
             job.secondsRequested ?? null,
             job.inputMediaHeld,
             measuredSeconds,
-            job.inputImagesUploaded !== undefined,
           ),
         };
       }
@@ -615,7 +610,6 @@ export function videoStep(
           job.secondsRequested ?? null,
           job.inputMediaHeld,
           null,
-          job.inputImagesUploaded !== undefined,
         ),
       };
     }
@@ -859,10 +853,7 @@ export async function concludeVideoJob(io: VideoJobIo, job: LaneVideoJob, verdic
       if (noted === null || !noted.moved) return noted?.job ?? job;
       return releaseHold(io, noted.job, "video_settlement_rejected", "settlement_rejected", "released", background);
     }
-    // Persist `inputMediaBilled` when the v2.5 wire flag is on OR when the job already carries `inputMediaHeld`
-    // (a v2.5 job created by an `"on"` replica during a mixed-fleet rollout/rollback; omitting it on an `"off"`
-    // replica would make `finishSettling` drop the input-media surcharge and under-bill the job).
-    const emitV25Wire = io.cfg.laneVideoV25Wire !== "off" || job.inputMediaHeld !== undefined;
+    const emitV25Wire = io.cfg.laneVideoV25Wire === "on";
     const fixed = await update(
       io,
       job,

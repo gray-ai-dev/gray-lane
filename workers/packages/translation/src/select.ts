@@ -291,12 +291,7 @@ export interface SelectOptions<R, T> {
   unrouted(): ApiError;
 }
 
-export type Selection<T> = { readonly ok: true; readonly translation: Translation; readonly value: T } | {
-      readonly ok: false;
-      readonly error: ApiError;
-      /** The translation's own refusal, when it alone left the request no target: the same request is refused again. */
-      readonly refusal?: Refusal;
-    };
+export type Selection<T> = { readonly ok: true; readonly translation: Translation; readonly value: T } | { readonly ok: false; readonly error: ApiError };
 
 /**
  * `select_translation_with`: the first upstream protocol of the rule's list (`o.rule`: an operator's, or the implied
@@ -318,7 +313,7 @@ export async function selectTranslation<R, T>(o: SelectOptions<R, T>): Promise<S
   try {
     checkRequest(o.client, o.body, o.pathModel);
   } catch (error) {
-    if (error instanceof Refusal) return implied ? { ok: false, error: o.unrouted() } : { ok: false, error: refusalError(error), refusal: error };
+    if (error instanceof Refusal) return { ok: false, error: implied ? o.unrouted() : refusalError(error) };
     throw error;
   }
   let refused: Refusal | undefined;
@@ -375,10 +370,7 @@ export async function selectTranslation<R, T>(o: SelectOptions<R, T>): Promise<S
     }
   }
   if (constrained !== undefined) return { ok: true, ...constrained };
-  if (refused !== undefined) {
-    // Beside a target that failed or that the customer's filter emptied, the refusal is not all that stands in the way.
-    return failed === undefined && !excluded ? { ok: false, error: refusalError(refused), refusal: refused } : { ok: false, error: refusalError(refused) };
-  }
+  if (refused !== undefined) return { ok: false, error: refusalError(refused) };
   if (failed !== undefined) return { ok: false, error: failed };
   if (excluded) return { ok: false, error: new ApiError(400, "routing_filter_excluded_all") };
   return { ok: false, error: o.unrouted() };

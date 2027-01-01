@@ -116,15 +116,12 @@ export function spoolOpener(run: RequestBodyRun, body: Body & { readonly tier: "
   return () => spoolPlaintext(bucket, spool);
 }
 
-/**
- * The prompt's units of the body the upstream executes (`PromptUnits::of_model`); null when that body does not bound its
- * input. `hashed`: for a plan of its billed prefix (billed-prefix.ts `readsPrefixes`), of the client's own body only.
- */
-export function upstreamPromptUnits(run: RequestBodyRun, parsed: ParsedRequest, canonical: CanonicalRequest, hashed = false): PromptUnits | null {
+/** The prompt's units of the body the upstream executes (`PromptUnits::of_model`); null when that body does not bound its input. */
+export function upstreamPromptUnits(run: RequestBodyRun, parsed: ParsedRequest, canonical: CanonicalRequest): PromptUnits | null {
   const t = run.facts.translation;
   if (t !== null) return promptUnits(t.upstream, t.body, canonical.model);
   if (run.admitting.continuationSizing?.kind === "zdr_expanded") return run.admitting.continuationSizing.units;
-  return parsed.whole ? promptUnits(run.protocol, parsed.value, canonical.model, hashed) : null;
+  return parsed.whole ? promptUnits(run.protocol, parsed.value, canonical.model) : null;
 }
 
 /**
@@ -199,10 +196,10 @@ export function spoolRead<T>(run: RequestBodyRun, read: () => Promise<T>): Promi
   return spoolReadBack(read, { budget: run.budget, deadline: run.facts.bodyDeadline, clock: run.deps.clock, ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }) });
 }
 
-/** The prompt's units of a whole body, measured, or `hashed` too (`PromptUnits::of_model`); null when its body does not bound its input. */
-export function promptUnits(protocol: Protocol, value: Json, model: string, hashed = false): PromptUnits | null {
+/** The prompt's units of a whole body (`PromptUnits::of_model`); null when its body does not bound its input. */
+export function promptUnits(protocol: Protocol, value: Json, model: string): PromptUnits | null {
   try {
-    return hashed ? PromptUnits.ofModel(protocol, value, model) : PromptUnits.measure(protocol, value, model);
+    return PromptUnits.ofModel(protocol, value, model);
   } catch {
     return null;
   }

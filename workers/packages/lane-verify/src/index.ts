@@ -119,7 +119,6 @@ export {
 export {
   CLIENT_CONNECTION_CHECK,
   mergePartialReason,
-  partialReasonOfChecks,
   protocolForEndpoint,
   receiptVerdictOf,
   stackChangesOverflowDigest,
@@ -174,13 +173,11 @@ export {
   type VerifyPeerReceiptsOptions,
 } from "./peer-receipt.ts";
 export {
-  ATTESTED_UPSTREAMS_V2,
   RECEIPT_EVENT_MARKER,
   RECEIPT_EVENT_RELAY_STACK_V2,
   RELEASE_LIST_SCHEMA,
   attestedUpstreamCheckpointAnchor,
   attestedUpstreamTrustAnchor,
-  c8sUpstreamAnchors,
   osImageProvenance,
   parseOsImageMetadata,
   parseReleaseList,
@@ -188,7 +185,6 @@ export {
   releaseListAt,
   releaseRequiresStackTransparency,
   type AttestedUpstreamAnchor,
-  type C8sUpstreamAnchor,
   type AttestedUpstreamTaImage,
   type OsImageEntry,
   type OsImageMetadata,
@@ -202,9 +198,7 @@ export {
   type ReleaseStack,
   type RetiredOsImage,
   type SupersededRelease,
-  type UnsupportedUpstreamAnchor,
 } from "./release-list.ts";
-export { mergeReleaseListMemory, releaseComposeShape, type ReleaseGrantFacts, type ReleaseGrantRefusalCode, type ReleaseListMemory } from "./release-grant.ts";
 export { PACKAGE_VERSION } from "./version.ts";
 export {
   BOOT_REPORT_NONCE_DOMAIN,
@@ -228,7 +222,6 @@ export {
   RELEASE_SUPERSEDED_RETENTION_SECONDS,
   releaseListSignedText,
   releaseListSigningBytes,
-  isUncheckedReleaseList,
   readReleaseListText,
   signReleaseFreshness,
   signReleaseList,
@@ -243,7 +236,6 @@ export {
   type ReleaseFreshnessRefusal,
   type ReleaseFreshnessReport,
   type ReleaseFreshnessState,
-  type ReleaseGrantOptions,
   type ReleaseListCurrentBy,
   type ReleaseListRefusalCode,
   type ReleaseListSignature,
@@ -270,17 +262,13 @@ export {
   attestedUpstreamToTrustAnchor,
   computeAttestedSessionId,
   serializeAttestedSession,
-  serializeFidesSession,
   trustAnchorSetDigestHex,
   verifyAttestedSessionBytes,
   verifyAttestedUpstreamSession,
-  type AnyAttestedSessionDocument,
   type AttestedSessionDocument,
   type AttestedSessionRejectionReason,
   type AttestedUpstreamVerifyErrorCode,
   type VerifiedAttestedUpstream,
-  type VerifiedC8sUpstream,
-  type VerifiedFidesUpstream,
   type VerifyAttestedSessionResult,
   type VerifyAttestedUpstreamSessionInput,
   type VerifyAttestedUpstreamSessionResult,

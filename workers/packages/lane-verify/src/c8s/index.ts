@@ -11,15 +11,7 @@
  * Cloudflare `workerd` with no extra WASM modules.
  */
 import { verifyAttestLb } from "./attest-lb.ts";
-import {
-  extendPublishedChain,
-  parseTaImagesDocument,
-  parseTaManifest,
-  publishedChainInForce,
-  verifyPublishedChain,
-  type C8sChainState,
-  type VerifiedPublishedChain,
-} from "./chain.ts";
+import { parseTaImagesDocument, parseTaManifest, verifyPublishedChain } from "./chain.ts";
 import { trustAnchorSetDigestHex } from "./session.ts";
 import { verifyTaEvidence } from "./ta-evidence.ts";
 import {
@@ -30,8 +22,6 @@ import {
   C8sFail,
   type C8sChainFloor,
   type C8sDocuments,
-  type C8sLimitUse,
-  type C8sNodeImageFact,
   type C8sTaImagePin,
   type C8sTdxMeasurements,
   type C8sTrustAnchorSet,
@@ -50,8 +40,6 @@ export {
   parseTaManifest,
   type C8sChainFloor,
   type C8sDocuments,
-  type C8sLimitUse,
-  type C8sNodeImageFact,
   type C8sTaImagePin,
   type C8sTdxMeasurements,
   type C8sTrustAnchorSet,
@@ -62,15 +50,12 @@ export {
 };
 export { computeLbTranscriptHash48 } from "./attest-lb.ts";
 export {
-  nextLogSeq,
   verifyGenesisEntry,
   verifyPublishedChain,
   type AcceptedTaBuild,
-  type C8sChainState,
   type VerifiedGenesisEntry,
   type VerifiedPublishedChain,
 } from "./chain.ts";
-export { C8S_KNOWN_NODE_IMAGES, type C8sKnownNodeImage } from "./known-images.ts";
 export {
   C8S_CHECKPOINT_FAILURE_CODES,
   C8S_CHECKPOINT_MAX_INPUT_BYTES,
@@ -98,18 +83,13 @@ export {
   attestedUpstreamToTrustAnchor,
   computeAttestedSessionId,
   serializeAttestedSession,
-  serializeFidesSession,
   trustAnchorSetDigestHex,
   verifyAttestedSessionBytes,
   verifyAttestedUpstreamSession,
-  type AnyAttestedSessionDocument,
   type AttestedSessionDocument,
   type AttestedSessionRejectionReason,
   type AttestedUpstreamVerifyErrorCode,
-  type EarlierAnchor,
   type VerifiedAttestedUpstream,
-  type VerifiedC8sUpstream,
-  type VerifiedFidesUpstream,
   type VerifyAttestedSessionResult,
   type VerifyAttestedUpstreamSessionInput,
   type VerifyAttestedUpstreamSessionResult,
@@ -130,55 +110,6 @@ export async function verifyC8sAttestation(
   policy: C8sVerifyPolicy,
   nowMs: number,
 ): Promise<C8sVerifyResult> {
-  return appraise(documents, trustAnchorSet, policy, nowMs, () =>
-    verifyPublishedChain(documents.logPages, trustAnchorSet.operatorKeysPem, policy.chainFloor),
-  );
-}
-
-export type C8sLogPageResult =
-  | { readonly ok: true; readonly state: C8sChainState; readonly complete: boolean }
-  | { readonly ok: false; readonly code: C8sVerifyFailureCode; readonly detail: string };
-
-/** {@link extendPublishedChain} for callers outside: never throws, and answers a refusal as `verifyC8sAttestation` does. */
-export async function verifyC8sLogPage(
-  state: C8sChainState | null,
-  page: Uint8Array | string,
-  operatorKeysPem: string,
-  label?: string,
-): Promise<C8sLogPageResult> {
-  try {
-    return { ok: true, ...(await extendPublishedChain(state, page, operatorKeysPem, label)) };
-  } catch (err) {
-    return refusalOf(err);
-  }
-}
-
-/**
- * {@link verifyC8sAttestation} on a chain read page by page with {@link verifyC8sLogPage}. The caller must have read
- * `chain` under the same `operatorKeysPem`.
- */
-export async function verifyC8sAttestationOnChain(
-  documents: Omit<C8sDocuments, "logPages">,
-  chain: C8sChainState,
-  trustAnchorSet: C8sTrustAnchorSet,
-  policy: C8sVerifyPolicy,
-  nowMs: number,
-): Promise<C8sVerifyResult> {
-  return appraise(documents, trustAnchorSet, policy, nowMs, async () => publishedChainInForce(chain, policy.chainFloor));
-}
-
-function refusalOf(err: unknown): { readonly ok: false; readonly code: C8sVerifyFailureCode; readonly detail: string } {
-  if (err instanceof C8sFail) return { ok: false, code: err.code, detail: err.message };
-  return { ok: false, code: "verifier_internal_error", detail: err instanceof Error ? err.message : String(err) };
-}
-
-async function appraise(
-  documents: Omit<C8sDocuments, "logPages">,
-  trustAnchorSet: C8sTrustAnchorSet,
-  policy: C8sVerifyPolicy,
-  nowMs: number,
-  chainOf: () => Promise<VerifiedPublishedChain>,
-): Promise<C8sVerifyResult> {
   if (!Number.isFinite(nowMs) || nowMs < 0) {
     return { ok: false, code: "invalid_schema", detail: `nowMs must be a finite non-negative timestamp, got ${nowMs}` };
   }
@@ -189,7 +120,11 @@ async function appraise(
   const leafValiditySkewMs = policy.leafValiditySkewMs ?? C8S_LIMITS.DEFAULT_LEAF_VALIDITY_SKEW_MS;
 
   try {
-    const chain = await chainOf();
+    const chain = await verifyPublishedChain(
+      documents.logPages,
+      trustAnchorSet.operatorKeysPem,
+      policy.chainFloor,
+    );
 
     const taEvidence = await verifyTaEvidence({
       caEvidenceInput: documents.caEvidence,
@@ -245,12 +180,6 @@ async function appraise(
         frontDoorWorkload: lb.frontDoorWorkload,
         allowlistVersion: lb.allowlistVersion,
         nodeImageMeasurements: lb.nodeImageMeasurements,
-        nodeImages: lb.nodeImages,
-        limits: [
-          { limit: "log_pages", used: chain.servedPages, max: C8S_LIMITS.MAX_LOG_PAGES },
-          { limit: "log_entries", used: chain.hashes.length, max: C8S_LIMITS.MAX_LOG_ENTRIES },
-          { limit: "measured_policies", used: lb.measuredPoliciesCount, max: C8S_LIMITS.MAX_MEASURED_POLICIES },
-        ],
         taMeasurements: taEvidence.taMeasurements,
         taIssuedAtSecs: taEvidence.issuedAtSecs,
         taTcbStatus: taEvidence.taTcbStatus,
@@ -266,6 +195,10 @@ async function appraise(
       },
     };
   } catch (err) {
-    return refusalOf(err);
+    if (err instanceof C8sFail) {
+      return { ok: false, code: err.code, detail: err.message };
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    return { ok: false, code: "verifier_internal_error", detail };
   }
 }

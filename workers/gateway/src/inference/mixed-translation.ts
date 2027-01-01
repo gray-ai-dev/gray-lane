@@ -12,7 +12,7 @@
 import { ApiError } from "@gray/errors";
 import { storesContinuation } from "@gray/continuation";
 import { type BilledInput, type RateBound, type Sizing, priceTokens, reserveInput, reserveRequestInput, within } from "@gray/holds";
-import { BodyScanTrapError, type Json } from "@gray/json";
+import type { Json } from "@gray/json";
 import { jsonLen, requestLimit } from "@gray/limits";
 import {
   type BodyLayout,
@@ -157,11 +157,7 @@ export function priceMixedRoutes(input: {
       ? nativeBilled
       : (input.billedByProto?.get(proto) ?? billedInputForTarget(proto, canonical, parsedValue));
     billedByProto.set(proto, billed);
-    const features = isNative
-      ? nativeFeatures
-      : nativeFeatures.serviceTier === null
-        ? NO_PRICING_FEATURES
-        : { ...NO_PRICING_FEATURES, serviceTier: nativeFeatures.serviceTier };
+    const features = isNative ? nativeFeatures : NO_PRICING_FEATURES;
     const compacts = isNative ? nativeCompacts : false;
     const priced = priceRoutes(
       group,
@@ -481,9 +477,6 @@ export class MixedTranslationPool {
 
     const translation = new Translation(this.client, upstream, translated, bodyBytes, contract);
     translation.noteClientHeaders(run.request.headers);
-    // Measured before Gray writes its own output cap, as a native body is: the hold covers what the client sent,
-    // and measuring the cap's few bytes would put the body it was sized for past its own hold (`prepareForRoute`).
-    const units = promptUnits(translation.upstream, translation.body, this.model);
 
     let translationCap: bigint | null = null;
     if (options?.applyAdmittedCap === true && this.admitted !== null) {
@@ -512,6 +505,7 @@ export class MixedTranslationPool {
       return { ok: false, allTranslated: false };
     }
 
+    const units = promptUnits(translation.upstream, translation.body, this.model);
     this.billedByProto.set(upstream, billedInputOf(translation.contract, translation.body));
     this.activeProto = upstream;
     this.activeTranslation = translation;
@@ -534,6 +528,7 @@ export class MixedTranslationPool {
     if (!applied.ok) return applied;
     this.activeCap = applied.translationCap;
     this.activePrepared = null;
+    this.activeUnits = promptUnits(this.activeTranslation.upstream, this.activeTranslation.body, this.model);
     return applied;
   }
 
@@ -620,8 +615,7 @@ export class MixedTranslationPool {
       let layout: BodyLayout | null = null;
       try {
         layout = locateMembers(bytes);
-      } catch (error) {
-        if (error instanceof BodyScanTrapError) throw error;
+      } catch {
         // serde_json's output always locates; fallback sends raw bytes.
       }
       this.activePrepared = {

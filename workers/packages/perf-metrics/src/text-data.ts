@@ -40,11 +40,6 @@ export interface TextDecay {
   readonly floorHalfLifeTpsMs?: number;
   /** With `floorHalfLifeTpsMs`, the least weight decay below the floor leaves the group (its weight, if less). */
   readonly floorMinTps?: number;
-  /**
-   * Maximum gap (ms) since `tps.at` before an incoming throughput increment drops the stale totals and starts fresh
-   * (`g = 0`, cumulative `tpsCount` unchanged); absent: never resets on gap.
-   */
-  readonly staleResetTpsMs?: number;
   readonly halfLifeTtftMs: number;
   readonly floorTtft: number;
   /**
@@ -54,11 +49,6 @@ export interface TextDecay {
   readonly floorHalfLifeTtftMs?: number;
   /** With `floorHalfLifeTtftMs`, the least weight decay below the floor leaves the group (its weight, if less). */
   readonly floorMinTtft?: number;
-  /**
-   * Maximum gap (ms) since `ttft.at` before an incoming TTFT increment drops the stale histogram and starts fresh
-   * (`g = 0`, cumulative `ttftCount` unchanged); absent: never resets on gap.
-   */
-  readonly staleResetTtftMs?: number;
 }
 
 /**

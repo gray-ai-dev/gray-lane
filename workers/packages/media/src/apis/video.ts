@@ -20,7 +20,7 @@ import { type Protocol, rustTrim } from "@gray/protocol";
 import { type Json, type JsonObject, get, isObject, parseStrict } from "@gray/json";
 import { formText, invalid, jsonModel } from "./common.ts";
 import { base64Encode } from "./egress.ts";
-import { validSelector } from "./image-selectors.ts";
+import { validSelector } from "./images.ts";
 import {
   type ApiRequest,
   type FormPart,
@@ -60,9 +60,7 @@ import {
   type NormalizedVideoScope,
   type VideoPricingModifiers,
 } from "./video-fields.ts";
-import { resolutionTierFromSize } from "./video-tiers.ts";
 
-export { resolutionTierFromSize };
 export { VIDEO_FIELD_FAMILIES, isForbiddenExternalUri, normalizeVideoFieldKey, sniffAudio, sniffVideo, type VideoPricingModifiers };
 
 /** Seconds reserved when the request names none: covers 10s-15s default-duration flagship video models (Video Protocol v2.5). */
@@ -97,6 +95,26 @@ export const ELEVATED_VIDEO_RESOLUTIONS: ReadonlySet<VideoResolutionTier> = new 
 /** Canonical input modalities ordered from base to most resource-intensive conditioning. */
 export const VIDEO_INPUT_MODALITIES: readonly VideoInputModality[] = ["t2v", "i2v", "ref2v", "v2v"];
 const VIDEO_MODALITY_RANK: ReadonlyMap<string, number> = new Map(VIDEO_INPUT_MODALITIES.map((mod, idx) => [mod, idx]));
+
+/**
+ * Maps a canonical `WIDTHxHEIGHT` size to its standard video resolution tier by short edge, rounding DOWN
+ * (a tier applies only when `shortEdge >= tierHeight`, and sizes with `shortEdge < 480` return `null`).
+ */
+export function resolutionTierFromSize(size: string): VideoResolutionTier | null {
+  const match = /^([1-9][0-9]{1,4})[xX]([1-9][0-9]{1,4})$/.exec(size);
+  if (match === null) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  const shortEdge = Math.min(width, height);
+  if (shortEdge >= 2160) return "4k";
+  if (shortEdge >= 1440) return "2k";
+  if (shortEdge >= 1080) return "1080p";
+  if (shortEdge >= 768) return "768p";
+  if (shortEdge >= 720) return "720p";
+  if (shortEdge >= 540) return "540p";
+  if (shortEdge >= 480) return "480p";
+  return null;
+}
 
 /** Monotonic rank of a known video resolution tier (`480p`..`4k`), or null for unrecognized tokens. */
 export function videoResolutionRank(token: string): number | null {

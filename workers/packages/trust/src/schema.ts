@@ -394,35 +394,6 @@ function countValues(value: Json, counts: { values: number; references: number }
 }
 
 /**
- * Whether `value` is surely longer than `limit` bytes as serde_json writes it (`toJsonString`), by a length it is never
- * shorter than: nothing is written, and it is read no further than that takes. False says nothing; it is measured then.
- * The gate looks at every declared schema at admission and again for each answer.
- */
-export function surelyLonger(value: Json, limit: number): boolean {
-  let left = limit;
-  const over = (part: Json): boolean => {
-    if (typeof part === "string") {
-      left -= part.length + 2;
-    } else if (isArray(part)) {
-      left -= 1 + Math.max(1, part.length);
-      return left < 0 || part.some(over);
-    } else if (isObject(part)) {
-      left -= 2;
-      for (const key in part) {
-        const member = part[key];
-        if (member === undefined) continue;
-        left -= key.length + 3;
-        if (left < 0 || over(member)) return true;
-      }
-    } else {
-      left -= 1;
-    }
-    return left < 0;
-  };
-  return over(value);
-}
-
-/**
  * Whether `schema_validator` refuses `schema` before compiling anything: too large, a reference that
  * leaves the document, a draft jsonschema does not know. `key` is the schema as serde_json writes it.
  */
@@ -436,7 +407,7 @@ function refusedUnread(schema: Json, key: string): boolean {
  * depend on the isolate that serves it.
  */
 export function schemaCompileMicros(schema: Json): number {
-  if (surelyLonger(schema, MAX_SCHEMA_BYTES) || refusedUnread(schema, toJsonString(schema))) return 0;
+  if (refusedUnread(schema, toJsonString(schema))) return 0;
   const draft = draftOf(schema) as DraftName;
   const counts = { values: 0, references: 0 };
   countValues(schema, counts);
@@ -552,7 +523,6 @@ export function configureSchemas(options: {
  * schema.
  */
 export function schemaValidator(schema: Json): SchemaValidator | undefined {
-  if (surelyLonger(schema, MAX_SCHEMA_BYTES)) return undefined;
   const key = toJsonString(schema);
   const cached = validators.get(key);
   if (cached !== undefined || verdicts.get(key) === false) return cached;
@@ -568,7 +538,6 @@ export function schemaValidator(schema: Json): SchemaValidator | undefined {
 
 /** Whether `schema_validator` accepts `schema`, without keeping the validator (`check_tools`); throws as `schemaValidator`. */
 export function schemaCompiles(schema: Json): boolean {
-  if (surelyLonger(schema, MAX_SCHEMA_BYTES)) return false;
   const key = toJsonString(schema);
   let verdict = verdicts.get(key);
   if (verdict === undefined) {

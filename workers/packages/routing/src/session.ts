@@ -55,21 +55,6 @@ export function sessionSeed(key: string): string {
   return keyAnchor(key) ?? key;
 }
 
-/** Duration of one UTC hour bucket for client-session exploration seeds (1 hour). */
-export const EXPLORE_SEED_BUCKET_MS = 3_600_000;
-
-/**
- * Hour-bucketed exploration seed for a client session at `nowMs`: `${sessionSeed(key)}:h${Math.floor(nowMs / 3_600_000)}`.
- *
- * Within one UTC hour every entry replica rolls identically for the same client session (preserving cross-replica
- * prompt-cache locality when a conversation hits another entry as `session=new`). Across UTC hours long-lived client
- * sessions re-roll independently at `unselected_share` instead of starving exploration indefinitely. Compute once per
- * request from a single timestamp and pass to both admission hold sizing and ranking.
- */
-export function hourlyExploreSeed(key: string, nowMs: number): string {
-  return `${sessionSeed(key)}:h${Math.floor(nowMs / EXPLORE_SEED_BUCKET_MS)}`;
-}
-
 /** What a request's session sees of its provider's route now, to judge a hit (docs "Sessions"). */
 export interface SessionRouteState {
   /** A route of the model the request may use at all (in the snapshot, verified, of an admitted tier); else `gone`. */

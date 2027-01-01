@@ -42,22 +42,21 @@ import { BridgeCallError, BridgeClient, type BridgeClientOptions } from "./clien
 
 /**
  * The `endpoint.release` members a bridge of an earlier release may not know, each optional at the shard, which reads a
- * release without it as it always has: `after_reset` (only on the retry after a bridge reset), `tokens` (the
- * attempt's total for the provider quota count, B0), and `request_bytes` (the request body size for prompt-size TTFT buckets).
+ * release without it as it always has: `after_reset` (only on the retry after a bridge reset) and `tokens` (the
+ * attempt's total for the provider quota count, B0).
  */
-const NEWER_RELEASE_MEMBERS = ["after_reset", "tokens", "request_bytes"] as const;
+const NEWER_RELEASE_MEMBERS = ["after_reset", "tokens"] as const;
 
 /** A health-exempt permit's mark in its release, as a bridge before it names it in a refusal (`releaseExempt`). */
 const EXEMPT_MARK = "permit.health_exempt";
 
 /** The release without the newer members a bridge refused; the others, which it took, stay. */
 function withoutNewerMembers(input: ReleaseInput, refused: readonly string[]): ReleaseInput {
-  const { afterReset, tokens, requestBytes, ...kept } = input;
+  const { afterReset, tokens, ...kept } = input;
   return {
     ...kept,
     ...(afterReset === undefined || refused.includes("after_reset") ? {} : { afterReset }),
     ...(tokens === undefined || refused.includes("tokens") ? {} : { tokens }),
-    ...(requestBytes === undefined || refused.includes("request_bytes") ? {} : { requestBytes }),
   };
 }
 
@@ -215,7 +214,6 @@ export class RemoteEndpointShard extends BridgeClient implements Required<Endpoi
         EXEMPT_MARK,
         ...(input.afterReset === undefined ? [] : ["after_reset"]),
         ...(input.tokens === undefined ? [] : ["tokens"]),
-        ...(input.requestBytes === undefined ? [] : ["request_bytes"]),
       ]);
       if (refused === null || !refused.includes(EXEMPT_MARK)) throw error;
       const older = withoutNewerMembers(input, refused);

@@ -19,18 +19,6 @@ export function attachModelCheckErrorCode(run: Checked, headers: Headers, code: 
   if (run.caller.modelCheck) headers.set(MODEL_CHECK_ERROR_CODE_HEADER, code);
 }
 
-/**
- * The status an entry's error answer goes out with. A model check comes from a Worker, and what a Worker fetches passes
- * Cloudflare's edge, which puts a page of its own in place of a 502, headers and all: on 2026-12-30 a supplier's
- * failure came back as 16 bytes that named nobody, and counted as Gray's own. So a check is told 503, which passes; its
- * detailed code and the request's record say what it was. A customer reaches the entry itself and gets the status as it is.
- * A 504 is replaced too and stays as it is: it says the upstream may still be at work, so a check is not sent again
- * (packages/verifier `servedNothing`), which 503 would have it do. No check was answered one in the two weeks before.
- */
-export function entryErrorStatus(run: Checked & { readonly lane: unknown }, status: number): number {
-  return run.lane !== null && run.caller.modelCheck && status === 502 ? 503 : status;
-}
-
 /** The metadata a model check's stream error event carries for the detailed `code`; undefined for any other request. */
 export function modelCheckFrameMetadata(run: Checked, code: string): Readonly<Record<string, string>> | undefined {
   return run.caller.modelCheck ? { detailed_code: code } : undefined;

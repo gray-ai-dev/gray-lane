@@ -10,8 +10,8 @@
  * 5. `LBTranscriptHash` (`SHA-384`) + ECDSA-SHA384 `identity_proof` possession signature (`identity_proof_invalid`).
  * 6. Intel TDX DCAP quote verification via injected `quoteVerifier` (reusing `@phala/dcap-qvl`;
  *    collateral transport is untrusted and verified against Intel's signatures), `report_data`
- *    transcript binding (`transcript_mismatch`), TCB status (`tcb_not_up_to_date`), and the
- *    `MRTD`/`RTMR1`/`RTMR2` of one of the node images the chain pins in force (`node_image_mismatch`).
+ *    transcript binding (`transcript_mismatch`), TCB status (`tcb_not_up_to_date`), and node image
+ *    `MRTD`/`RTMR1`/`RTMR2`.
  * 7. `RTMR[3]` allowlist policy history replay against node launch seed and chain `pinnedPolicyDigests` (`rtmr3_mismatch`).
  * 8. Mesh leaf canonical DER matched-workload extension (`1.3.6.1.4.1.66378.1.5`) against chain
  *    policy history, active allowlist, and optional expected workload name (`workload_mismatch`).
@@ -20,7 +20,7 @@ import { bytesToLowerHex, sha256BareHex, utf8Bytes } from "@gray/attest";
 import { get, isObject } from "@gray/json";
 import { sha256, sha384 } from "@noble/hashes/sha2.js";
 import type { QuoteVerifier } from "../attestation.ts";
-import type { NodeImagePin, VerifiedPublishedChain } from "./chain.ts";
+import type { VerifiedPublishedChain } from "./chain.ts";
 import {
   concatBytes,
   constantTimeEqual,
@@ -33,10 +33,9 @@ import {
   readStrictObject,
   readString,
 } from "./json.ts";
-import { knownNodeImageRelease } from "./known-images.ts";
 import { replayMeasuredPolicies, validateMeasuredPolicies } from "./rtmr3.ts";
 import { checkTcbStatus, padReportData48To64, type VerifiedTaEvidence } from "./ta-evidence.ts";
-import { C8S_ATTEST_LB_VERSION, C8S_LIMITS, fail, type C8sNodeImageFact, type C8sTdxMeasurements } from "./types.ts";
+import { C8S_ATTEST_LB_VERSION, C8S_LIMITS, fail, type C8sTdxMeasurements } from "./types.ts";
 import {
   decodePemBlocks,
   parseAllowlistDocument,
@@ -100,7 +99,6 @@ export interface VerifiedAttestLb {
   readonly frontDoorWorkload: string;
   readonly allowlistVersion: string;
   readonly nodeImageMeasurements: C8sTdxMeasurements;
-  readonly nodeImages: readonly C8sNodeImageFact[];
   readonly frontDoorTcbStatus: string;
   readonly measuredPoliciesCount: number;
   readonly replayedPolicies: readonly string[];
@@ -313,34 +311,23 @@ export async function verifyAttestLb(params: {
     "attest-lb",
   );
 
-  // The front door's machine must run one of the worker images the chain pins in force. Two pins may have the same
-  // registers and another launch binding: the machine runs the one from whose seed its measured policies replay to RTMR[3].
+  // Verify node image measurements against the chain's pinned `nodes` entry.
+  const expectedNode = params.chain.nodeImage;
   const gotMrtd = appraisal.measurements.mrtd;
   const gotRtmr1 = appraisal.measurements.rtmr1;
   const gotRtmr2 = appraisal.measurements.rtmr2;
   const gotRtmr3 = bytesToLowerHex(appraisal.rtmr3);
-  const matching = params.chain.nodeImages.filter(
-    (image) => image.mrtd === gotMrtd && image.rtmr1 === gotRtmr1 && image.rtmr2 === gotRtmr2,
-  );
-  if (matching.length === 0) {
+  if (gotMrtd !== expectedNode.mrtd || gotRtmr1 !== expectedNode.rtmr1 || gotRtmr2 !== expectedNode.rtmr2) {
     fail(
       "node_image_mismatch",
-      `attest-lb node TDX measurements match none of the ${params.chain.nodeImages.length} chain-pinned node images`,
+      `attest-lb node TDX measurements do not match chain-pinned node image "${expectedNode.name}"`,
     );
   }
 
-  // Require every replayed policy to be pinned on the chain, and enforce strict v1 policy currency: the last replayed
-  // policy must equal the active allowlist at log head.
+  // Replay measured_policies onto node launch seed, require every replayed policy to be pinned on the chain,
+  // and enforce strict v1 policy currency: the last replayed policy must equal the active allowlist at log head.
   const measuredPolicies = validateMeasuredPolicies(get(top, "measured_policies"));
-  let running: NodeImagePin | null = null;
-  let replayed: string[] | null = null;
-  for (const image of matching) {
-    replayed = replayMeasuredPolicies(image.rtmr3SeedHex, measuredPolicies, gotRtmr3);
-    if (replayed !== null) {
-      running = image;
-      break;
-    }
-  }
+  const replayed = replayMeasuredPolicies(expectedNode.rtmr3SeedHex, measuredPolicies, gotRtmr3);
   if (replayed === null) {
     fail("rtmr3_mismatch", "measured_policies did not replay to quote RTMR[3] from node launch seed");
   }
@@ -400,14 +387,6 @@ export async function verifyAttestLb(params: {
     frontDoorWorkload: stamp.name,
     allowlistVersion: stamp.allowlistVersion,
     nodeImageMeasurements: { mrtd: gotMrtd, rtmr1: gotRtmr1, rtmr2: gotRtmr2, rtmr3: gotRtmr3 },
-    nodeImages: params.chain.nodeImages.map((image) => ({
-      name: image.name,
-      mrtd: image.mrtd,
-      rtmr1: image.rtmr1,
-      rtmr2: image.rtmr2,
-      release: knownNodeImageRelease(image),
-      frontDoor: image === running,
-    })),
     frontDoorTcbStatus,
     measuredPoliciesCount: replayed.length,
     replayedPolicies: replayed,

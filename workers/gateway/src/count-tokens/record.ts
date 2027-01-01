@@ -8,8 +8,6 @@ import { isLocationHint, type LocationHint } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, shapeOf, type ClassifyContext } from "@gray/errors";
 import { type JsonObject, toJsonString } from "@gray/json";
-import { canonicalRouteAttemptCode } from "@gray/lane-wire";
-import type { AttemptDecliner } from "@gray/request-index";
 import { workspaceHome } from "../account.ts";
 import { bodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
@@ -21,7 +19,7 @@ import { verifiableAtLaneError, type PreferenceSource } from "../preference.ts";
 import type { Route } from "../routes.ts";
 import type { AdmissionStage, RequestRecord } from "../sinks.ts";
 import type { GatewaySnapshot, KeyRecord } from "../snapshot.ts";
-import { countAttemptCode, countTokensAtShard, hostOf, encoder } from "./pure.ts";
+import { countTokensAtShard, hostOf, encoder } from "./pure.ts";
 import type { CountRunCore, AttemptResult } from "./state.ts";
 
 export function renderSuccess(run: CountRunCore, counts: JsonObject): Response {
@@ -102,29 +100,10 @@ export function skipRoute(run: CountRunCore, route: Route, reason: string): void
   run.skippedRoutes.push({ endpointId: route.record.endpointId, reason });
 }
 
-/** What an attempt's row says beside its outcome (sinks.ts `routeAttempts`). */
-export interface CountAttemptFacts {
-  /** The route has no token count: the row does not list the attempt. */
-  readonly rejected?: boolean;
-  /** The code where the status alone does not say it: a hop's own (`undefined`: `countAttemptCode`; null: none). */
-  readonly hopCode?: string | null;
-  /** The relay container's own error status (`relay_error_status`). */
-  readonly relayStatus?: number | null;
-  /** The form of the container's decline (`relay_declined`). */
-  readonly declineStatus?: number | null;
-  /** Who turned a declined count away (`countDecliner`). */
-  readonly declinedBy?: AttemptDecliner;
-}
-
-export function pushAttempt(run: CountRunCore, route: Route, startedAt: number, status: number | null, outcome: string, code: string | null, facts: CountAttemptFacts = {}): void {
+export function pushAttempt(run: CountRunCore, route: Route, startedAt: number, status: number | null, outcome: string, code: string | null, rejected = false): void {
   const now = run.deps.clock();
-  const routeAttemptCode = facts.rejected === true || outcome === "success" ? undefined : facts.hopCode === undefined ? countAttemptCode(status, outcome) : canonicalRouteAttemptCode(facts.hopCode);
   run.attempts.push({
-    ...(facts.rejected === true ? { rejected: true } : {}),
-    ...(routeAttemptCode === undefined ? {} : { routeAttemptCode }),
-    ...(typeof facts.relayStatus === "number" ? { routeAttemptRelayStatus: facts.relayStatus } : {}),
-    ...(typeof facts.declineStatus === "number" ? { routeAttemptDeclineStatus: facts.declineStatus } : {}),
-    ...(facts.declinedBy === undefined ? {} : { routeAttemptDeclinedBy: facts.declinedBy }),
+    ...(rejected ? { rejected: true } : {}),
     endpointId: route.record.endpointId,
     operator: route.record.operator,
     startedAt,
@@ -201,8 +180,6 @@ export function buildRecord(run: CountRunCore, finishedAt: number): RequestRecor
     toolCalls: null,
     toolNames: null,
     reasoningTokens: null,
-    responseReasoning: null,
-    responseModel: null,
     isolateInFlight: run.isolateInFlight,
     heldBytes: 0,
     trustMode: run.deps.gate.mode,

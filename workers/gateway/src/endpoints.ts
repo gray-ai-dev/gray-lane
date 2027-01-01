@@ -448,8 +448,6 @@ export interface ReleaseFacts {
   readonly stream?: boolean;
   /** Total tokens (`input_tokens + output_tokens`) consumed by the attempt, for provider TPM saturation monitoring. */
   readonly tokens?: number;
-  /** Optional request body size in bytes for prompt-size-bucketed TTFT calibration. */
-  readonly requestBytes?: number;
 }
 
 /**

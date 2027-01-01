@@ -93,11 +93,8 @@ export function routeInheritsClaudeCodeOnly(
   );
 }
 
-/**
- * Where a stack route's effective `accepted_clients` policy originates (`"route"` override, `"settings"` inheritance, or
- * `null` unrestricted). `"accounts"`: the relay limits its accounts one by one, and none of the active ones takes more.
- */
-export type AcceptedClientsSource = "route" | "settings" | "accounts" | null;
+/** Where a stack route's effective `accepted_clients` policy originates (`"route"` override, `"settings"` inheritance, or `null` unrestricted). */
+export type AcceptedClientsSource = "route" | "settings" | null;
 
 /** Canonical effective accepted-client policy breakdown for a single relay stack route. */
 export interface EffectiveStackRouteAcceptedClients {

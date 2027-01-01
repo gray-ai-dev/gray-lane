@@ -75,8 +75,8 @@ export interface RemoteSnapshotSourceOptions extends BridgeClientOptions {
   readonly privatePools?: boolean;
 }
 
-/** What a read of the feed's changes asks for: adaptive metadata + estimates, estimates only, or the base records alone. */
-type FeedForm = "adaptive" | "quantiles" | "records";
+/** What a read of the feed's changes asks for: the records with their estimates' percentiles, or the records alone. */
+type FeedForm = "quantiles" | "records";
 
 /**
  * The form of the last whole feed a read of this isolate was answered (r26), null before one: the form its base was last
@@ -141,17 +141,12 @@ export class RemoteSnapshotSource extends BridgeClient implements SnapshotSource
       return answer;
     };
     try {
-      return await read("adaptive", { ...inForm("adaptive"), ranking_est: "quantiles", ranking_adaptive: "1" });
+      return await read("quantiles", { ...inForm("quantiles"), ranking_est: "quantiles" });
     } catch (error) {
-      // A bridge of an earlier release (a rollback) refuses `ranking_adaptive=1` with a 400: retry once for r26
-      // estimates (`ranking_est=quantiles`), and if that is also refused by a pre-r26 bridge, retry for base records.
+      // A bridge of an earlier release (a rollback) refuses `ranking_est=quantiles` with a 400: the same read once more,
+      // signed afresh, for the records alone, which every bridge since r17 answers. Routing then reads no estimate.
       if (!(error instanceof BridgeCallError) || error.status !== 400) throw error;
-      try {
-        return await read("quantiles", { ...inForm("quantiles"), ranking_est: "quantiles" });
-      } catch (inner) {
-        if (!(inner instanceof BridgeCallError) || inner.status !== 400) throw inner;
-        return await read("records", inForm("records"));
-      }
+      return await read("records", inForm("records"));
     }
   }
 

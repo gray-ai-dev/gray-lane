@@ -12,13 +12,11 @@
 export const PACKAGE = "@gray/snapshot";
 
 export * from "./accepted-clients.ts";
-export * from "./account-clients.ts";
 export * from "./age.ts";
 export * from "./availability.ts";
 export * from "./cache.ts";
 export * from "./capabilities.ts";
 export * from "./control.ts";
-export * from "./count-paths.ts";
 export * from "./declining.ts";
 export * from "./endpoint-route.ts";
 export * from "./evidence.ts";
@@ -28,7 +26,6 @@ export * from "./sampling.ts";
 export * from "./gateway.ts";
 export * from "./image-gate.ts";
 export * from "./keys.ts";
-export * from "./limit-buckets.ts";
 export * from "./offer-facts.ts";
 export * from "./offers.ts";
 export * from "./rate-overlay.ts";

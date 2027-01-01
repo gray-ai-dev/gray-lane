@@ -19,8 +19,7 @@ import {
   type VideoPricingContext,
 } from "@gray/media";
 import { tokenSides, usageCostParts as counterCostParts, type BilledTokens, type HostedToolName, type ServiceTierName } from "@gray/protocol";
-import { isPriorityRouteTier } from "@gray/routing";
-import { activeGatewayTimeWindowIndex, MAX_INPUT_IMAGES_FREE, routeTierOf } from "@gray/snapshot";
+import { activeGatewayTimeWindowIndex } from "@gray/snapshot";
 import { hasVideoV25MediaTerms, isVideoOfferRoutable, type SupplierQuote } from "./snapshot.ts";
 export { hasVideoV25MediaTerms, isVideoOfferRoutable };
 
@@ -261,40 +260,6 @@ export function pricesModalities(media: MediaRates): boolean {
 }
 
 /**
- * How a route satisfies a requested `service_tier` / `speed`:
- * - `"native_tier"`: the route's approved quote carries a native `serviceTiers[requestedTier]` rate table with no
- *   `timeWindows` (forward `service_tier` / `speed` upstream and bill `serviceTiers[requestedTier]` if confirmed).
- * - `"dedicated_tier"`: the caller requested `service_tier: "priority"`, the route is a direct/endpoint route (never
- *   `lane_relay`, whose peer hop does not strip `/service_tier` under `gray-lane-rewrites-v4`), and its offer tier is
- *   `"fast"` or `"priority"`. Billed once at the route's own base approved offer quote and `service_tier` is stripped
- *   before forwarding upstream.
- * - `"none"`: the route does not satisfy `requestedTier`.
- */
-export type PriorityRouteKind = "native_tier" | "dedicated_tier" | "none";
-
-export function priorityRouteKind(
-  route: { readonly auth?: string; readonly tier?: string | null; readonly tag?: { readonly tier: string | null } | null; readonly quote: SupplierQuote },
-  requestedTier: ServiceTierName | null,
-): PriorityRouteKind {
-  if (requestedTier === null) return "none";
-  if (effectiveSupplierQuote(route.quote, requestedTier, false, 0) !== undefined) return "native_tier";
-  if (requestedTier === "priority" && route.auth !== "lane_relay" && isPriorityRouteTier(routeTierOf(route))) return "dedicated_tier";
-  return "none";
-}
-
-/**
- * The service-tier key passed into quote/hold rate lookup (`effectiveSupplierQuote`, `quoteLongContextThreshold`,
- * `routingGenerationPriceOf`, `holdGenerationPriceOf`): `null` for a `"dedicated_tier"` route so its base approved
- * offer quote is billed once without a second tier lookup, else `requestedTier`.
- */
-export function quoteServiceTierFor(
-  route: { readonly auth?: string; readonly tier?: string | null; readonly tag?: { readonly tier: string | null } | null; readonly quote: SupplierQuote },
-  requestedTier: ServiceTierName | null,
-): ServiceTierName | null {
-  return priorityRouteKind(route, requestedTier) === "dedicated_tier" ? null : requestedTier;
-}
-
-/**
  * Resolves the effective supplier token quote in canonical order:
  * `timeWindow(pricedAtMs) -> serviceTier -> longContext`.
  * Under Option A (2026-12-18), `timeWindows` and `serviceTier !== null` are mutually exclusive
@@ -508,11 +473,9 @@ export function inputMediaPricesOf(
 export function unmeasuredPricedClip(quote: SupplierQuote, unmeasured: readonly UnmeasuredInputClip[] | undefined): UnmeasuredInputClip | null {
   if (unmeasured === undefined || unmeasured.length === 0) return null;
   const declared = quote.media.inputUnitPrices;
-  const byResolution = quote.media.inputVideoSecondPrices !== undefined;
-  if (declared === undefined && !byResolution) return null;
+  if (declared === undefined) return null;
   for (const clip of unmeasured) {
-    if (clip.kind === "video" && byResolution) return clip;
-    if (declared?.[clip.kind === "video" ? "input_video_seconds" : "input_audio_seconds"] !== undefined) return clip;
+    if (declared[clip.kind === "video" ? "input_video_seconds" : "input_audio_seconds"] !== undefined) return clip;
   }
   return null;
 }
@@ -533,118 +496,6 @@ export function videoInputMediaHoldBounds(bounds: VideoInputMediaBounds, prices:
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** What one request's reference media costs under one offer: its prices, and the counts charged. */
-export interface InputMediaTerms {
-  readonly supplier: InputMediaPrices;
-  readonly customer: InputMediaPrices;
-  /** What is held, and at most what is charged: free images are taken off here and nowhere else. */
-  readonly counts: InputMediaCounts | undefined;
-  /** The images sent, stated only where the offer takes some free; the job then settles the images held (lane/video-jobs.ts). */
-  readonly imagesUploaded?: number;
-}
-
-/**
- * `quote`'s terms for the reference media of one request: the one place they are worked out, for the hold and for the
- * evidence the job settles with. Null when the offer prices none, undefined for a price that is invalid. `unpriced` when
- * the offer prices reference video by resolution and has no price for this one: never another resolution's.
- */
-export function inputMediaTermsOf(
-  quote: SupplierQuote,
-  feeBps: number,
-  request: Pick<VideoPricingContext, "inputMedia" | "explicitResolution" | "inferredResolution">,
-): InputMediaTerms | { readonly unpriced: string } | null | undefined {
-  const { inputVideoSecondPrices: table, inputImagesFree: free } = quote.media;
-  let priced = quote;
-  if (table !== undefined && request.inputMedia.inputVideos > 0) {
-    const resolution = request.explicitResolution ?? request.inferredResolution;
-    const rate = resolution === null ? quote.media.inputUnitPrices?.input_video_seconds : Object.hasOwn(table, resolution) ? table[resolution as keyof typeof table] : undefined;
-    if (rate === undefined) return { unpriced: resolution ?? "no resolution" };
-    priced = { ...quote, media: { ...quote.media, inputUnitPrices: { ...quote.media.inputUnitPrices, input_video_seconds: rate } } };
-  }
-  const prices = inputMediaPricesOf(priced, feeBps);
-  if (prices === undefined || prices === null) return prices;
-  const uploaded = request.inputMedia.inputImages;
-  if (free === undefined) return { ...prices, counts: videoInputMediaHoldBounds(request.inputMedia, prices.customer) };
-  return { ...prices, counts: videoInputMediaHoldBounds({ ...request.inputMedia, inputImages: Math.max(0, uploaded - free) }, prices.customer), ...(uploaded > 0 ? { imagesUploaded: uploaded } : {}) };
-}
-
-/**
- * `quote`'s per-input-image surcharge terms for one `open_ai_image_edits` request: the one place they are worked out,
- * for route intake, credit hold sizing, failover bound checks, and settlement evidence.
- * - Returns `null` when the offer sets no `input_unit_prices` (and no `input_images_free`).
- * - Returns `undefined` on any invalid or forbidden state (non-image keys `input_video_seconds`/`input_audio_seconds`,
- *   `input_images_free` without `input_unit_prices.input_images`, `input_unit_prices` on a token-billed offer without
- *   `unit_prices`, or invalid/overflowing price or free count).
- */
-export function imageEditInputMediaTermsOf(
-  quote: SupplierQuote,
-  feeBps: number,
-  inputImages: number,
-): InputMediaTerms | null | undefined {
-  if (!Number.isSafeInteger(inputImages) || inputImages < 0) return undefined;
-  if (quote.media.inputVideoSecondPrices !== undefined) return undefined;
-  const rawMap = quote.media.inputUnitPrices;
-  const free = quote.media.inputImagesFree;
-  if (rawMap === undefined) {
-    return free !== undefined ? undefined : null;
-  }
-  if (rawMap.input_video_seconds != null || rawMap.input_audio_seconds != null) {
-    return undefined;
-  }
-  if (rawMap.input_images == null) {
-    return free !== undefined ? undefined : null;
-  }
-  if (!Object.hasOwn(quote.media.unitPrices, "*")) {
-    return undefined;
-  }
-  if (free !== undefined && (!Number.isSafeInteger(free) || free < 1 || free > MAX_INPUT_IMAGES_FREE)) {
-    return undefined;
-  }
-  const prices = inputMediaPricesOf(quote, feeBps);
-  if (prices === undefined || prices === null) return prices;
-  const billable = free === undefined ? inputImages : Math.max(0, inputImages - free);
-  const counts: InputMediaCounts | undefined = billable > 0 ? { input_images: BigInt(billable) } : undefined;
-  return {
-    ...prices,
-    counts,
-    ...(free !== undefined && inputImages > 0 ? { imagesUploaded: inputImages } : {}),
-  };
-}
-
-/**
- * Single-candidate composite hold (`outputHold + inputMediaHold`) checked against `ceiling`.
- * Shared by `videoReservationOf`, `imageEditReservationOf`, and failover bound checks so hold sizing and
- * failover enforce the exact same integer arithmetic.
- */
-export function candidateOutputAndInputHold(
-  bound: Bound,
-  candidate: {
-    readonly rate: CustomerRate;
-    readonly cacheTtlAsRequested: boolean;
-  },
-  terms: InputMediaTerms | { readonly unpriced: string } | null | undefined,
-  ceiling: bigint,
-): { readonly ok: true; readonly total: bigint } | { readonly ok: false; readonly reason: "quote_unavailable" | "cost_ceiling" } {
-  if (terms === undefined || (terms !== null && "unpriced" in terms)) return { ok: false, reason: "quote_unavailable" };
-  const cBound = includeRate(rateBound(UNDECODED), candidate.rate, candidate.cacheTtlAsRequested);
-  let inputHold = 0n;
-  if (terms !== null) {
-    const imCharge = inputMediaChargeOf(terms.counts, terms.customer);
-    if (imCharge === undefined) return { ok: false, reason: "cost_ceiling" };
-    inputHold = imCharge;
-  }
-  let outputHold: bigint;
-  try {
-    const allZeroOutput = cBound.input === 0n && cBound.output === 0n && cBound.unit === 0n;
-    outputHold = allZeroOutput && inputHold > 0n ? 0n : reservation(bound, { input: cBound.input, output: cBound.output, unit: cBound.unit }, ceiling);
-  } catch {
-    return { ok: false, reason: "cost_ceiling" };
-  }
-  const total = outputHold + inputHold;
-  if (total > ceiling) return { ok: false, reason: "cost_ceiling" };
-  return { ok: true, total: total > 1n ? total : 1n };
-}
-
 /**
  * Per-candidate worst-case total reservation for a video request (`max(candidateOutputHold + candidateInputMediaHold)`
  * across passing candidates), avoiding over-holding from combining one candidate's output rate with a different
@@ -652,7 +503,7 @@ export function candidateOutputAndInputHold(
  */
 export function videoReservationOf(
   bound: Bound,
-  request: Pick<VideoPricingContext, "inputMedia" | "explicitResolution" | "inferredResolution">,
+  inputMedia: VideoInputMediaBounds,
   candidates: readonly {
     readonly quote: SupplierQuote;
     readonly rate: CustomerRate;
@@ -663,35 +514,25 @@ export function videoReservationOf(
 ): { readonly ok: true; readonly reserved: bigint } | { readonly ok: false; readonly reason: "quote_unavailable" | "cost_ceiling" } {
   let maxTotal = 0n;
   for (const c of candidates) {
-    const terms = inputMediaTermsOf(c.quote, platformFeeBps, request);
-    const calc = candidateOutputAndInputHold(bound, c, terms, ceiling);
-    if (!calc.ok) return calc;
-    if (calc.total > maxTotal) maxTotal = calc.total;
-  }
-  return { ok: true, reserved: maxTotal };
-}
-
-/**
- * Per-candidate worst-case total reservation for an `open_ai_image_edits` request
- * (`max(candidateOutputHold + candidateInputImageHold)` across passing candidates).
- */
-export function imageEditReservationOf(
-  bound: Bound,
-  inputImages: number,
-  candidates: readonly {
-    readonly quote: SupplierQuote;
-    readonly rate: CustomerRate;
-    readonly cacheTtlAsRequested: boolean;
-  }[],
-  platformFeeBps: number,
-  ceiling: bigint,
-): { readonly ok: true; readonly reserved: bigint } | { readonly ok: false; readonly reason: "quote_unavailable" | "cost_ceiling" } {
-  let maxTotal = 0n;
-  for (const c of candidates) {
-    const terms = imageEditInputMediaTermsOf(c.quote, platformFeeBps, inputImages);
-    const calc = candidateOutputAndInputHold(bound, c, terms, ceiling);
-    if (!calc.ok) return calc;
-    if (calc.total > maxTotal) maxTotal = calc.total;
+    const cBound = includeRate(rateBound(UNDECODED), c.rate, c.cacheTtlAsRequested);
+    let outputHold: bigint;
+    try {
+      outputHold = reservation(bound, { input: cBound.input, output: cBound.output, unit: cBound.unit }, ceiling);
+    } catch {
+      return { ok: false, reason: "cost_ceiling" };
+    }
+    const imPrices = inputMediaPricesOf(c.quote, platformFeeBps);
+    if (imPrices === undefined) return { ok: false, reason: "quote_unavailable" };
+    let inputHold = 0n;
+    if (imPrices !== null) {
+      const imBounds = videoInputMediaHoldBounds(inputMedia, imPrices.customer);
+      const imCharge = inputMediaChargeOf(imBounds, imPrices.customer);
+      if (imCharge === undefined) return { ok: false, reason: "cost_ceiling" };
+      inputHold = imCharge;
+    }
+    const total = outputHold + inputHold;
+    if (total > ceiling) return { ok: false, reason: "cost_ceiling" };
+    if (total > maxTotal) maxTotal = total;
   }
   return { ok: true, reserved: maxTotal };
 }

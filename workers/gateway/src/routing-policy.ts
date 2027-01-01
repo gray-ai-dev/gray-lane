@@ -20,6 +20,5 @@ export function gatewayRoutingOf(routing: SnapshotRouting, snapshotVersion: numb
     policy,
     referencePrices: new Map(routing.referencePrices.map((p) => [p.model, p])),
     ...(routing.officialPrices === undefined ? {} : { officialPrices: new Map(routing.officialPrices.map((p) => [p.model, p])) }),
-    ...(routing.observedWorkloads === undefined ? {} : { observedWorkloads: new Map(routing.observedWorkloads.map((w) => [w.model, w])) }),
   };
 }

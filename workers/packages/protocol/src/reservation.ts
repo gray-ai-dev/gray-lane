@@ -13,7 +13,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { type Json, asStr, get, isArray, isObject, sortedKeys } from "@gray/json";
 import { type Protocol, isGeneration } from "./types.ts";
-import { type Counting, NO_COUNTING, geminiImages, geminiImagesName, imageBoundFamily, isUnboundedTopLevelMember, satAdd, scan } from "./images.ts";
+import { type Counting, NO_COUNTING, geminiImages, geminiImagesName, imageBoundFamily, satAdd, scan } from "./images.ts";
 import { anthropicCache, hashSetting, promptBlocks, settingLen, u64le, unitFields } from "./prompt.ts";
 
 /**
@@ -38,51 +38,6 @@ export class Unbounded extends Error {
   constructor() {
     super("the request refers to input its body does not carry");
   }
-}
-
-/** Top-level non-unit settings holding opaque tags, legacy tool schemas, or output schemas rather than input media. */
-function isOpaqueTopLevelSetting(protocol: Protocol, key: string): boolean {
-  if (
-    key === "metadata" ||
-    key === "client_metadata" ||
-    key === "response_format" ||
-    key === "functions" ||
-    key === "guided_json" ||
-    key === "json_schema"
-  ) {
-    return true;
-  }
-  if (protocol === "open_ai_responses" && key === "text") return true;
-  if (protocol === "anthropic_messages" && (key === "output_format" || key === "output_config")) return true;
-  if (protocol === "gemini" && key === "labels") return true;
-  return false;
-}
-
-/** Whether a top-level non-unit setting carries an external file/media reference. */
-function topLevelSettingUnbounded(protocol: Protocol, key: string, value: Json): boolean {
-  if (isOpaqueTopLevelSetting(protocol, key)) return false;
-  if (key === "extra_body" && isObject(value)) {
-    for (const innerKey of sortedKeys(value)) {
-      if (isOpaqueTopLevelSetting(protocol, innerKey)) continue;
-      if (isUnboundedTopLevelMember(innerKey, value[innerKey] as Json)) return true;
-    }
-    return false;
-  }
-  if (protocol === "gemini" && (key === "generationConfig" || key === "generation_config") && isObject(value)) {
-    for (const innerKey of sortedKeys(value)) {
-      if (
-        innerKey === "responseSchema" ||
-        innerKey === "response_schema" ||
-        innerKey === "responseJsonSchema" ||
-        innerKey === "response_json_schema"
-      ) {
-        continue;
-      }
-      if (isUnboundedTopLevelMember(innerKey, value[innerKey] as Json)) return true;
-    }
-    return false;
-  }
-  return isUnboundedTopLevelMember(key, value);
 }
 
 /** `output_limit_field`: the request's output limit, which bills no input. */
@@ -144,18 +99,10 @@ export function requestCompacts(protocol: Protocol, body: Json): boolean {
   );
 }
 
-interface PromptHashes {
-  /** Entry `k` hashes the first `k + 1` units. */
-  readonly prefixes: Uint8Array[];
-  readonly shape: Uint8Array;
-}
-
 /** A request body's prompt, unit by unit in prompt order: what each unit can cost at most. */
 export class PromptUnits {
-  /** How many units the prompt has. */
-  readonly length: number;
-  /** Null for units that were only measured (`measure`). */
-  private readonly hashes: PromptHashes | null;
+  /** Entry `k` hashes the first `k + 1` units. */
+  private readonly prefixHashes: Uint8Array[];
   /** Entry `k`: the most tokens the units from `k` on can cost; the last entry is 0. */
   private readonly suffix: bigint[];
   /** The units from this one on all have a bound. */
@@ -167,13 +114,12 @@ export class PromptUnits {
   private readonly cacheReads: boolean[] | undefined;
   /** Bytes of the top-level fields that are not units. */
   private readonly rest: bigint;
+  private readonly shapeHash: Uint8Array;
   private readonly images: boolean;
-  private readonly linked: boolean;
   private readonly compaction: boolean;
 
   private constructor(fields: {
-    length: number;
-    hashes: PromptHashes | null;
+    prefixHashes: Uint8Array[];
     suffix: bigint[];
     boundedFrom: number;
     expectedSuffix: bigint[];
@@ -181,12 +127,11 @@ export class PromptUnits {
     geminiImageTokens: readonly ["gemini_3" | "gemini_2", bigint] | undefined;
     cacheReads: boolean[] | undefined;
     rest: bigint;
+    shapeHash: Uint8Array;
     images: boolean;
-    linked: boolean;
     compaction: boolean;
   }) {
-    this.length = fields.length;
-    this.hashes = fields.hashes;
+    this.prefixHashes = fields.prefixHashes;
     this.suffix = fields.suffix;
     this.boundedFrom = fields.boundedFrom;
     this.expectedSuffix = fields.expectedSuffix;
@@ -194,8 +139,8 @@ export class PromptUnits {
     this.geminiImageTokens = fields.geminiImageTokens;
     this.cacheReads = fields.cacheReads;
     this.rest = fields.rest;
+    this.shapeHash = fields.shapeHash;
     this.images = fields.images;
-    this.linked = fields.linked;
     this.compaction = fields.compaction;
   }
 
@@ -210,18 +155,6 @@ export class PromptUnits {
    * does not carry.
    */
   static ofModel(protocol: Protocol, body: Json, model: string | undefined): PromptUnits {
-    return PromptUnits.read(protocol, body, model, true);
-  }
-
-  /**
-   * As `ofModel`, without the hashes: `prefixes` and `shape` are null. Hashing takes most of the time a long prompt's
-   * units take, and only a prompt compared with earlier ones needs it.
-   */
-  static measure(protocol: Protocol, body: Json, model: string | undefined): PromptUnits {
-    return PromptUnits.read(protocol, body, model, false);
-  }
-
-  private static read(protocol: Protocol, body: Json, model: string | undefined, hashed: boolean): PromptUnits {
     if (!isObject(body) || !isGeneration(protocol)) throw new Unbounded();
     if (refersElsewhere(protocol, body)) throw new Unbounded();
     const named = asStr(get(body, "model"));
@@ -229,7 +162,7 @@ export class PromptUnits {
       family: imageBoundFamily(protocol, named),
       gemini: geminiImages(protocol, named ?? model, body),
     };
-    const hasher = hashed ? sha256.create() : null;
+    const hasher = sha256.create();
     const prefixHashes: Uint8Array[] = [];
     const bounds: bigint[] = [];
     const expected: bigint[] = [];
@@ -237,7 +170,6 @@ export class PromptUnits {
     let expectedBoundedFrom = 0;
     let geminiTokens: bigint | undefined = 0n;
     let images = false;
-    let linked = false;
     // Anthropic tools by name, with what each costs: a `tool_reference` block expands into its
     // tool's whole definition (platform.claude.com, tool-search-tool, read 2026-10-15), billed
     // nowhere else; a name no tool has costs every tool's bound.
@@ -246,16 +178,10 @@ export class PromptUnits {
     const cacheReads =
       protocol === "anthropic_messages" ? (anthropicCache(blocks, body)?.reads ?? []) : undefined;
     blocks.forEach((block, index) => {
-      let len: number;
-      if (hasher === null) {
-        len = block.length();
-      } else {
-        const unit = block.digest();
-        len = unit.len;
-        hasher.update(u64le(len));
-        hasher.update(unit.sha256);
-        prefixHashes.push(hasher.clone().digest());
-      }
+      const unit = block.digest();
+      hasher.update(u64le(unit.len));
+      hasher.update(unit.sha256);
+      prefixHashes.push(hasher.clone().digest());
       // A tool definition holds no media; a `file_id` in its examples is data.
       const found = block.place === "tools" ? scan(null, NO_COUNTING) : block.media(counting);
       if (found.unbounded) boundedFrom = index + 1;
@@ -263,8 +189,7 @@ export class PromptUnits {
       if (found.geminiUncounted) geminiTokens = undefined;
       if (geminiTokens !== undefined) geminiTokens = satAdd(geminiTokens, found.expectedTokens);
       images ||= found.image;
-      linked ||= found.linked;
-      let bound = satAdd(satSub(BigInt(len), found.replaced), found.tokens);
+      let bound = satAdd(satSub(BigInt(unit.len), found.replaced), found.tokens);
       let expect = satAdd(satSub(bound, found.expectedReplaced), found.expectedTokens);
       if (protocol === "anthropic_messages") {
         if (block.place === "tools") {
@@ -293,15 +218,15 @@ export class PromptUnits {
     // The other top-level fields each count towards the body's bound, and all but the output limit
     // and the stream settings, which bill nothing, make the request's shape.
     const units = unitFields(protocol);
-    const shape = hashed ? sha256.create() : null;
+    const shape = sha256.create();
     let rest = 0n;
     for (const key of sortedKeys(body)) {
       if (units.includes(key)) continue;
       const value = body[key] as Json;
-      // A setting that refers to a file or remote media carries input no earlier turn's bill stands for.
-      if (topLevelSettingUnbounded(protocol, key, value)) throw new Unbounded();
+      // A setting that refers to a file carries input no earlier turn's bill stands for.
+      if (scan(value, NO_COUNTING).unbounded) throw new Unbounded();
       rest = satAdd(rest, BigInt(settingLen(key, value)));
-      if (shape === null || outputLimitField(protocol, key) || key === "stream" || key === "stream_options") continue;
+      if (outputLimitField(protocol, key) || key === "stream" || key === "stream_options") continue;
       // Gemini's output limit sits in its generation settings.
       const limit =
         protocol === "gemini" && (key === "generationConfig" || key === "generation_config")
@@ -309,11 +234,10 @@ export class PromptUnits {
           : [];
       hashSetting(shape, key, value, limit);
     }
-    shape?.update(new Uint8Array([images ? 1 : 0]));
+    shape.update(new Uint8Array([images ? 1 : 0]));
     const compaction = requestCompacts(protocol, body);
     return new PromptUnits({
-      length: blocks.length,
-      hashes: shape === null ? null : { prefixes: prefixHashes, shape: shape.digest() },
+      prefixHashes,
       suffix,
       boundedFrom,
       expectedSuffix,
@@ -322,15 +246,20 @@ export class PromptUnits {
         counting.gemini !== undefined && geminiTokens !== undefined ? [geminiImagesName(counting.gemini), geminiTokens] : undefined,
       cacheReads,
       rest,
+      shapeHash: shape.digest(),
       images,
-      linked,
       compaction,
     });
   }
 
-  /** The hash of each prefix of the prompt: entry `k` covers the first `k + 1` units. Null when it was only measured. */
-  prefixes(): readonly Uint8Array[] | null {
-    return this.hashes?.prefixes ?? null;
+  /** How many units the prompt has. */
+  get length(): number {
+    return this.prefixHashes.length;
+  }
+
+  /** The hash of each prefix of the prompt: entry `k` covers the first `k + 1` units. */
+  prefixes(): readonly Uint8Array[] {
+    return this.prefixHashes;
   }
 
   /**
@@ -383,14 +312,9 @@ export class PromptUnits {
     return this.compaction;
   }
 
-  /** The hash of everything in the request but its units, its output limit and stream settings. Null when it was only measured. */
-  shape(): Uint8Array | null {
-    return this.hashes?.shape ?? null;
-  }
-
-  /** An image is named by a URL, so an equal prompt may cost more another time. */
-  hasLinkedImages(): boolean {
-    return this.linked;
+  /** The hash of everything in the request but its units, its output limit and stream settings. */
+  shape(): Uint8Array {
+    return this.shapeHash;
   }
 
   hasImages(): boolean {

@@ -90,10 +90,9 @@ type stackOps struct {
 	// hold is the last push's `hold` (P7, docs/design/relay-no-always-on-host.md 13.4): this VM is not its relay's
 	// serving instance during a rollout, so egress runs no refresh and no sign-in and keeps the tokens it holds.
 	hold bool
-	// wg counts the operations in flight, for the tests alone (wait).
-	wg sync.WaitGroup
-	// stopping is set once loop's context ends: a retest still waiting for a test slot gives up at its
-	// next look (stack_retest.go takeTestSlot) rather than call the vendor while egress ends.
+	wg   sync.WaitGroup
+	// stopping is set once loop's context ends, before it waits on wg: a retest still waiting for a test slot gives
+	// up at its next look (stack_retest.go takeTestSlot) rather than holding shutdown for up to stackRetestSlotWait.
 	stopping atomic.Bool
 	// loginSlots bounds the sign-in calls in flight (stack_login.go).
 	loginSlots loginSlots
@@ -116,8 +115,6 @@ type stackOps struct {
 	retests map[string]retestMark
 	// forcedRefresh records the last confirmed-401 refresh nudge per account (stack_auth_state.go): at most once per stackRetestFloor.
 	forcedRefresh map[string]forcedRefreshMark
-	// left holds the accounts a push left out while their renewal had not ended (stack_left.go).
-	left map[string]leftAccount
 	// renewals is what the vendor made of each account's renewals (stack_renewals.go).
 	renewals map[string]renewalRecord
 }
@@ -201,8 +198,7 @@ func randomJitter(max time.Duration) time.Duration {
 	return time.Duration(n.Int64())
 }
 
-// loop ticks the schedule once a second until ctx ends. It does not wait for the operations in flight: nothing waits
-// for loop, and an answer that still comes may start another one (wg.Go), which must not meet a Wait.
+// loop ticks the schedule once a second until ctx ends; it waits for the operations in flight.
 func (o *stackOps) loop(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -210,6 +206,7 @@ func (o *stackOps) loop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			o.stopping.Store(true)
+			o.wg.Wait()
 			return
 		case <-ticker.C:
 			o.tick(ctx)
@@ -708,7 +705,6 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 	o.hold = hold
 	if o.leaseEnded(now) {
 		o.accounts = map[string]*opsAccount{}
-		o.left = nil
 		if h := o.opsHealth(); h != nil {
 			h.forgetTokens(nil)
 		}
@@ -720,7 +716,7 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 	next := make(map[string]*opsAccount, len(pushed))
 	adoptedRecords := false
 	for id, account := range pushed {
-		held := o.heldLocked(id)
+		held := o.accounts[id]
 		carried := false
 		if held != nil && held.vendor == account.vendor && held.credentialType == account.credentialType {
 			account.next, account.results, account.test = held.next, held.results, held.test
@@ -785,9 +781,8 @@ func (o *stackOps) put(body []byte, until time.Time, hasUntil bool) bool {
 	if h := o.opsHealth(); h != nil {
 		h.forgetTokens(next)
 	}
-	o.setAsideLocked(next, now)
 	maps.DeleteFunc(o.forcedRefresh, func(id string, _ forcedRefreshMark) bool { return next[id] == nil })
-	maps.DeleteFunc(o.renewals, func(id string, _ renewalRecord) bool { return next[id] == nil && o.left[id].account == nil })
+	maps.DeleteFunc(o.renewals, func(id string, _ renewalRecord) bool { return next[id] == nil })
 	o.accounts = next
 	o.persistFirst = wire.PersistFirst != nil && *wire.PersistFirst
 	if len(next) > 0 && o.srv != nil && o.srv.signIn != nil {
@@ -928,11 +923,6 @@ func (o *stackOps) tokens() map[string]any {
 		o.dropForLeaseLocked()
 	}
 	answers := []opsTokenAnswer{}
-	for _, left := range o.left {
-		if left.account.pending != nil {
-			answers = append(answers, pendingAnswer(left.account))
-		}
-	}
 	for _, account := range o.accounts {
 		if token := account.token; token != nil {
 			answer := opsTokenAnswer{AccountID: account.id, BasedOnVersion: strconv.FormatUint(token.basedOn, 10), Seq: token.seq,

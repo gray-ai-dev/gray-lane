@@ -551,8 +551,6 @@ export interface ReleaseInput {
   readonly stream?: boolean;
   /** Total tokens (`input_tokens + output_tokens`) consumed by the attempt, for provider TPM saturation monitoring. */
   readonly tokens?: number;
-  /** Optional request body size in bytes for prompt-size-bucketed TTFT calibration (`small` / `medium` / `large`). */
-  readonly requestBytes?: number;
 }
 
 /**
@@ -563,7 +561,7 @@ export interface ReleaseInput {
  * of the outcome itself (a 429, that it was dialed) is lost there.
  */
 export function healthNeutral(input: ReleaseInput): ReleaseInput {
-  const { measure: _measure, est: _est, refusal: _refusal, freeNoUsage: _freeNoUsage, requestBytes: _requestBytes, permit, ...rest } = input;
+  const { measure: _measure, est: _est, refusal: _refusal, freeNoUsage: _freeNoUsage, permit, ...rest } = input;
   const { healthExempt: _healthExempt, ...token } = permit;
   return { ...rest, permit: token, outcome: { kind: "not_counted", reason: "gray_error" } };
 }

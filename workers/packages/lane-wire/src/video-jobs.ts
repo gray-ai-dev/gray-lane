@@ -207,8 +207,6 @@ const createMembers = {
   seconds_requested: seconds.nullable().optional(),
   /** Conservative upper-bound input-media counts included in the hold when the offer prices `input_unit_prices`. */
   input_media_held: videoInputMediaCountsSchema.optional(),
-  /** The images the request carried, stated when the offer takes some free: `input_media_held` then counts the charged ones alone. */
-  input_images_uploaded: z.bigint().min(1n).max(9n).optional(),
   size: z.string().regex(VIDEO_SIZE_PATTERN, "a size is WIDTHxHEIGHT").nullable(),
   state: z.enum(VIDEO_JOB_STATES),
   failure: z.enum(VIDEO_JOB_FAILURES).nullable(),
@@ -238,45 +236,36 @@ export const videoJobCreateSchema = z
   .superRefine((job, ctx) => createProblems(job, (path, message) => ctx.addIssue({ code: "custom", path: [path], message })));
 export type VideoJobCreateDto = z.infer<typeof videoJobCreateSchema>;
 
-const jobRecord = z.object({
-  ...createMembers,
-  /** The record's version: 1 at the create, one more at every update. `video.update` names the version it decided on. */
-  version: z.bigint().min(1n).max(BigInt(Number.MAX_SAFE_INTEGER)),
-  /** Consecutive polls the provider answered "no such job", and since when (section 2.7, VIDEO_MISSING_POLLS). */
-  missing_polls: uintSchema,
-  missing_since_ms: uintSchema.nullable(),
-  polled_at_ms: uintSchema.nullable(),
-  billing: z.enum(VIDEO_JOB_BILLINGS),
-  billing_reason: z.enum(BILLING_REASONS).nullable(),
-  /** The seconds charged: fixed when billing moves to `settling`, at most the held seconds. */
-  seconds_billed: uintSchema.nullable(),
-  /** Optional billed input-media counts fixed when billing moves to `settling`, each at most `input_media_held`. */
-  input_media_billed: videoInputMediaCountsSchema.nullable().optional(),
-  /** What the account shard charged, in micro-USD: set when billing moves to `settled`. */
-  charged_microusd: uintSchema.nullable(),
-  updated_at_ms: uintSchema,
-  completed_at_ms: uintSchema.nullable(),
-  /** Which replica polls or settles the job, until when. Free once `until_ms` has passed. */
-  lease: leaseSchema.nullable(),
-});
-
-function recordProblems(job: z.infer<typeof jobRecord>, ctx: z.RefinementCtx): void {
-  const issue: Issue = (path, message) => ctx.addIssue({ code: "custom", path: [path], message });
-  createProblems(job, issue);
-  for (const problem of videoJobProblems(job)) issue(problem.path, problem.message);
-}
-
-/** One job's record, as the job object keeps it and the bridge answers it: strict, so nothing but its members is stored. */
-export const videoJobSchema = jobRecord.strict().superRefine(recordProblems);
+/** One job's record, as the job object keeps it and every op answers it. */
+export const videoJobSchema = z
+  .object({
+    ...createMembers,
+    /** The record's version: 1 at the create, one more at every update. `video.update` names the version it decided on. */
+    version: z.bigint().min(1n).max(BigInt(Number.MAX_SAFE_INTEGER)),
+    /** Consecutive polls the provider answered "no such job", and since when (section 2.7, VIDEO_MISSING_POLLS). */
+    missing_polls: uintSchema,
+    missing_since_ms: uintSchema.nullable(),
+    polled_at_ms: uintSchema.nullable(),
+    billing: z.enum(VIDEO_JOB_BILLINGS),
+    billing_reason: z.enum(BILLING_REASONS).nullable(),
+    /** The seconds charged: fixed when billing moves to `settling`, at most the held seconds. */
+    seconds_billed: uintSchema.nullable(),
+    /** Optional billed input-media counts fixed when billing moves to `settling`, each at most `input_media_held`. */
+    input_media_billed: videoInputMediaCountsSchema.nullable().optional(),
+    /** What the account shard charged, in micro-USD: set when billing moves to `settled`. */
+    charged_microusd: uintSchema.nullable(),
+    updated_at_ms: uintSchema,
+    completed_at_ms: uintSchema.nullable(),
+    /** Which replica polls or settles the job, until when. Free once `until_ms` has passed. */
+    lease: leaseSchema.nullable(),
+  })
+  .strict()
+  .superRefine((job, ctx) => {
+    const issue: Issue = (path, message) => ctx.addIssue({ code: "custom", path: [path], message });
+    createProblems(job, issue);
+    for (const problem of videoJobProblems(job)) issue(problem.path, problem.message);
+  });
 export type VideoJobDto = z.infer<typeof videoJobSchema>;
-
-/**
- * A record as an entry reads it from the bridge: a member this version does not know is left out, not refused, so an
- * entry that goes back to an older image still follows the jobs a newer one made and delivers their videos. A member
- * added to the record must therefore be one a reader may miss: optional, and never what alone keeps a charge right.
- * The counts of `input_media_held` and `input_media_billed`, the hold and the lease stay strict.
- */
-export const videoJobReadSchema = jobRecord.strip().superRefine(recordProblems);
 
 /** The members of a record `videoJobProblems` reads. */
 export interface VideoJobStanding {
@@ -359,26 +348,16 @@ export const videoUpdateRequestSchema = z
   .object({ id: jobId, version: z.bigint().min(1n).max(BigInt(Number.MAX_SAFE_INTEGER)), replica, lease: z.enum(VIDEO_LEASE_ACTIONS), change: videoJobChangeSchema, next_poll_at_ms: uintSchema.nullable() })
   .strict();
 export type VideoUpdateRequestDto = z.infer<typeof videoUpdateRequestSchema>;
-const updateCarriesRecord = (answer: { readonly outcome: string; readonly job: object | null }): boolean => (answer.job === null) === (answer.outcome === "unknown_job");
-const UPDATE_CARRIES_RECORD = { message: "every outcome but unknown_job carries the record", path: ["job"] };
 export const videoUpdateAnswerSchema = z
   .object({ outcome: z.enum(VIDEO_UPDATE_OUTCOMES), job: videoJobSchema.nullable() })
   .strict()
-  .refine(updateCarriesRecord, UPDATE_CARRIES_RECORD);
+  .refine((answer) => (answer.job === null) === (answer.outcome === "unknown_job"), { message: "every outcome but unknown_job carries the record", path: ["job"] });
 export type VideoUpdateAnswerDto = z.infer<typeof videoUpdateAnswerSchema>;
 
 export const videoDueRequestSchema = z.object({ replica, limit: z.bigint().min(1n).max(BigInt(VIDEO_DUE_MAX_JOBS)) }).strict();
 export type VideoDueRequestDto = z.infer<typeof videoDueRequestSchema>;
 export const videoDueAnswerSchema = z.object({ jobs: z.array(videoJobSchema).max(VIDEO_DUE_MAX_JOBS) }).strict();
 export type VideoDueAnswerDto = z.infer<typeof videoDueAnswerSchema>;
-
-/** The four answers as an entry reads them (`parseBridgeResponse`): each record by `videoJobReadSchema`, the rest strict. */
-export const VIDEO_ANSWER_READ_SCHEMAS = {
-  "video.put": z.object({ outcome: z.enum(VIDEO_PUT_OUTCOMES), job: videoJobReadSchema }).strict(),
-  "video.get": z.object({ job: videoJobReadSchema.nullable() }).strict(),
-  "video.update": z.object({ outcome: z.enum(VIDEO_UPDATE_OUTCOMES), job: videoJobReadSchema.nullable() }).strict().refine(updateCarriesRecord, UPDATE_CARRIES_RECORD),
-  "video.due": z.object({ jobs: z.array(videoJobReadSchema).max(VIDEO_DUE_MAX_JOBS) }).strict(),
-} as const;
 
 // ---------------------------------------------------------------------------------------------
 // Targets, and the entry's side of the documents (numbers, camelCase).
@@ -418,7 +397,6 @@ export interface LaneVideoJobCreate {
   readonly secondsHeld: number;
   readonly secondsRequested?: number | null;
   readonly inputMediaHeld?: LaneVideoInputMediaCounts;
-  readonly inputImagesUploaded?: number;
   readonly size: string | null;
   readonly state: VideoJobState;
   readonly failure: VideoJobFailure | null;
@@ -501,7 +479,6 @@ export function videoPutRequestDtoOf(job: LaneVideoJobCreate, nextPollAtMs: numb
       seconds_held: big(job.secondsHeld, "secondsHeld"),
       ...(job.secondsRequested !== undefined ? { seconds_requested: bigOrNull(job.secondsRequested, "secondsRequested") } : {}),
       ...(inputMediaHeld !== undefined ? { input_media_held: inputMediaHeld } : {}),
-      ...(job.inputImagesUploaded !== undefined ? { input_images_uploaded: big(job.inputImagesUploaded, "inputImagesUploaded") } : {}),
       size: job.size,
       state: job.state,
       failure: job.failure,
@@ -569,7 +546,6 @@ export function videoJobOf(dto: VideoJobDto): LaneVideoJob {
     secondsHeld: num(dto.seconds_held, "seconds_held"),
     ...(dto.seconds_requested !== undefined ? { secondsRequested: numOrNull(dto.seconds_requested, "seconds_requested") } : {}),
     ...(dto.input_media_held !== undefined ? { inputMediaHeld: inputMediaOf(dto.input_media_held) } : {}),
-    ...(dto.input_images_uploaded !== undefined ? { inputImagesUploaded: num(dto.input_images_uploaded, "input_images_uploaded") } : {}),
     size: dto.size,
     state: dto.state,
     failure: dto.failure,

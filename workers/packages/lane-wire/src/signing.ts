@@ -172,18 +172,6 @@ export function parseBridgeErrorFlagHeader(raw: string | null): boolean {
   return raw === "1";
 }
 
-/**
- * On every answer of `gray-lane-bridge`: how long the bridge had the call, and how long the call's own work took of that
- * (the object it asked, once the caller was checked), as `<ms>,<ms>`. An entry writes both on the line of a slow call.
- */
-export const LANE_BRIDGE_TOOK_HEADER = "x-gray-bridge-took";
-
-/** `LANE_BRIDGE_TOOK_HEADER`'s two durations; undefined when absent or not in that form. */
-export function parseBridgeTookHeader(raw: string | null): { readonly bridgeMs: number; readonly workMs: number } | undefined {
-  const read = raw === null ? null : /^([0-9]{1,7}),([0-9]{1,7})$/.exec(raw);
-  return read === null ? undefined : { bridgeMs: Number(read[1]), workMs: Number(read[2]) };
-}
-
 /** credit's `KEY_ID_RE`, and the bridge's: one capability's key id per list entry. */
 export const LANE_BRIDGE_KEY_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 /** A 16-byte nonce as lowercase hex. */

@@ -5,9 +5,8 @@
  *
  * Mirrored by crates/gray-gateway/src/utility_types.rs; the server is the reference.
  */
-import type { BufferedFigures, BufferedPoint } from "../../perf-metrics/src/buffered.ts";
-import type { DecodeTokensPerSecond } from "../../perf-metrics/src/facts.ts";
-import type { AdaptiveRankReason, AdaptiveRoutingPolicy, ObservedWorkloadTotals, TtftBasisSource, TtftSizeBucket, WorkloadSource } from "./adaptive.ts";
+import type { BufferedFigures, BufferedPoint } from "@gray/perf-metrics/buffered";
+import type { DecodeTokensPerSecond } from "@gray/perf-metrics/facts";
 import { STANDARD_WORKLOAD } from "./price-band.ts";
 
 /** The four presets of the routing parameter design (appendix A). */
@@ -62,14 +61,12 @@ export interface Workload {
   readonly avgInputTokens: number;
   readonly avgOutputTokens: number;
   readonly cacheHitRatio: number;
-  /** Optional fraction of input tokens billed at `cacheWrite` (`[0, 1 - cacheHitRatio]`); absent/0 for preset/legacy workloads. */
-  readonly cacheWriteRatio?: number;
 }
 
 /** A request's resolved parameters: request > preset > the policy's `standard` (`resolveRoutingParams`). */
 export interface RoutingParams {
   readonly preset: Preset;
-  /** The request stated a preset or at least one member. */
+  /** The request stated a preset or at least one member: tiered routes join the formula. */
   readonly explicit: boolean;
   /** log2(pay_for_2x), log2(pay_for_half). */
   readonly alpha: number;
@@ -175,8 +172,6 @@ export interface RoutingPolicy {
   readonly routePreference: Readonly<Record<string, RoutePreference>>;
   /** How far a preset's own availability floor widens within the band (`relaxedFloor` and `presetBandFloor`). */
   readonly relaxedFloor: RelaxedFloorRule;
-  /** Optional live-tunable Layer-2 load-adaptive calibration parameters (`adaptive.ts`); absent means `DEFAULT_ADAPTIVE_ROUTING` (all off). */
-  readonly adaptive?: AdaptiveRoutingPolicy;
 }
 
 /**
@@ -222,40 +217,6 @@ export const EXPLORE_MAX_PRICE_MULTIPLE = 1.25;
  * exploration refreshes, and its circuit already keeps an outage out.
  */
 export const CONGESTION_MIN_AVAILABILITY = 0.8;
-
-/** Route tiers admitted by `service_tier: "priority"` (handle-free dedicated priority routing). */
-export const PRIORITY_ROUTE_TIERS = ["fast", "priority"] as const;
-export type PriorityRouteTier = (typeof PRIORITY_ROUTE_TIERS)[number];
-
-/** Route tiers admitted by the `:nitro` model suffix (handle-free throughput-first routing). */
-export const NITRO_ROUTE_TIERS = ["fast", "priority", "turbo"] as const;
-export type NitroRouteTier = (typeof NITRO_ROUTE_TIERS)[number];
-
-/** Whether `tier` is admitted by `service_tier: "priority"` (`"fast"` or `"priority"`). */
-export function isPriorityRouteTier(tier: string | null | undefined): tier is PriorityRouteTier {
-  return tier === "fast" || tier === "priority";
-}
-
-/** Whether `tier` is admitted by `:nitro` (`"fast"`, `"priority"`, or `"turbo"`). */
-export function isNitroRouteTier(tier: string | null | undefined): tier is NitroRouteTier {
-  return tier === "fast" || tier === "priority" || tier === "turbo";
-}
-
-/**
- * Closeness bounds gating when `:nitro` lets accelerated routes lead the draw window ahead of standard routes:
- * - Availability must be at least `NITRO_LEAD_MIN_AVAILABILITY` (`0.8`, matching `CONGESTION_MIN_AVAILABILITY`)
- *   and within `NITRO_LEAD_AVAIL_BAND` (`0.05`, 5 percentage points) of the best standard route's availability.
- * - Once an accelerated route has its own measured or buffered-estimated throughput (`source.tps` is `"own"` or
- *   `"estimated"`), its throughput must be at least `NITRO_LEAD_TPS_MIN_RATIO` (`0.9`) of the best standard
- *   route's throughput. Cold-start accelerated routes (`source.tps` `"start"` or `"fixed"`) still lead while
- *   availability is healthy so new accelerated supply gathers samples.
- * When no accelerated route satisfies both bounds, all candidates rank together by `lnNitroUtility`.
- */
-export const NITRO_LEAD_MIN_AVAILABILITY = CONGESTION_MIN_AVAILABILITY;
-export const NITRO_LEAD_AVAIL_BAND = 0.05;
-export const NITRO_LEAD_TPS_MIN_RATIO = 0.9;
-/** Minimum failure-cost kappa applied in `lnNitroUtility` so degraded routes cannot outrank healthy standard supply on raw TPS alone. */
-export const NITRO_MIN_FAILURE_KAPPA = 4;
 
 /**
  * Minimum utility-equivalent savings required for a cross-protocol translated route to outrank a native route
@@ -339,11 +300,6 @@ export interface GatewayRouting {
    * Absent on pre-upgrade snapshots or when no routed model has a verified 1P official price (fail closed).
    */
   readonly officialPrices?: ReadonlyMap<string, OfficialReferencePrice>;
-  /**
-   * Optional rolling per-model observed workload totals (from `route_usage_hours`), keyed by model.
-   * Read only when `policy.adaptive.observedWorkload` is enabled and request omits an explicit `routing.workload`.
-   */
-  readonly observedWorkloads?: ReadonlyMap<string, ObservedWorkloadTotals>;
 }
 
 export const DEFAULT_PRESETS: Readonly<Record<Preset, PresetValues>> = {
@@ -368,34 +324,6 @@ export const DEFAULT_ROUTING_POLICY: RoutingPolicy = {
   relaxedFloor: { band: 0, min: 0.9 },
 };
 
-/** Per-prompt-size-bucket decayed TTFT histogram stored inside `LongRecord.ttftBySize`. */
-export interface TtftBucketRecord {
-  readonly buckets: readonly (readonly [bucket: number, weight: number])[];
-  readonly at: number | null;
-  readonly count: number;
-}
-
-/** Per-prompt-size-bucket TTFT histograms on a `LongRecord`; keys omitted until samples arrive for that bucket. */
-export type TtftBySizeRecord = Partial<Record<TtftSizeBucket, TtftBucketRecord>>;
-
-/** Per-prompt-size-bucket TTFT increments carried on a `RecordDelta`. */
-export type TtftBySizeDelta = Partial<Record<TtftSizeBucket, readonly (readonly [bucket: number, count: number])[]>>;
-
-/** Per-prompt-size-bucket TTFT quantiles carried on a `RecordSummary` / `ScoringSummary`. */
-export interface TtftBucketSummary {
-  readonly p50: number | null;
-  readonly p90: number | null;
-  readonly p99: number | null;
-  readonly count: number;
-  /** Last bucket merge time when `avail.at` outran this bucket past `STALE_TTFT_MS` (symmetric with `ttftAt`). */
-  readonly at?: number;
-  /** Set while this bucket is in post-reset warmup (`count >= STALE_RESET_MIN_WEIGHT`, weight `< STALE_RESET_MIN_WEIGHT`). */
-  readonly warming?: true;
-}
-
-/** Per-prompt-size-bucket TTFT summaries carried on `RecordSummary` / `ScoringSummary`. */
-export type TtftBySizeSummary = Partial<Record<TtftSizeBucket, TtftBucketSummary>>;
-
 /** The long record of one route (one endpoint root: endpoint + model + protocol), docs "The long record". */
 export interface LongRecord {
   readonly v: 1;
@@ -408,8 +336,6 @@ export interface LongRecord {
   readonly tpsCount: number;
   /** The buffered estimate's window and what was published from it (r26, docs "The buffered estimate"); absent until the route's first buffered point. */
   readonly est?: RecordEstimation;
-  /** Optional prompt-size-bucketed TTFT histograms (`small` / `medium` / `large`); omitted when no sized samples arrived. */
-  readonly ttftBySize?: TtftBySizeRecord;
 }
 
 /**
@@ -440,8 +366,6 @@ export interface RecordDelta {
   readonly decodeMs: number;
   readonly n: number;
   readonly ttft: readonly (readonly [bucket: number, count: number])[];
-  /** Optional prompt-size-bucketed TTFT increments; omitted when no attempt carried `requestBytes`. */
-  readonly ttftBySize?: TtftBySizeDelta;
 }
 
 /**
@@ -462,31 +386,6 @@ export interface RecordSummary {
   readonly at: number | null;
   /** The buffered estimate (r24): absent before the route's first buffered point and from a root of an earlier release. */
   readonly est?: SummaryEstimate;
-  /**
-   * Last TTFT merge time when `avail.at` has advanced more than `STALE_TTFT_MS` past `ttft.at` (e.g. non-TTFT model
-   * checks or failures keeping `at` fresh while TTFT is stale). Absent when TTFT is fresh or withheld, so peer-gated
-   * expiry (`expireStaleMetrics`) can expire stale TTFT when an active peer exists without collapsing all-stale models.
-   */
-  readonly ttftAt?: number;
-  /**
-   * Last throughput merge time when `avail.at` has advanced more than `STALE_TPS_MS` past `tps.at` without streamed
-   * TTFT samples outrunning `tps.at`. Absent when TPS is fresh or withheld, allowing peer-gated expiry without
-   * collapsing all-stale models.
-   */
-  readonly tpsAt?: number;
-  /**
-   * Set when a previously warm route (`ttftCount >= STALE_RESET_MIN_WEIGHT`) reset its stale TTFT histogram after a
-   * `> STALE_TTFT_MS` gap and has accumulated fewer than `STALE_RESET_MIN_WEIGHT` fresh samples. Absent otherwise.
-   * Treated as non-fresh by `expireStaleMetrics` so a single outlier cannot dictate latency when an active peer exists,
-   * while still allowing a single-route or all-stale model to keep its fresh sample without deadlocking on `fixed`.
-   */
-  readonly ttftWarming?: true;
-  /** Symmetric post-reset warmup tag for throughput (`tpsCount >= STALE_RESET_MIN_WEIGHT`, fresh `tps.n < 4`). */
-  readonly tpsWarming?: true;
-  /** Optional prompt-size-bucketed TTFT quantiles (`small` / `medium` / `large`); omitted when absent. */
-  readonly ttftBySize?: TtftBySizeSummary;
-  /** Optional live utilization ratio `inFlight / maxConcurrency` in `[0, 1]`; omitted when unknown. */
-  readonly loadRatio?: number;
 }
 
 /**
@@ -495,7 +394,7 @@ export interface RecordSummary {
  * (`Ranker.scoringSummary`: a `streamedText` figure of its own record, or the feed adapter's of a fed one). No decode
  * totals: nothing that scores a route can make a speed of its own from them.
  */
-export type ScoringSummary = Pick<RecordSummary, "s" | "f" | "ttftP50" | "ttftP90" | "ttftP99" | "ttftCount" | "tpsCount" | "at" | "est" | "ttftAt" | "tpsAt" | "ttftWarming" | "tpsWarming" | "ttftBySize" | "loadRatio"> & {
+export type ScoringSummary = Pick<RecordSummary, "s" | "f" | "ttftP50" | "ttftP90" | "ttftP99" | "ttftCount" | "tpsCount" | "at" | "est"> & {
   readonly measuredTps: DecodeTokensPerSecond | null;
 };
 
@@ -555,7 +454,7 @@ export type EffectiveMetrics = RouteSpeed & {
 
 /** A route's customer price for the formula: per token (micro-USD per million tokens) or per unit (micro-USD per unit). */
 export type RoutePrice =
-  | { readonly meter: "tokens"; readonly input: bigint; readonly output: bigint; readonly cacheRead: bigint | null; readonly cacheWrite?: bigint | null }
+  | { readonly meter: "tokens"; readonly input: bigint; readonly output: bigint; readonly cacheRead: bigint | null }
   | { readonly meter: "units"; readonly unit: bigint };
 
 /** A route as the utility pipeline reads it. */
@@ -574,8 +473,6 @@ export interface UtilityRoute {
   readonly summary: ScoringSummary | null;
   /** Its circuit for the request's mode is open (cooling, probing, or due). */
   readonly open: boolean;
-  /** Optional handle-free route tier (`"fast"`, `"priority"`, etc.); null/absent for standard routes. */
-  readonly tier?: string | null;
 }
 
 import type { CongestionMode } from "./soft-capacity.ts";
@@ -592,9 +489,8 @@ export interface UtilityInput {
   readonly seed: string;
   /**
    * Independent seed for bounded exploration draws (`"unselected"`, `"unselected:pick"`). Defaults to `seed` when
-   * absent; callers pass an hour-bucketed client session seed (`hourlyExploreSeed`, computed once per request so
-   * admission and ranking agree across hour boundaries and all entry replicas agree within an hour) for `client`
-   * sessions, and `requestKey` for non-client traffic (`cache` / `key` / sessionless) and declined-session redraws.
+   * absent; callers pass `requestKey` for non-explicit sessions (`key` / `cache`) so exploration is independent across
+   * requests and conversations.
    */
   readonly exploreSeed?: string;
   /**
@@ -654,117 +550,6 @@ export interface UtilityInput {
    * one protocol): no translation penalty applies and ranking stays bit-for-bit identical to single-protocol mode.
    */
   readonly clientProtocol?: string;
-  /**
-   * True when the request opted into throughput-first `:nitro` routing: lets healthy, close-throughput accelerated
-   * (`fast` / `priority`) routes lead the draw window while keeping standard routes ranked behind them for
-   * failover, and ranks all candidates together by throughput-first `lnNitroUtility` whenever accelerated supply is
-   * degraded or slower than standard supply.
-   */
-  readonly nitro?: boolean;
-  /** Request body size in bytes for prompt-size-bucketed TTFT calibration (`adaptive.ttftSizeBuckets`). */
-  readonly requestBytes?: number;
-  /** Per-model rolling observed workload totals for real-workload effective pricing (`adaptive.observedWorkload`). */
-  readonly observedWorkload?: ObservedWorkloadTotals | null;
-  /** True when the customer explicitly stated `routing.workload` (always takes precedence over observed workload). */
-  readonly explicitWorkload?: boolean;
-  /** Live per-endpoint utilization ratios `inFlight / maxConcurrency` in `[0, 1]`, keyed by `endpointId`. */
-  readonly loadRatios?: ReadonlyMap<string, number> | null;
-}
-
-/** Per-route structured diagnostic breakdown returned by `diagnoseUtilityRouting` for `/ops` monitoring. */
-export interface RouteDiagnostic {
-  readonly route_key: string;
-  readonly endpoint_id: string;
-  readonly operator: string;
-  readonly model: string;
-  readonly protocol: string;
-  readonly tier: string | null;
-  readonly open: boolean;
-  /** Effective customer workload cost (USD per call) used in utility scoring. */
-  readonly effective_price: number;
-  /** Where the workload token mix came from (`"request" | "observed" | "blended" | "preset"`). */
-  readonly cache_mix_source: WorkloadSource;
-  /** Request prompt-size bucket (`"small" | "medium" | "large"` or null when `requestBytes` absent). */
-  readonly ttft_bucket: TtftSizeBucket | null;
-  /** Route's own bucket TTFT at the active percentile (ms), or null when bucket has insufficient/no samples. */
-  readonly ttft_bucket_ms: number | null;
-  /** Number of samples in `ttft_bucket` (0 when unavailable). */
-  readonly ttft_bucket_count: number;
-  /** Route's overall TTFT at the active percentile (ms) from its summary, or null when unmeasured. */
-  readonly ttft_overall_ms: number | null;
-  /** Effective TTFT (ms) actually used by the formula at the active percentile. */
-  readonly ttft_effective_ms: number;
-  /** Basis of `ttft_effective_ms` (`"bucket" | "overall" | "estimated" | "start" | "fixed"`). */
-  readonly ttft_source: TtftBasisSource;
-  /** Effective decode throughput (tok/s) used by the formula. */
-  readonly tps: number;
-  /** Basis of `tps` (`"own" | "estimated" | "start" | "fixed"`). */
-  readonly tps_source: MetricSource;
-  /** Effective availability in `(0, 1]`. */
-  readonly availability: number;
-  /** Live concurrency load ratio in `[0, 1]` (`inFlight / maxConcurrency`, 0 when unknown). */
-  readonly load_ratio: number;
-  /** Additive log-utility penalty applied from `load_ratio` (`[0, ln(1.25)]`). */
-  readonly load_penalty: number;
-  /** Posterior pre-dial decline rate in `[0, 1]` from `SoftCapacity` (0 when inactive/healthy). */
-  readonly decline_rate: number;
-  /** Additive log-utility penalty applied from `decline_rate` before cap (`[0, ln(1.25)]`). */
-  readonly decline_penalty: number;
-  /** Combined capped pressure penalty `min(ln(1.25), decline_penalty + load_penalty)`. */
-  readonly congestion_penalty: number;
-  /** Multiplicative congestion factor `exp(-congestion_penalty)` in `[0.8, 1.0]` (or legacy `drawFactor`). */
-  readonly congestion_factor: number;
-  /** Raw soft-tail weight assigned to this route (`0` unless admitted via soft-tail). */
-  readonly soft_tail_weight: number;
-  /** Base log-utility `ln U` (including preference weight and translation penalty, before pressure penalty). */
-  readonly ln_u_base: number;
-  /** Effective log-utility `ln U - congestion_penalty` used for adaptive windowing. */
-  readonly ln_u_effective: number;
-  /** Deficit below band leader (`ln_u_max - ln_u_base`, `0` for leader). */
-  readonly deficit_ln_u: number;
-  /** Exact first-choice draw probability in `[0, 1]` for a new session (`sessionHit = false`). */
-  readonly final_share: number;
-  /** Primary classification explaining this route's standing in the draw. */
-  readonly rank_reason: AdaptiveRankReason;
-  /** Constraint that excluded this route, or null when passing. */
-  readonly excluded_by: Constraint | null;
-}
-
-/** Model-level + per-route diagnostic report returned by `diagnoseUtilityRouting` for `/ops` monitoring. */
-export interface RoutingDiagnosticReport {
-  readonly policy_version: number;
-  readonly preset: Preset;
-  readonly feed_available: boolean;
-  readonly ttft_percentile: TtftPercentile;
-  readonly ttft_size_bucket: TtftSizeBucket | null;
-  readonly cache_mix_source: WorkloadSource;
-  readonly effective_workload: {
-    readonly avg_input_tokens: number;
-    readonly avg_output_tokens: number;
-    readonly cache_hit_ratio: number;
-    readonly cache_write_ratio: number;
-  };
-  readonly adaptive: {
-    readonly soft_tail_active: boolean;
-    readonly load_adaptive_active: boolean;
-    readonly ttft_size_buckets_active: boolean;
-    readonly observed_workload_active: boolean;
-    readonly soft_tail_ratio: number;
-    readonly soft_tail_span: number;
-    readonly load_penalty_scale: number;
-    readonly load_knee: number;
-    readonly load_exponent: number;
-  };
-  readonly delta: number;
-  readonly tau: number;
-  readonly ln_u_max: number | null;
-  readonly anchor_cost: number | null;
-  readonly core_window_count: number;
-  readonly soft_tail_count: number;
-  readonly spillover_count: number;
-  readonly ok: boolean;
-  readonly refusal_constraint: Constraint | "reference_price_unavailable" | null;
-  readonly routes: readonly RouteDiagnostic[];
 }
 
 /** One candidate's part of the evidence. */

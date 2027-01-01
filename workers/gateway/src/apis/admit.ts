@@ -4,7 +4,6 @@
  */
 import { admitDispatch, type AdmittedRoute } from "../route-admission.ts";
 import { releaseWithRetry, shardName } from "@gray/account";
-import { requestBucket } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
 import { includeRate, rateBound, requestCeiling, UNDECODED, type RateBound } from "@gray/holds";
@@ -18,7 +17,7 @@ import { laneSafeLog } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { withheldTiming } from "../withheld.ts";
 import { videoHoldLifetimeMs } from "../media.ts";
-import { imageEditReservationOf, safeAmount, videoReservationOf } from "../money.ts";
+import { safeAmount, videoReservationOf } from "../money.ts";
 import { orderPlan, planReasons, steering } from "../plan-order.ts";
 import { planPreference, utilityRefusal } from "../preference.ts";
 import { formulaRefusal, sharesOf } from "../request-routing.ts";
@@ -105,18 +104,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     const passing = candidates
       .filter((c) => sized.has(c.record.endpointId))
       .map((c) => ({ quote: c.record.quote, rate: c.priced.rate, cacheTtlAsRequested: c.record.cacheTtlAsRequested }));
-    const calc = videoReservationOf(api.bound, api.videoPricing, passing, cfg.platformFeeBps, run.ceiling);
-    if (!calc.ok) {
-      if (calc.reason === "quote_unavailable") return refuse(run, new ApiError(503, "supplier_quote_unavailable"), "pricing");
-      return refuse(run, new ApiError(400, "request_exceeds_cost_ceiling"), "cost_ceiling");
-    }
-    reserved = calc.reserved;
-  } else if (run.protocol === "open_ai_image_edits" && api.inputImages !== undefined) {
-    // Per-candidate total hold `max(candidateOutputHold + candidateInputImageHold)` across passing candidates.
-    const passing = candidates
-      .filter((c) => sized.has(c.record.endpointId))
-      .map((c) => ({ quote: c.record.quote, rate: c.priced.rate, cacheTtlAsRequested: c.record.cacheTtlAsRequested }));
-    const calc = imageEditReservationOf(api.bound, api.inputImages, passing, cfg.platformFeeBps, run.ceiling);
+    const calc = videoReservationOf(api.bound, api.videoPricing.inputMedia, passing, cfg.platformFeeBps, run.ceiling);
     if (!calc.ok) {
       if (calc.reason === "quote_unavailable") return refuse(run, new ApiError(503, "supplier_quote_unavailable"), "pricing");
       return refuse(run, new ApiError(400, "request_exceeds_cost_ceiling"), "cost_ceiling");
@@ -270,7 +258,6 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     if (headPermit !== null) run.ctx.waitUntil(headPermit.then((h) => (h.ok ? releasePermit(endpoints(run), run.deps.region, h.permit, { kind: "not_counted", reason: "not_dispatched" }, false) : undefined)));
     return refuse(run, new ApiError(503, "billing_admission_unavailable").withRetryAfter(1n), "reservation");
   }
-  const bucket = requestBucket(run.protocol, api.model, snapshot.limitBuckets);
   const admitted = await admitOnce({
     locate: accounts(run),
     counts: run.deps.shardCounts,
@@ -289,7 +276,6 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
       requestAt: run.started,
       // A video's hold lives until its job ends, then one ordinary request's lifetime (media.md 3.2 rule 6).
       ...(run.protocol === "open_ai_videos" ? { lifetimeMs: videoHoldLifetimeMs(cfg) } : {}),
-      ...(bucket === undefined ? {} : { bucket }),
     },
     timing: admission,
     background: (work) => run.ctx.waitUntil(work),
@@ -322,7 +308,7 @@ export async function admitPlanned(run: ApiRunCore, snapshot: GatewaySnapshot, k
     // key's minute refuses where the server's preflight does (`Stage::KeyRate`); anything else at the hold.
     return refuse(
       run,
-      admitRefusal(run, admitted.result, reserved, bucket),
+      admitRefusal(run, admitted.result, reserved),
       admitted.result.code === "key_rate_limit" || admitted.result.code === "free_disconnect_throttled" ? "key_rate" : "reservation",
     );
   }

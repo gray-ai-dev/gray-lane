@@ -14,8 +14,7 @@
     "test:workerd": "node ../../tooling/vitest-shards.mjs --parts vitest.workerd.parts.mjs -- vitest run -c vitest.workerd.config.ts"
   },
   "dependencies": {
-    "@gray/config": "0.0.0",
-    "@gray/holds": "0.0.0"
+    "@gray/config": "0.0.0"
   },
   "devDependencies": {
     "fast-check": "4.11.0",

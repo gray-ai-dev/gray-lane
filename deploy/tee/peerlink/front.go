@@ -16,7 +16,7 @@ import (
 // side as soon as the client's side ends.
 //
 // TLS ends in workerd, so the front holds ciphertext alone. A client that shuts down only its sending side after its
-// request and waits for the answer counts as gone, as nginx's default (proxy_ignore_client_abort off) has it. How many clients do that is what -observe counts (front_observe.go).
+// request and waits for the answer counts as gone, as nginx's default (proxy_ignore_client_abort off) has it.
 
 const (
 	frontDialTimeout = 5 * time.Second
@@ -29,13 +29,7 @@ const (
 // listenAddr is a `*:<port>` or `<host>:<port>` setting as net.Listen reads it.
 func listenAddr(addr string) string { return strings.TrimPrefix(addr, "*") }
 
-// serveFront hands each connection to join, on its own goroutine, until l closes.
-func serveFront(l net.Listener, join func(*net.TCPConn), logger *slog.Logger) error {
-	return acceptFront(l, func(conn *net.TCPConn) { go join(conn) }, logger)
-}
-
-// acceptFront gives each connection to take, which returns at once, until l closes. No take runs after it returned.
-func acceptFront(l net.Listener, take func(*net.TCPConn), logger *slog.Logger) error {
+func serveFront(l net.Listener, to string, logger *slog.Logger) error {
 	for {
 		conn, err := l.Accept()
 		if errors.Is(err, net.ErrClosed) {
@@ -46,7 +40,7 @@ func acceptFront(l net.Listener, take func(*net.TCPConn), logger *slog.Logger) e
 			time.Sleep(frontAcceptRetry)
 			continue
 		}
-		take(conn.(*net.TCPConn))
+		go front(conn.(*net.TCPConn), to)
 	}
 }
 
@@ -58,11 +52,7 @@ func front(client *net.TCPConn, to string) {
 		reset(client)
 		return
 	}
-	frontJoin(client, conn.(*net.TCPConn))
-}
-
-// frontJoin is front with workerd's side connected.
-func frontJoin(client, lane *net.TCPConn) {
+	lane := conn.(*net.TCPConn)
 	up := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(lane, client)

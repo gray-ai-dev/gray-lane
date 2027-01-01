@@ -400,8 +400,6 @@ type sentBody struct {
 	readers  []*sentBodyReader
 	answered bool
 	letGo    func()
-	// started, when set, runs once, at the first read of the body. It must not call back into the sentBody.
-	started func()
 }
 
 // sentBodyReader is one read of a sentBody: the first, and one more for each GetBody.
@@ -470,10 +468,6 @@ func (r *sentBodyReader) Read(p []byte) (int, error) {
 	if r.reader == nil {
 		r.owner.mu.Unlock()
 		return 0, io.EOF
-	}
-	if started := r.owner.started; started != nil {
-		r.owner.started = nil
-		started()
 	}
 	n, err := r.reader.Read(p)
 	var release func()

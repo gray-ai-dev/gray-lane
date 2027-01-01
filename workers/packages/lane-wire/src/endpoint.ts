@@ -285,13 +285,6 @@ export const endpointReleaseInputSchema = z
      * `account.settle` carries the attempt's usage, and it feeds no charge, long record, buffered fit, request log or speed.
      */
     tokens: uintSchema.optional(),
-    /**
-     * `ReleaseInput.requestBytes`: the request body size in UTF-8 bytes for prompt-size-bucketed TTFT histograms
-     * (`small` < 256 KiB, `medium` 256 KiB..1.5 MiB, `large` > 1.5 MiB). Sent only for positive safe integers; an
-     * older bridge before this member refuses it as unrecognized and `RemoteEndpointShard.release` resends once
-     * without it (`NEWER_RELEASE_MEMBERS`).
-     */
-    request_bytes: uintSchema.optional(),
   })
   .strict();
 
@@ -591,7 +584,6 @@ export function endpointReleaseInputOf(dto: EndpointReleaseInputDto): ReleaseInp
     ...(dto.est === undefined ? {} : { est: [asNumber(dto.est[0], "est.u"), asNumber(dto.est[1], "est.c")] as const }),
     ...(dto.after_reset === true ? { afterReset: true } : {}),
     ...(dto.tokens === undefined ? {} : { tokens: asNumber(dto.tokens, "tokens") }),
-    ...(dto.request_bytes === undefined ? {} : { requestBytes: asNumber(dto.request_bytes, "request_bytes") }),
   };
 }
 
@@ -602,11 +594,6 @@ export function endpointReleaseInputOf(dto: EndpointReleaseInputDto): ReleaseInp
  */
 function tokensMember(tokens: ReleaseInput["tokens"]): { tokens?: bigint } {
   return typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0 ? { tokens: BigInt(tokens) } : {};
-}
-
-/** A release's request body byte length as the wire carries it: positive safe integer, else omitted. */
-function requestBytesMember(requestBytes: ReleaseInput["requestBytes"]): { request_bytes?: bigint } {
-  return typeof requestBytes === "number" && Number.isSafeInteger(requestBytes) && requestBytes > 0 ? { request_bytes: BigInt(requestBytes) } : {};
 }
 
 /**
@@ -633,7 +620,6 @@ export function endpointReleaseInputDtoOf(input: ReleaseInput): EndpointReleaseI
     ...estMember(input.est),
     ...(input.afterReset === true ? { after_reset: true as const } : {}),
     ...tokensMember(input.tokens),
-    ...requestBytesMember(input.requestBytes),
   };
 }
 

@@ -6,7 +6,6 @@
  * stages (authentication, routing, the reservation, ranking, failover, settlement) are the
  * gateway's; this package only decides what is specific to each API.
  */
-import type { VideoResolutionTier } from "./video-tiers.ts";
 import { type UpstreamAuth, type UsageCounters } from "@gray/protocol";
 import type { Json, JsonObject } from "@gray/json";
 
@@ -104,7 +103,7 @@ export const UNBOUNDED: Bound = { inputTokens: undefined, outputTokens: undefine
 export type VideoInputModality = "t2v" | "i2v" | "ref2v" | "v2v";
 
 /** Canonical short-edge resolution tier for video pricing (Video Protocol v2.5). */
-export type { VideoResolutionTier };
+export type VideoResolutionTier = "480p" | "540p" | "720p" | "768p" | "1080p" | "2k" | "4k";
 
 /** Decoded reference media counts and measured durations (ceiling seconds) used to compute composite input-media holds and billing. */
 /**
@@ -169,8 +168,6 @@ export interface ApiRequest {
   readonly strictSelectorDetail?: { readonly param: string; readonly summary: string };
   /** Structured pricing and input-media bounds for `open_ai_videos` entry requests (Video Protocol v2.5). */
   readonly videoPricing?: VideoPricingContext;
-  /** Number of input image files (`image` / `image[]`, excluding `mask`) decoded on `open_ai_image_edits`. */
-  readonly inputImages?: number;
   readonly bound: Bound;
   readonly body: ApiBody;
 }
