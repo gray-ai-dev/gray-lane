@@ -35,7 +35,6 @@ import {
   type PeerFrame,
   type PeerHeadDto,
   type PeerProtocol,
-  type PeerRefusalCode,
 } from "@gray/lane-wire";
 import { SseDecoder, SseFrames } from "@gray/protocol";
 import type { StackTrace } from "@gray/request-index";
@@ -1583,7 +1582,7 @@ export class PeerCall implements LanePeerCall {
       // The stack VM's lane answered before any frame: a refusal of checks 1 to 6, a 503 capacity refusal
       // (`peer_overloaded`), or any other answer of a lane that registered nothing (its 404 without backend mode,
       // its boot's 503). No vendor was dialed (S25).
-      let code: PeerFailedCode | PeerRefusalCode = "peer_invalid";
+      let code: PeerFailedCode = "peer_invalid";
       const raw = await readBoundedBytes(response, PEER_CONTROL_MAX_BYTES).catch(() => null);
       if (raw !== null) {
         if (response.status === 503) {

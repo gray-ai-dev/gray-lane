@@ -9,12 +9,12 @@
  * | `server_error` | 500, 502, 503, 408, 409, other 5xx except 501, 504, 505, 524, 529 |
  * | `timeout` | 504; 524 (Cloudflare: the origin did not answer within its 125 s read timeout); `timeout_error`; Google `DEADLINE_EXCEEDED`; the attempt bound or silence before commit |
  * | `throttled` | 429 not coded as a quota; 529; on any 4xx a throttling code (`THROTTLING_CODES`) |
- * | `credential` | 401, 402, 403 (excluding Cloudflare edge/WAF/BIC blocks); a body showing the provider's own key, credit or account refused (`providerFault`); a 429 coded as a quota |
+ * | `credential` | 401, 402, 403; a body showing the provider's own key, credit or account refused (`providerFault`); a 429 coded as a quota |
  * | `route_fault` | a 404 of the model mapping; a relay without a channel for the model; 3xx; 405, 410, 415, 451, 501, 505 and the other 4xx not listed here; a 413 or `request_too_large` of a body the attempt's restored tool-call ids made longer than their handles (`restoredTooLarge`, which blames neither the route nor the request) |
  * | `no_image` | on an attempt that asked for an image, a relay's 451 saying that no image was drawn and to retry (@gray/protocol `madeNoImage`) |
  * | `account_request` | on any error status, in-band included, a message that opens as a vendor's block of a kind of request on the supplier's account (`accountBlock`: "this request pattern was previously flagged as third-party", "third-party apps now draw from extra usage") |
  * | `refusal` | 400 and 422 with none of the signals above or below, including a server code on a 4xx (`serverCode`) |
- * | `final_refusal` | a context overflow (code or wording), any other 413, a content-policy code, a 400 or 422 with upstream `x-should-retry: false`, a 404 `previous_response_not_found` (`referenced`), or a 403 Cloudflare edge/WAF/BIC block (`edgeBlocked`) |
+ * | `final_refusal` | a context overflow (code or wording), any other 413, a content-policy code, a 400 or 422 with upstream `x-should-retry: false`, a 404 `previous_response_not_found` (`referenced`) |
  *
  * Statuses follow the SDKs (anthropic-sdk-python and openai-python `_should_retry`: 408, 409, 429 and
  * every 5xx) with three refinements: 504 and 524 say the upstream may still be working, so they are never
@@ -34,10 +34,8 @@ import {
   ACCOUNT_CODES,
   type AccountBlock,
   accountState,
-  cloudflareEdgeBlockCode,
   credentialRefused,
   diagnose,
-  edgeRejected,
   failed,
   isContextOverflow,
   modelUnavailable,
@@ -215,18 +213,6 @@ export interface Outcome {
    * independent suppliers refuse the same request alike. Absent on every other failure.
    */
   readonly ambiguousForbiddenSignature?: string;
-  /**
-   * An HTTP 403 that is a Cloudflare edge/WAF/BIC block (plain-text `error code: 10xx`, `cf-mitigated` non-JSON 403,
-   * or a Cloudflare HTML block/challenge page). Classified as `final_refusal` (never `credential`), never blames
-   * the route, never triggers `upstream_key_refused`, never sets `provider_failure: true`, and fails over freely
-   * across remaining operators without triggering `followedRefusal`.
-   */
-  readonly edgeBlocked?: true;
-  /**
-   * Fixed/numeric Cloudflare edge block diagnostic code (`"1010"`, `"1006"`, ..., `"challenge"`, or `"html"`) when
-   * `edgeBlocked` is true; absent otherwise. Matches `CLOUDFLARE_EDGE_BLOCK_CODE_PATTERN` and never contains body text.
-   */
-  readonly edgeBlockCode?: string;
   /**
    * An upstream's whole answer was an HTTP 503 of class `server_error` (`toolMayHaveRun`). Set by `classify` alone, from
    * an answer it was given: a 503 Gray makes up for a cut answer (inference/stack-peer.ts, egress's budget) has none.
@@ -540,10 +526,6 @@ export function classify(status: number, headers: HeaderReader, body: Uint8Array
   let passedOn = false;
   // The provider fault that decided the class was read from the message's words.
   let faultWords = false;
-  // A Cloudflare edge/WAF/BIC 403 block that never reached the upstream origin.
-  let edgeBlocked = false;
-  let edgeBlockCode: string | undefined;
-  const cfEdgeCode = code === 403 ? cloudflareEdgeBlockCode(code, headers, body) : null;
   // A throttling code decides before the status on any 4xx, unless it is coded as an exhausted quota.
   const throttling = codes.some((c) => THROTTLING_CODES.includes(c) || CONTRACT_THROTTLING.includes(c) || c.includes("rate_limit"));
   // A size refusal of a body the attempt made longer than its client sent it, by sending the originals of
@@ -561,10 +543,6 @@ export function classify(status: number, headers: HeaderReader, body: Uint8Array
     cls = "throttled";
   } else if (restoredTooLarge) {
     cls = "route_fault";
-  } else if (cfEdgeCode !== null) {
-    edgeBlocked = true;
-    edgeBlockCode = cfEdgeCode;
-    cls = "final_refusal";
   } else if (code >= 401 && code <= 403) {
     blamesRoute = true;
     cls = "credential";
@@ -631,7 +609,7 @@ export function classify(status: number, headers: HeaderReader, body: Uint8Array
   // Anthropic's own words for the account out of credit or disabled, at the opening of a 4xx, are read as a refused
   // account's whatever the class (`opensAccountRest`), while the words are read at all. The reading without the
   // words says whether they changed the rest (`legacyText`).
-  const accountRest = !edgeBlocked && text && opensAccountRest(code, opening);
+  const accountRest = text && opensAccountRest(code, opening);
   const read = cls === "throttled" || blamesRoute;
   const failure = { status: code, headers, body, retryAfterMs, codes, opening, models: [context.upstreamModel, context.model] as const, said: cleaned, nowMs };
   const rest = read || accountRest ? readRest({ ...failure, class: accountRest ? "credential" : cls }, text) : undefined;
@@ -675,7 +653,7 @@ export function classify(status: number, headers: HeaderReader, body: Uint8Array
       error = noImage(model, retryAfterMs);
       break;
     case "final_refusal":
-      error = edgeBlocked ? edgeRejected(model, code) : refused(status, body, context);
+      error = refused(status, body, context);
       break;
   }
   return {
@@ -693,8 +671,6 @@ export function classify(status: number, headers: HeaderReader, body: Uint8Array
       code: codes[0],
       signature,
       ...(ambiguousForbiddenSignature === undefined ? {} : { ambiguousForbiddenSignature }),
-      ...(edgeBlocked ? { edgeBlocked: true as const } : {}),
-      ...(edgeBlockCode === undefined ? {} : { edgeBlockCode }),
       ...(cls === "server_error" && code === 503 ? { unavailable: true as const } : {}),
       accountBlock: cls === "account_request" ? block : undefined,
       rest,

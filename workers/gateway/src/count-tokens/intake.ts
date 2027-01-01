@@ -5,7 +5,7 @@
 import { admitCounts, countable, stillLive } from "../route-admission.ts";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError } from "@gray/errors";
-import { BodyScanTrapError, type FusedBodyScan, type JsonObject, setMember } from "@gray/json";
+import { type JsonObject, setMember } from "@gray/json";
 import { API_FORWARD_HEADER } from "@gray/lane-wire";
 import { ProtocolError, countTarget, inspectedCountRequest, type CanonicalRequest } from "@gray/protocol";
 import { DEFAULT_ROUTING_POLICY, type Preference, resolveRoutingParams, takeRequestRouting } from "@gray/routing";
@@ -27,7 +27,7 @@ import {
   laneRawBodyCap,
   gatewayMemoryCapacityError,
 } from "../lane/body-limits.ts";
-import { logBodyScanTrapped, noteLargeBodyWaited, warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
+import { noteLargeBodyWaited, warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { routeClassOfRoutes } from "../lane/observability.ts";
 import { failureNames } from "../lane/run-common.ts";
@@ -114,8 +114,6 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
     onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
     onJsonBodyRejected: (reason) => warnJsonBodyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
-    layoutMaxBytes: 0,
-    onBodyScanTrapped: (stage) => logBodyScanTrapped(stage, run.requestId),
     wait: {
       now: run.deps.waitTimers === undefined ? clock : () => run.deps.waitTimers!.now(),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
@@ -124,7 +122,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     },
   });
   const jsonReserve = budget.json;
-  const handles = jsonReserve.finishScan === undefined ? new HandleWatch() : null;
+  const handles = new HandleWatch();
   run.budget.pause();
   const read = await readBody(
     run.request,
@@ -140,7 +138,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     },
     undefined,
     undefined,
-    handles === null ? undefined : (chunk) => handles.push(chunk),
+    (chunk) => handles.push(chunk),
   );
   run.budget.resume();
   if (!read.ok) {
@@ -157,17 +155,6 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
     return renderError(run, gatewayMemoryCapacityError(), "body");
   }
   const received = body.bytes;
-  let preScan: FusedBodyScan | undefined;
-  if (jsonReserve.finishScan !== undefined) {
-    try {
-      preScan = jsonReserve.finishScan(received);
-    } catch (error) {
-      jsonReserve.release();
-      if (error instanceof BodyScanTrapError) return renderError(run, new ApiError(500, "internal_error"), "body");
-      throw error;
-    }
-  }
-  const mayHoldHandles = preScan !== undefined ? preScan.mayHoldHandles : (handles?.found ?? false);
   run.requestComplete = true;
   run.bodyReadMs = clock() - run.started;
   run.bodyTier = body.tier;
@@ -176,7 +163,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
 
   // 2. Strict JSON parse (Tier A whole parse <= BODY_PARSE_MAX_BYTES; Tier B streaming layout > BODY_PARSE_MAX_BYTES).
   run.admission = "parse";
-  const parsedCount = parseCountBodyHeld(run.protocol, received, parseMax, run.lane !== null, preScan);
+  const parsedCount = parseCountBodyHeld(run.protocol, received, parseMax, run.lane !== null);
   if (!parsedCount.ok) {
     return renderError(run, parsedCount.error, "parse");
   }
@@ -227,7 +214,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
 
   // 5. Lane tool-call handles refusal (including inside Gemini generateContentRequest and Tier B spans).
   const counted = countedValue(run.protocol, value);
-  if (run.lane !== null && mayHoldHandles) {
+  if (run.lane !== null && handles.found) {
     const holds = parsedCount.whole
       ? handlesInBody(run.protocol, counted).length > 0
       : (() => {
@@ -433,7 +420,7 @@ export async function receive(run: CountRunCore, snapshot: GatewaySnapshot, key:
 
   // 11. Main Gateway tool-call ID resolution.
   let issuedRoutes: ReadonlySet<string> | null = null;
-  if (run.lane === null && mayHoldHandles && run.io.toolCallIds !== null) {
+  if (run.lane === null && handles.found && run.io.toolCallIds !== null) {
     run.admission = "tool_ids";
     const toolRefused = await resolveToolIds(run, snapshot, key, counted, canonical, body, received, {
       whole: parsedCount.whole,

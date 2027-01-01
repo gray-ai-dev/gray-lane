@@ -50,7 +50,6 @@ export * from "./stack.ts";
 export * from "./stack-client-headers.ts";
 export * from "./stack-high-risk-betas.ts";
 export * from "./stack-health.ts";
-export * from "./stack-login-health.ts";
 // Database and per-model input constructors have a restricted entry in ./stack-supply.
 export {
   accountStateFor, accountStateOf, credentialEndingMs, credentialStateOf, isModelWindow, pausedSignIn, renewalInFlight, renewalOverdue,

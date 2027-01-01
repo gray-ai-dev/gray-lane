@@ -2,7 +2,7 @@ import { ReceiptBuilder, StackEventsChain, type SignedReceipt } from "@gray/atte
 import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, ERROR_BODY_WAIT_MS, isErrorBody } from "@gray/errors";
-import { type FusedBodyScan, isObject, parseStrictBytes, toJsonString, type Json } from "@gray/json";
+import { isObject, parseStrictBytes, toJsonString, type Json } from "@gray/json";
 import { stackBodyDigest, StackEventDigester, type LaneProtocol } from "@gray/lane";
 import {
   BridgeWireError,
@@ -164,8 +164,6 @@ export interface BackendInput {
   readonly envelope: PeerEnvelopeDto;
   /** The client's exact bytes (check 5 held them to `received_sha256`). */
   readonly body: Uint8Array;
-  /** Optional fused WASM pre-scan computed while receiving `body` over the peer hop. */
-  readonly preScan?: FusedBodyScan;
   /** True for Anthropic `/v1/messages/count_tokens`. */
   readonly countTokens?: boolean;
   readonly cfg: GatewayConfig;
@@ -347,11 +345,9 @@ class HopStream {
 
 class BackendRun {
   /** The input without the client's bytes, which `#received` holds until `#prepare` takes them. */
-  readonly #input: Omit<BackendInput, "body" | "preScan">;
+  readonly #input: Omit<BackendInput, "body">;
   /** The client's bytes, until `#prepare` takes them: nothing of the run holds them through the vendor's wait. */
   #received: Uint8Array | null;
-  /** The fused WASM pre-scan of `#received`, released alongside `#received` in `#takeReceived`. */
-  #preScan: FusedBodyScan | undefined;
   /** The inner receipt's `request.received` hash, taken when the run starts (S26 v2). */
   readonly #receivedHash: string;
   /** The debug capture's copy of the client's bytes (at most DEBUG_BODY_KEPT_MAX_BYTES) and their size; null: no store. */
@@ -458,10 +454,9 @@ class BackendRun {
   #ownLimit = false;
 
   constructor(input: BackendInput, route: StackRelayRoute | null, key: string, hop: HopStream) {
-    const { body, preScan, ...rest } = input;
+    const { body, ...rest } = input;
     this.#input = rest;
     this.#received = body;
-    this.#preScan = preScan;
     this.#receivedHash = bodyHashOf(body);
     this.#capturedBody = input.debug === undefined ? null : { bytes: keptDebugBody(body), size: body.length };
     this.#route = route;
@@ -832,17 +827,14 @@ class BackendRun {
     const protocol = input.protocol;
     const isCount = input.countTokens === true;
     const received = this.#takeReceived();
-    const preScan = this.#preScan;
-    this.#preScan = undefined;
     let parsed: ParsedRequest | null = null;
     let bodyValue: Json;
     let stripModels = false;
     let stream = false;
     if (isCount) {
       if (protocol !== "anthropic_messages") return { outcome: "not_dialed", code: "protocol" };
-      const read = parseCountBodyHeld(protocol, received, cfg.bodyParseMaxBytes, true, preScan);
-      if (!read.ok) return { outcome: "not_dialed", code: read.error.status >= 500 ? "entry_internal" : "protocol" };
-      if (read.duplicateKeys) return { outcome: "not_dialed", code: "protocol" };
+      const read = parseCountBodyHeld(protocol, received, cfg.bodyParseMaxBytes, true);
+      if (!read.ok || read.duplicateKeys) return { outcome: "not_dialed", code: "protocol" };
       const rawModel = countTarget(protocol, input.path, read.value);
       if (rawModel === undefined) return { outcome: "not_dialed", code: "protocol" };
       try {
@@ -855,12 +847,8 @@ class BackendRun {
       // The entry parsed these bytes before it forwarded them; Tier B (> BODY_PARSE_MAX_BYTES) uses streaming layout
       // + DuplicateKeyScan so 32 MiB multimodal payloads never materialize a full conversation AST on the stack VM.
       const tier = received.length <= cfg.bodyParseMaxBytes ? "A" : "B";
-      const held = parseHeld(protocol, tier, received, null, cfg.bodyParseMaxBytes, textTooLarge, {
-        detectDuplicates: true,
-        ...(preScan === undefined ? {} : { preScan }),
-      });
-      if (held instanceof ApiError) return { outcome: "not_dialed", code: held.status >= 500 ? "entry_internal" : "protocol" };
-      if (held.duplicateKeys === true) return { outcome: "not_dialed", code: "protocol" };
+      const held = parseHeld(protocol, tier, received, null, cfg.bodyParseMaxBytes, textTooLarge, { detectDuplicates: true });
+      if (held instanceof ApiError || held.duplicateKeys === true) return { outcome: "not_dialed", code: "protocol" };
       parsed = held;
       bodyValue = held.value;
       stripModels = held.strip;

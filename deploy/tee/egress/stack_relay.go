@@ -241,8 +241,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 	// A call in a vendor tunnel routes through s.mirror (HTTP/2 with dynamic StreamBudget when hello.h2,
 	// or HTTP/1.1 otherwise). On mirrored HTTP/2, unread response DATA chunks are charged dynamically in
 	// stdhttp2's dataBuffer, so upfront reservation is only the frame read buffer (mirrorUpfrontBytes);
-	// on non-mirrored HTTP/2 (stdlib net/http, both direct and per-proxy pooled), upfront reservation is
-	// relayDirectStreamWindow (64 KiB).
+	// on direct HTTP/2 (stdlib net/http), upfront reservation is relayDirectStreamWindow (64 KiB).
 	hello := mirroredHelloOf(r.Context())
 	var window int64
 	mirroredH2Dynamic := false
@@ -256,7 +255,7 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 				window = mirrorStreamWindow(s.cfg, hello)
 			}
 		}
-	default:
+	case account.spec == nil:
 		window = relayDirectStreamWindow
 	}
 	callBytes := max(headerBytes(r.Header), headerBytes(relayHeader)) + relayCallBytes(window)
@@ -558,9 +557,6 @@ func (s *server) relayCall(rec *responseRecorder, r *http.Request, entry *reques
 		}
 		observer.hold.free()
 	}()
-	if !req.countTokens && largeStream(body) {
-		observer.large, observer.said = true, s.logSilent
-	}
 	fwdBody := body
 	body = nil
 	entry.Error = s.forward(ctx, s.relayClient, rec, r.Method, plan, header, fwdBody, letGo, observer)
@@ -763,9 +759,6 @@ type attemptObserver struct {
 	committed *stackCommittedCheck
 	// dispatchedAt is when egress began dispatching this upstream attempt (collapses concurrent 401 bursts).
 	dispatchedAt time.Time
-	// large is whether the call is one the silent watch counts (stack_silent.go); said logs what the watch has to say.
-	large bool
-	said  func(*silentLine)
 
 	status int
 	// digester is set for an SSE answer, whole for any other answer: egress digests what the vendor's bytes say,
@@ -886,9 +879,6 @@ func (o *attemptObserver) observe(status int, header http.Header, body []byte, c
 	observation.dispatchedAt = o.dispatchedAt
 	o.full = o.stack.health.observe(observation)
 	o.req.answered(o.attempt, status, observation.answer.vendorCode, observation.answer.class)
-	if o.large {
-		o.said(o.stack.silent.answered(o.account.id, o.account.vendor, status >= http.StatusOK && status < http.StatusMultipleChoices, o.dispatchedAt, o.stack.now()))
-	}
 }
 
 // failed is a call that got no response. D72's pre-connect codes mean the vendor was never reached, which is
@@ -902,9 +892,6 @@ func (o *attemptObserver) failed(code string) {
 	o.committed = nil
 	o.hold.free()
 	if reason := o.cancelledBy(); reason != "" && code != errInternal {
-		if o.large && !o.stack.leaseEnded() {
-			o.said(o.stack.silent.wentSilent(o.account.id, o.account.vendor, o.dispatchedAt, o.stack.now()))
-		}
 		o.req.finish(n, nil, reason, false)
 		return
 	}

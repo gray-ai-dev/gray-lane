@@ -9,7 +9,7 @@ import { ApiError } from "@gray/errors";
 import type { RateBound } from "@gray/holds";
 import { type Json, type JsonObject, isObject } from "@gray/json";
 import { type CanonicalRequest, NO_PRICING_FEATURES, PromptUnits, type Protocol, type RequestedPricingFeatures, estimateCanonicalRequestInputTokens, extractPricingFeatures, parseRequest, requestCompacts } from "@gray/protocol";
-import { DEFAULT_ROUTING_POLICY, hourlyExploreSeed, type PriceMeter, type RoutingPoolFallback, type RoutingPoolFallbackReason, type RoutingPoolRefusalReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, type PriceMeter, type RoutingPoolFallback, type RoutingPoolFallbackReason, type RoutingPoolRefusalReason, type SessionKind, affinityKey, sessionKey } from "@gray/routing";
 import { ENTRY_TRANSLATED_APIS } from "@gray/snapshot";
 import { POOL_FALLBACK_PRICE_CAP_BPS, type PrivatePoolFallbackRoutes, resolvePrivatePoolEntry } from "@gray/snapshot/rate-overlay";
 import { RESPONSES_FALLBACK, admissionOutputCap, selectTranslation, translationTargets } from "@gray/translation";
@@ -100,7 +100,6 @@ export function beginModel(run: ServeModelRun, index: number, model: string, las
   run.routing.crossBandFallback = false;
   run.routing.priceGuard = null;
   run.routing.nitro = false;
-  run.routing.exploreSeed = null;
   run.settlement.servedServiceTier = null;
   // The first model starts from the request's own state; a model served again (the relaxed floor's pass, intake.ts)
   // starts afresh like any later one.
@@ -912,9 +911,6 @@ export async function serveModel(run: ServeModelRun, given: GatewaySnapshot, key
   // it would stay on the attested route at its price.
   const sessionName = run.routing.preference.confidential ? `${sessionModel}:confidential` : sessionModel;
   run.routing.session = run.routing.preference.affinityAllowed() ? { key: sessionKey(kind, key.workspaceId, sessionName, protocol, id), kind } : null;
-  // Compute the UTC-hour-bucketed exploration seed once per model attempt from `now` so admission hold sizing
-  // (`admission.ts`) and ranking (`ranking.ts`) share the exact same seed even when a request crosses an hour boundary.
-  run.routing.exploreSeed = run.routing.session?.kind === "client" ? hourlyExploreSeed(run.routing.session.key, now) : null;
   // S22: a lane routes only what its VM is laid out for (`laneRoutes`), before anything weighs the routes.
   // A route with a tier is a candidate only for a request that opts in to it (`tierAdmitted`), except when
   // overlaid into a private pool (where the customer cannot see or target public route tiers).

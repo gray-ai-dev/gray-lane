@@ -15,12 +15,12 @@ import (
 
 // POST /v1/stack/proxy-check (design §8.1; the bridge op stack.proxy_checks, E1b): the entry asks egress to test
 // one of the relay's proxies from the VM, the network the relay's vendor calls leave from. The check dials the
-// proxy with a one-shot HTTP/1.1 transport (the same dial, the same proxy TLS and roots, CONNECT or SOCKS5 with
-// the spec's credentials through proxyFromContext, the same CONNECT answer rule), a tunnel to the vendor's API host
-// on 443, and the TLS handshake that verifies the vendor's certificate against egress's roots. It stays on HTTP/1.1
-// and sends nothing: the connection is closed in GotConn before any request or HTTP/2 preface bytes are written,
-// and the one-shot transport keeps no connection alive. No account credential is involved and no request reaches
-// the vendor.
+// proxy exactly as a vendor call through that proxy does: a clone of the proxied transport (the same dial, the
+// same proxy TLS and roots, CONNECT or SOCKS5 with the spec's credentials through proxyFromContext, the same
+// CONNECT answer rule), a tunnel to the vendor's API host on 443, and the TLS handshake that verifies the vendor's
+// certificate against egress's roots. It sends nothing: the connection is closed in GotConn, which net/http calls
+// before the request is handed to the connection's writer, and the clone keeps no connection alive. No account
+// credential is involved and no request reaches the vendor.
 //
 // The whole check is bounded by proxyConnectCap, the one-minute ceiling of a proxied vendor call's connect phase
 // (server.go); a check that has not finished by then is `timeout`. The answer is always 200
@@ -133,7 +133,7 @@ func (s *server) checkProxy(ctx context.Context, spec *egressSpec, host string) 
 		code := proxyCheckCode(err, spec.kind, int(connectStatus.Load()), handshakes.Load(), timedOut.Load())
 		return proxyCheckAnswer{Outcome: "failed", Code: &code}
 	}
-	transport := newTransport(s.cfg.proxied(), s.roots, s.dial, false)
+	transport := s.proxiedTransport.Clone()
 	transport.DisableKeepAlives = true
 	defer transport.CloseIdleConnections()
 	var connectStatus atomic.Int64

@@ -6,7 +6,7 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { Placement } from "@gray/content";
 import { ApiError } from "@gray/errors";
-import { BodyScanTrapError, type FusedBodyScan, type Json, type JsonObject, isObject } from "@gray/json";
+import { type Json, type JsonObject, isObject } from "@gray/json";
 import { API_FORWARD_HEADER, type TicketUseOutcome } from "@gray/lane-wire";
 import { requestLimit } from "@gray/limits";
 import { MODEL_CHECK_WORKSPACE_ID } from "@gray/model-check/identity";
@@ -26,7 +26,7 @@ import { verifiableViaApi } from "../lane/api-arrival.ts";
 import { confidentialNamesRefusal, confidentialRequestRefusal } from "../confidential.ts";
 import { LARGE_BODY_RETRY_AFTER_SECONDS, VM_BODY_LIMIT_SOURCE, intakeBodyBudget, laneRawBodyCap, gatewayMemoryCapacityError, holdJsonParsed, laneJsonParsedBounds, type JsonBodyRefusal, JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge } from "../lane/body-limits.ts";
 import { jsonTextValues } from "../lane/json-values.ts";
-import { logBodyScanTrapped, noteLargeBodyWaited, warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
+import { noteLargeBodyWaited, warnJsonBodyRejected, warnLargeBodyConcurrencyRejected } from "../lane/bridge-budgets.ts";
 import { laneDuplicateKey, laneRoutingInBody, laneRoutingParamsInBody, laneSafeLog, laneToolHandlesUnsupported } from "../lane/hooks.ts";
 import { type TicketRefusal, type TicketStoreUnavailable, checkTicket, ticketHeader, ticketUseVerdict } from "../model-check.ts";
 import { type ParsedRequest, hasDuplicateKeysBytes, parseHeld, parseStored } from "../parse.ts";
@@ -199,6 +199,8 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
   const { cfg, clock } = run.deps;
   run.admitting.admission = "body";
   const limit = Number(requestLimit(run.protocol));
+  // Whether the body can hold a tool-call id handle, as it arrives (tool-ids.ts): one without is not walked.
+  const handles = new HandleWatch();
   // The confidential lane reads no spooled body (design v2 §A, B3, B5): its cap is the smaller of
   // the API's own limit and the lane's (the tier A/B boundary until measured), and `readBody` answers
   // the existing 413 `request_body_limit` above it once `spool` is undefined. The bytes are kept
@@ -214,8 +216,6 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     ...(run.deps.largeBodyMaxConcurrent === undefined ? {} : { workerLargeBodyMaxConcurrent: run.deps.largeBodyMaxConcurrent }),
     onLargeBodyRejected: (reason) => warnLargeBodyConcurrencyRejected(LARGE_BODY_RETRY_AFTER_SECONDS, run.requestId, reason),
     onJsonBodyRejected: jsonBodyRejected(run),
-    layoutMaxBytes: parseMax,
-    onBodyScanTrapped: (stage) => logBodyScanTrapped(stage, run.requestId),
     wait: {
       now: run.deps.waitTimers === undefined ? clock : () => run.deps.waitTimers!.now(),
       ...(run.deps.waitTimers === undefined ? {} : { timers: run.deps.waitTimers }),
@@ -224,9 +224,6 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     },
   });
   const jsonReserve = budget.json;
-  // When the fused WASM body scanner runs in `weigh`, it computes `mayHoldHandles` in the same pass;
-  // otherwise `HandleWatch` watches chunks as they arrive (tool-ids.ts).
-  const handles = jsonReserve.finishScan === undefined ? new HandleWatch() : null;
   // The client's upload and its spool are REQUEST_BODY_MS's, not the pre phase's.
   run.facts.bodyDeadline = clock() + cfg.requestBodyMs;
   run.budget.pause();
@@ -244,7 +241,7 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     },
     lane === null ? run.io.content : undefined,
     (bytes) => run.retained.set("request_body", bytes),
-    handles === null ? undefined : (chunk) => handles.push(chunk),
+    (chunk) => handles.push(chunk),
   );
   run.budget.resume();
   if (!read.ok) {
@@ -253,25 +250,12 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
     return refuse(run, read.error, "body");
   }
   const body = read.body;
-  let preScan: FusedBodyScan | undefined;
   if (body.tier === "C") {
     jsonReserve.release();
-  } else {
-    if (!jsonReserve.settle(body.length)) {
-      jsonReserve.release();
-      run.retained.set("request_body", 0);
-      return refuse(run, gatewayMemoryCapacityError(), "body");
-    }
-    if (jsonReserve.finishScan !== undefined) {
-      try {
-        preScan = jsonReserve.finishScan(body.bytes);
-      } catch (error) {
-        jsonReserve.release();
-        run.retained.set("request_body", 0);
-        if (error instanceof BodyScanTrapError) return refuse(run, new ApiError(500, "internal_error"), "body");
-        throw error;
-      }
-    }
+  } else if (!jsonReserve.settle(body.length)) {
+    jsonReserve.release();
+    run.retained.set("request_body", 0);
+    return refuse(run, gatewayMemoryCapacityError(), "body");
   }
   const bodyRead = clock();
   run.facts.requestComplete = true;
@@ -281,9 +265,9 @@ export async function receive(run: IntakeRun, snapshot: GatewaySnapshot, key: Ke
   run.retained.set("request_body", body.tier === "C" ? 0 : body.length);
   if (run.lane !== null) run.laneRelays.laneReceived = body.tier === "C" ? null : body.bytes;
   bodyContent(run, body);
-  run.facts.mayHoldHandles = preScan !== undefined ? preScan.mayHoldHandles : (handles?.found ?? false);
+  run.facts.mayHoldHandles = handles.found;
   if (!(await heavyTurn(run, "parse"))) return refuse(run, new ApiError(499, "client_cancelled"), "body");
-  return afterBody(run, snapshot, key, body, bodyRead, preScan);
+  return afterBody(run, snapshot, key, body, bodyRead);
 }
 
 /**
@@ -356,7 +340,7 @@ export function laneBodyHoldsHandles(run: IntakeRun, bytes: Uint8Array, parsed: 
   return handlesInSpan(run.protocol, member, bytes, span.valueStart, span.valueEnd).sites.length > 0;
 }
 
-export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: KeyRecord, body: Body, bodyRead: number, preScan?: FusedBodyScan): Promise<Response> {
+export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: KeyRecord, body: Body, bodyRead: number): Promise<Response> {
   const { cfg } = run.deps;
   const protocol = run.protocol;
   run.admitting.admission = "parse";
@@ -401,10 +385,7 @@ export async function afterBody(run: IntakeRun, snapshot: GatewaySnapshot, key: 
   const parsed =
     body.tier === "C"
       ? await spoolRead(run, () => parseStored(protocol, spoolOpener(run, body), cfg.bodyParseMaxBytes, run.facts.pathModel, cfg.bodyRawMaxBytes, take))
-      : parseHeld(protocol, body.tier, body.bytes, run.facts.pathModel, cfg.bodyParseMaxBytes, take, {
-          detectDuplicates: run.lane !== null,
-          ...(preScan === undefined ? {} : { preScan }),
-        });
+      : parseHeld(protocol, body.tier, body.bytes, run.facts.pathModel, cfg.bodyParseMaxBytes, take, { detectDuplicates: run.lane !== null });
   if (parsed instanceof ApiError) return refuse(run, parsed, preferenceRefused ? "preference" : "parse");
   if (body.tier !== "C") {
     run.facts.requestBody = body.bytes;

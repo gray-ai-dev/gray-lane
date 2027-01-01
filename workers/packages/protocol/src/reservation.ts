@@ -13,7 +13,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { type Json, asStr, get, isArray, isObject, sortedKeys } from "@gray/json";
 import { type Protocol, isGeneration } from "./types.ts";
-import { type Counting, NO_COUNTING, geminiImages, geminiImagesName, imageBoundFamily, isUnboundedTopLevelMember, satAdd, scan } from "./images.ts";
+import { type Counting, NO_COUNTING, geminiImages, geminiImagesName, imageBoundFamily, satAdd, scan } from "./images.ts";
 import { anthropicCache, hashSetting, promptBlocks, settingLen, u64le, unitFields } from "./prompt.ts";
 
 /**
@@ -38,51 +38,6 @@ export class Unbounded extends Error {
   constructor() {
     super("the request refers to input its body does not carry");
   }
-}
-
-/** Top-level non-unit settings holding opaque tags, legacy tool schemas, or output schemas rather than input media. */
-function isOpaqueTopLevelSetting(protocol: Protocol, key: string): boolean {
-  if (
-    key === "metadata" ||
-    key === "client_metadata" ||
-    key === "response_format" ||
-    key === "functions" ||
-    key === "guided_json" ||
-    key === "json_schema"
-  ) {
-    return true;
-  }
-  if (protocol === "open_ai_responses" && key === "text") return true;
-  if (protocol === "anthropic_messages" && (key === "output_format" || key === "output_config")) return true;
-  if (protocol === "gemini" && key === "labels") return true;
-  return false;
-}
-
-/** Whether a top-level non-unit setting carries an external file/media reference. */
-function topLevelSettingUnbounded(protocol: Protocol, key: string, value: Json): boolean {
-  if (isOpaqueTopLevelSetting(protocol, key)) return false;
-  if (key === "extra_body" && isObject(value)) {
-    for (const innerKey of sortedKeys(value)) {
-      if (isOpaqueTopLevelSetting(protocol, innerKey)) continue;
-      if (isUnboundedTopLevelMember(innerKey, value[innerKey] as Json)) return true;
-    }
-    return false;
-  }
-  if (protocol === "gemini" && (key === "generationConfig" || key === "generation_config") && isObject(value)) {
-    for (const innerKey of sortedKeys(value)) {
-      if (
-        innerKey === "responseSchema" ||
-        innerKey === "response_schema" ||
-        innerKey === "responseJsonSchema" ||
-        innerKey === "response_json_schema"
-      ) {
-        continue;
-      }
-      if (isUnboundedTopLevelMember(innerKey, value[innerKey] as Json)) return true;
-    }
-    return false;
-  }
-  return isUnboundedTopLevelMember(key, value);
 }
 
 /** `output_limit_field`: the request's output limit, which bills no input. */
@@ -298,8 +253,8 @@ export class PromptUnits {
     for (const key of sortedKeys(body)) {
       if (units.includes(key)) continue;
       const value = body[key] as Json;
-      // A setting that refers to a file or remote media carries input no earlier turn's bill stands for.
-      if (topLevelSettingUnbounded(protocol, key, value)) throw new Unbounded();
+      // A setting that refers to a file carries input no earlier turn's bill stands for.
+      if (scan(value, NO_COUNTING).unbounded) throw new Unbounded();
       rest = satAdd(rest, BigInt(settingLen(key, value)));
       if (shape === null || outputLimitField(protocol, key) || key === "stream" || key === "stream_options") continue;
       // Gemini's output limit sits in its generation settings.

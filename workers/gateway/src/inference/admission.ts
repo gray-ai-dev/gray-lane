@@ -10,7 +10,7 @@ import { type BilledInput, type DebtTerms, type KeySpend, MAX_REFITS, type RateB
 import { fallbackRequestId, requestKey as ledgerRequestKey } from "@gray/ledger-keys";
 import { type CanonicalRequest, Overlay, type PromptUnits, type Protocol, type RequestedPricingFeatures, capOverlay, extractPricingFeatures, requestCompacts } from "@gray/protocol";
 import { debtBreakerRead, listsRoute, routeTierOf } from "@gray/snapshot";
-import { DEFAULT_ROUTING_POLICY, isNitroRouteTier, type PriceMeter, type RoutingPoolRefusalReason } from "@gray/routing";
+import { DEFAULT_ROUTING_POLICY, isNitroRouteTier, sessionSeed, type PriceMeter, type RoutingPoolRefusalReason } from "@gray/routing";
 import { admitOnce } from "../admission.ts";
 import { billedInputOf } from "../billed.ts";
 import type { Body } from "../body.ts";
@@ -44,7 +44,7 @@ import { type MixedPriceResult, MixedTranslationPool, priceMixedRoutes } from ".
 import { translationSourceForLane } from "./zdr.ts";
 import { stackPlan } from "./stack-peer.ts";
 import { laneRoutes, rankRegion, stackRoute } from "./stack-routes.ts";
-import { presetFloor, pricedAtMsOf, rankingFeedAt, requestExploreSeed } from "./state.ts";
+import { presetFloor, pricedAtMsOf, rankingFeedAt } from "./state.ts";
 import type { ModelResult } from "./types.ts";
 import { gatewayMemoryCapacityError } from "../lane/body-limits.ts";
 import { isolateUnfunded } from "../unfunded.ts";
@@ -1254,9 +1254,9 @@ async function pricedRoutes(
     params: rankedParams(run),
     policy,
     seed: requestKey,
-    // Matches ranking.ts (`requestExploreSeed`: precomputed UTC-hour client seed, or `requestKey` otherwise) so hold
-    // sizing and exploration agree even across a UTC hour boundary.
-    exploreSeed: requestExploreSeed(run, requestKey, now),
+    // As ranking.ts seeds it, so the hold covers the route the request may explore. A session whose route declined draws
+    // by the request key there: should that draw explore a route not sized for here, the in-window pick keeps the head.
+    ...(run.routing.session?.kind === "client" ? { exploreSeed: sessionSeed(run.routing.session.key) } : {}),
     floorIsPreset: presetFloor(run) !== null && !run.routing.crossBandFallback,
     nowMs: now,
     sessionHit: run.routing.crossBandFallback,

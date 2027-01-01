@@ -22,15 +22,14 @@ import (
 // passes the connection on from its first byte. It ends no TLS and holds no key.
 //
 //   - A replica's own name (lane-3) goes to that replica alone, whatever its role: the release tool asks by it.
-//   - Any other name is the one all share. It goes to the ready replica with the fewest connections, in turn when
-//     several have as few. One that serves and is not ready, as after a start, gets it only while none is. Only a connection that could not be made at all is tried at the next replica.
+//   - Any other name is the one all share. It goes to the serving replica with the fewest connections, in turn when
+//     several have as few. Only a connection that could not be made at all is tried at the next replica.
 //   - With no replica left to serve it, a connection for the shared name is reset. The front goes on listening, for a
 //     replica that drains is still asked by its own name: a load balancer's check that only connects sees nothing of it,
 //     so the check must ask for /readyz by the shared name.
 //   - It listens once it has learned a name, and while one replica at least takes connections.
 //
-// A replica says its name and its role on /healthz, and on /readyz whether it can take new customers: its routes are warm,
-// its relays connected, its slots for large bodies free (docs/design/entry-replicas.md section 13). Its certificate is not checked there: the answer decides only where
+// A replica says its name and its role on /healthz. Its certificate is not checked there: the answer decides only where
 // ciphertext goes, and a client checks the certificate itself.
 
 const (
@@ -55,15 +54,13 @@ const (
 	standingGone standing = iota
 	// It says itself that it does not serve: it drains or stops. Its own name still reaches it.
 	standingOut
-	// It served, and did not answer the last probe in time: overloaded, or stuck. Used when no other is better.
+	// It served, and did not answer the last probe in time: overloaded, or stuck. Used when none serves.
 	standingSilent
-	// It serves, and says that it is not ready. Used when none is.
-	standingUnready
 	standingServing
 )
 
 func (s standing) String() string {
-	return [...]string{"gone", "out", "silent", "unready", "serving"}[s]
+	return [...]string{"gone", "out", "silent", "serving"}[s]
 }
 
 type frontSet struct {
@@ -221,6 +218,8 @@ func (f *frontSets) dial(name string) (*net.TCPConn, *frontSet) {
 
 // serve passes one client on; `join` is what the front does with a connection and its replica's (front.go, front_observe.go).
 func (f *frontSets) serve(client *net.TCPConn, join func(client, lane *net.TCPConn)) {
+	f.open.Add(1)
+	defer f.open.Done()
 	name, read, whole := serverNameOf(client)
 	if !whole {
 		reset(client)
@@ -266,9 +265,8 @@ func (f *frontSets) probeAll(ctx context.Context) bool {
 func (f *frontSets) learned(s *frontSet, now standing, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if now == standingSilent && name == "" && s.standing < standingSilent {
-		// One that said it stops, or never served: silence does not make it better than that. With a name it said just now
-		// that it serves, and only whether it is ready did not come in time.
+	if now == standingSilent && s.standing < standingSilent {
+		// One that said it stops, or never served: silence does not make it better than that.
 		now = standingOut
 	}
 	if s.standing == now && (name == "" || name == s.name) {
@@ -291,36 +289,31 @@ func (f *frontSets) learned(s *frontSet, now standing, name string) {
 	f.logger.Log(context.Background(), level, peerlinkFrontSetEvent, slog.String("set", s.addr), slog.String("name", s.name), slog.String("standing", now.String()), slog.Bool("name_twice", twice > 1))
 }
 
-// probeReplica asks a replica's /healthz for its role and its name, and one that serves whether it is ready, on the same
-// connection.
+// probeReplica asks a replica's /healthz for its role and its name.
 func probeReplica(ctx context.Context, addr string) (standing, string) {
-	// See the file comment: nothing is trusted for these answers.
-	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: transport}
-	// get is the answer's status and body, or no status and what it means that there is none.
-	get := func(path string) (int, []byte, standing) {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+path, nil)
-		if err != nil {
-			return 0, nil, standingGone
-		}
-		answer, err := client.Do(request)
-		var body []byte
-		if err == nil {
-			body, err = io.ReadAll(io.LimitReader(answer.Body, frontHealthMost))
-			_ = answer.Body.Close()
-		}
-		switch {
-		case err == nil:
-			return answer.StatusCode, body, standingOut
-		case ctx.Err() != nil:
-			return 0, nil, standingSilent
-		}
-		return 0, nil, standingGone
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{
+		DisableKeepAlives: true,
+		// See the file comment: nothing is trusted for this answer.
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/healthz", nil)
+	if err != nil {
+		return standingGone, ""
 	}
-	status, body, none := get("/healthz")
-	if status == 0 {
-		return none, ""
+	answer, err := client.Do(request)
+	if err != nil {
+		if ctx.Err() != nil {
+			return standingSilent, ""
+		}
+		return standingGone, ""
+	}
+	defer func() { _ = answer.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(answer.Body, frontHealthMost))
+	if err != nil {
+		if ctx.Err() != nil {
+			return standingSilent, ""
+		}
+		return standingGone, ""
 	}
 	var health struct {
 		Replica *struct {
@@ -336,17 +329,10 @@ func probeReplica(ctx context.Context, addr string) (standing, string) {
 	if origin, err := url.Parse(health.Replica.Origin); err == nil {
 		name = strings.ToLower(origin.Hostname())
 	}
-	if status != http.StatusOK || health.Replica.Role != "serving" {
+	if answer.StatusCode != http.StatusOK || health.Replica.Role != "serving" {
 		return standingOut, name
 	}
-	switch ready, _, none := get("/readyz"); ready {
-	case 0:
-		return none, name
-	case http.StatusOK:
-		return standingServing, name
-	default:
-		return standingUnready, name
-	}
+	return standingServing, name
 }
 
 // run serves `open`'s listener while probeAll says so, and closes it while it does not. Connections already made go on.
@@ -389,10 +375,7 @@ func (f *frontSets) run(ctx context.Context, open func() (net.Listener, error), 
 				return err
 			}
 			l, served = opened, make(chan error, 1)
-			// Counted before the loop goes on: once it ended, the wait for them meets no new one.
-			go func() {
-				served <- acceptFront(opened, func(c *net.TCPConn) { f.open.Go(func() { f.serve(c, join) }) }, f.logger)
-			}()
+			go func() { served <- serveFront(opened, func(c *net.TCPConn) { f.serve(c, join) }, f.logger) }()
 			f.logger.Info(peerlinkFrontListenEvent, slog.Bool("open", true))
 		}
 		select {

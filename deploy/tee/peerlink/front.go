@@ -31,11 +31,6 @@ func listenAddr(addr string) string { return strings.TrimPrefix(addr, "*") }
 
 // serveFront hands each connection to join, on its own goroutine, until l closes.
 func serveFront(l net.Listener, join func(*net.TCPConn), logger *slog.Logger) error {
-	return acceptFront(l, func(conn *net.TCPConn) { go join(conn) }, logger)
-}
-
-// acceptFront gives each connection to take, which returns at once, until l closes. No take runs after it returned.
-func acceptFront(l net.Listener, take func(*net.TCPConn), logger *slog.Logger) error {
 	for {
 		conn, err := l.Accept()
 		if errors.Is(err, net.ErrClosed) {
@@ -46,7 +41,7 @@ func acceptFront(l net.Listener, take func(*net.TCPConn), logger *slog.Logger) e
 			time.Sleep(frontAcceptRetry)
 			continue
 		}
-		take(conn.(*net.TCPConn))
+		go join(conn.(*net.TCPConn))
 	}
 }
 

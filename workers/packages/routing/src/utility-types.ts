@@ -5,8 +5,8 @@
  *
  * Mirrored by crates/gray-gateway/src/utility_types.rs; the server is the reference.
  */
-import type { BufferedFigures, BufferedPoint } from "../../perf-metrics/src/buffered.ts";
-import type { DecodeTokensPerSecond } from "../../perf-metrics/src/facts.ts";
+import type { BufferedFigures, BufferedPoint } from "@gray/perf-metrics/buffered";
+import type { DecodeTokensPerSecond } from "@gray/perf-metrics/facts";
 import { STANDARD_WORKLOAD } from "./price-band.ts";
 
 /** The four presets of the routing parameter design (appendix A). */
@@ -420,27 +420,6 @@ export interface RecordSummary {
   readonly at: number | null;
   /** The buffered estimate (r24): absent before the route's first buffered point and from a root of an earlier release. */
   readonly est?: SummaryEstimate;
-  /**
-   * Last TTFT merge time when `avail.at` has advanced more than `STALE_TTFT_MS` past `ttft.at` (e.g. non-TTFT model
-   * checks or failures keeping `at` fresh while TTFT is stale). Absent when TTFT is fresh or withheld, so peer-gated
-   * expiry (`expireStaleMetrics`) can expire stale TTFT when an active peer exists without collapsing all-stale models.
-   */
-  readonly ttftAt?: number;
-  /**
-   * Last throughput merge time when `avail.at` has advanced more than `STALE_TPS_MS` past `tps.at` without streamed
-   * TTFT samples outrunning `tps.at`. Absent when TPS is fresh or withheld, allowing peer-gated expiry without
-   * collapsing all-stale models.
-   */
-  readonly tpsAt?: number;
-  /**
-   * Set when a previously warm route (`ttftCount >= STALE_RESET_MIN_WEIGHT`) reset its stale TTFT histogram after a
-   * `> STALE_TTFT_MS` gap and has accumulated fewer than `STALE_RESET_MIN_WEIGHT` fresh samples. Absent otherwise.
-   * Treated as non-fresh by `expireStaleMetrics` so a single outlier cannot dictate latency when an active peer exists,
-   * while still allowing a single-route or all-stale model to keep its fresh sample without deadlocking on `fixed`.
-   */
-  readonly ttftWarming?: true;
-  /** Symmetric post-reset warmup tag for throughput (`tpsCount >= STALE_RESET_MIN_WEIGHT`, fresh `tps.n < 4`). */
-  readonly tpsWarming?: true;
 }
 
 /**
@@ -449,7 +428,7 @@ export interface RecordSummary {
  * (`Ranker.scoringSummary`: a `streamedText` figure of its own record, or the feed adapter's of a fed one). No decode
  * totals: nothing that scores a route can make a speed of its own from them.
  */
-export type ScoringSummary = Pick<RecordSummary, "s" | "f" | "ttftP50" | "ttftP90" | "ttftP99" | "ttftCount" | "tpsCount" | "at" | "est" | "ttftAt" | "tpsAt" | "ttftWarming" | "tpsWarming"> & {
+export type ScoringSummary = Pick<RecordSummary, "s" | "f" | "ttftP50" | "ttftP90" | "ttftP99" | "ttftCount" | "tpsCount" | "at" | "est"> & {
   readonly measuredTps: DecodeTokensPerSecond | null;
 };
 
@@ -546,9 +525,8 @@ export interface UtilityInput {
   readonly seed: string;
   /**
    * Independent seed for bounded exploration draws (`"unselected"`, `"unselected:pick"`). Defaults to `seed` when
-   * absent; callers pass an hour-bucketed client session seed (`hourlyExploreSeed`, computed once per request so
-   * admission and ranking agree across hour boundaries and all entry replicas agree within an hour) for `client`
-   * sessions, and `requestKey` for non-client traffic (`cache` / `key` / sessionless) and declined-session redraws.
+   * absent; callers pass `requestKey` for non-explicit sessions (`key` / `cache`) so exploration is independent across
+   * requests and conversations.
    */
   readonly exploreSeed?: string;
   /**

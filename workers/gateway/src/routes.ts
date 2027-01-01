@@ -26,7 +26,6 @@ import {
   evaluateOfficialReferenceAnchor,
   exceedsDefaultPriceOverflowGuard,
   excludesEveryRankedCandidate,
-  expireStaleMetrics,
   explorePriceCap,
   failedConstraint,
   idleDecayed,
@@ -1281,17 +1280,14 @@ const UNPRICED: RoutePrice = { meter: "tokens", input: 0n, output: 0n, cacheRead
  * `routes`, a request's of one model, and their population as the formula reads them (docs/utility-routing.md "The
  * rankers"): each route's rank key in the request's mode, operator, protocol and customer price, what the formula reads
  * of its record at its capacity key and whether its circuit for that key is open, as the snapshot's ranker holds them
- * (`scoringSummary`, `circuitOf`), with availability counts decayed (`idleDecayed`) and stale or post-reset warming
- * TTFT/throughput/buffered estimates expired to `nowMs` when at least one active closed-circuit peer on the same model
- * and protocol holds fresh data (`expireStaleMetrics`: the one place they are, so the formula, the checks, the standing
- * and the record view read the same). Each key is in the route's egress region (`regionOf`, the gateway's own by default): an entry reads its
+ * (`scoringSummary`, `circuitOf`), the record's availability counts decayed to `nowMs` (@gray/routing `idleDecayed`: the one
+ * place they are, so the formula, the checks, the standing and the record view read the same). Each key is in the route's egress region (`regionOf`, the gateway's own by default): an entry reads its
  * endpoint routes' circuits under the keys their attempts take permits under; the record is the endpoint root's, one for
  * every region.
  */
 export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Route[], nowMs: number, stream: boolean, regionOf?: RankRegionOf, feedAt = nowMs): UtilityRoutes {
   const ranker = rankerFor(snapshot, nowMs, feedAt);
-  const policy = snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY;
-  const decay = policy.record;
+  const decay = (snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY).record;
   const read = (capacityKey: string) => {
     const summary = ranker.scoringSummary(capacityKey);
     return summary === null ? null : idleDecayed(summary, nowMs, decay);
@@ -1317,9 +1313,8 @@ export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Rout
     if (!keyed.has(route.key)) keyed.set(route.key, route);
   }
   const model = routes[0]?.record.model;
-  const rawPopulation = model === undefined ? [] : snapshot.routes.filter((r) => r.model === model && routeServes(r.expiresAt, nowMs)).map((r) => keyed.get(rankKeyOf(r, stream, regionOf?.(r))) ?? of(r, UNPRICED));
-  const settled = expireStaleMetrics([...keyed.values()], rawPopulation, nowMs, policy.start);
-  return { routes: settled.routes, population: settled.population, feedAvailable: feedAvailable(snapshot, feedAt) };
+  const population = model === undefined ? [] : snapshot.routes.filter((r) => r.model === model && routeServes(r.expiresAt, nowMs)).map((r) => keyed.get(rankKeyOf(r, stream, regionOf?.(r))) ?? of(r, UNPRICED));
+  return { routes: [...keyed.values()], population, feedAvailable: feedAvailable(snapshot, feedAt) };
 }
 
 /** `route` passes the request's constraints and price cap (`failedConstraint`), as a due probe must (docs "Draw and order"). */

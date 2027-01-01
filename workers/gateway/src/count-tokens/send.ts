@@ -7,7 +7,7 @@ import { COUNT_REPLY_LIMIT } from "@gray/protocol";
 import { egressBodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
 import { VM_BODY_LIMIT_SOURCE, cfCountTokensBodyCap, laneRawBodyCap, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
-import { egressOwnAnswer, egressRefused, egressSentNothing, emitUpstreamEdgeBlockedLog, forwardedStream, laneOutcomeWord, latencyBand } from "../lane/hooks.ts";
+import { egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneOutcomeWord, latencyBand } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
@@ -151,19 +151,6 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
       }
 
       const classified = classify(status, headerReader(response.headers), errBytes, classifyContext(run, model, route, restoredPairs), elapsed, clock());
-      if (classified.outcome.edgeBlocked === true && classified.outcome.edgeBlockCode !== undefined) {
-        emitUpstreamEdgeBlockedLog({
-          requestId: run.requestId,
-          endpointId: route.record.endpointId,
-          cfCode: classified.outcome.edgeBlockCode,
-          workspaceId: run.key?.workspaceId ?? null,
-          attempt: run.attempts.length,
-          lane:
-            run.lane === null
-              ? null
-              : { affinityKey: run.lane.state?.affinityKey, affinityKeySource: run.lane.state?.affinityKeySource, nowMs: run.deps.clock() },
-        });
-      }
       const counted = countStep(classified.outcome, unvouched, repeatedConnect);
       // A relay route reaches only an official vendor's API, which counts tokens: a count path missing there is its failure.
       const step = counted === "uncounted" && laneContext?.kind === "relay" ? "next" : counted;

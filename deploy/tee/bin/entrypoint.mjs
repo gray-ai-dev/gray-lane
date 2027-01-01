@@ -2248,85 +2248,6 @@ export function superviseClientFront({ start, now = defaultMonoNow, sleep = defa
   };
 }
 
-/** How often an entry says what its workerd and its machine used of the processor. */
-export const CPU_REPORT_MS = 60_000;
-/** Linux counts processor time in ticks of a hundredth of a second (USER_HZ), on every architecture the image runs on. */
-const TICK_MS = 10;
-
-/** utime and stime of a /proc/<pid>/stat or /proc/<pid>/task/<tid>/stat line, in ms. The name before them may hold spaces and parentheses. */
-function ticksOf(stat) {
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  return (Number(fields[11]) + Number(fields[12])) * TICK_MS;
-}
-
-/**
- * What process `pid` and the machine have used of the processor since each began, in ms: the process, each of its threads, the
- * machine's cores together, and how many they are (/proc/stat is the machine's own in a container). Null where /proc has
- * no answer: the process is gone, or this is no Linux.
- */
-export function cpuReading(pid, { readText = (path) => readFileSync(path, "utf8"), list = readdirSync } = {}) {
-  try {
-    const threads = new Map();
-    for (const tid of list(`/proc/${pid}/task`)) {
-      try {
-        threads.set(tid, ticksOf(readText(`/proc/${pid}/task/${tid}/stat`)));
-      } catch {
-        // It ended since the list was read.
-      }
-    }
-    const lines = readText("/proc/stat").split("\n");
-    // user nice system idle iowait irq softirq steal: all but idle and iowait.
-    const [user, nice, system, , , irq, softirq, steal] = lines[0].trim().split(/\s+/).slice(1).map(Number);
-    return {
-      pid,
-      workerdMs: ticksOf(readText(`/proc/${pid}/stat`)),
-      threads,
-      machineMs: (user + nice + system + irq + softirq + steal) * TICK_MS,
-      cores: lines.filter((line) => /^cpu\d/.test(line)).length,
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The line of two readings `ms` apart, or null where they cannot be compared (one is missing, or workerd was started again
- * between them). Shares are percents of one core: the Worker runs on one thread, so `busiest_thread_pct` near 100 is an
- * entry that is full, whatever the machine's other cores do.
- */
-export function cpuLine(before, after, ms) {
-  if (before === null || after === null || before.pid !== after.pid || !(ms > 0)) return null;
-  const pct = (used) => Math.round((100 * used) / ms);
-  let busiest = 0;
-  for (const [tid, used] of after.threads) busiest = Math.max(busiest, used - (before.threads.get(tid) ?? 0));
-  return {
-    level: "info",
-    event: "lane_cpu",
-    seconds: Math.round(ms / 1_000),
-    workerd_pct: pct(after.workerdMs - before.workerdMs),
-    busiest_thread_pct: pct(busiest),
-    machine_pct: pct(after.machineMs - before.machineMs),
-    cores: after.cores,
-  };
-}
-
-/** Logs `cpuLine` every CPU_REPORT_MS for the process `pid()` names, null while none runs. Returns what stops it; it keeps no process alive. */
-export function reportCpu({ pid, log = console.log, now = defaultMonoNow, read = cpuReading, every = setInterval }) {
-  const take = () => {
-    const running = pid();
-    return { at: now(), reading: running === null ? null : read(running) };
-  };
-  let last = take();
-  const timer = every(() => {
-    const next = take();
-    const line = cpuLine(last.reading, next.reading, next.at - last.at);
-    last = next;
-    if (line !== null) log(JSON.stringify(line));
-  }, CPU_REPORT_MS);
-  timer.unref?.();
-  return () => clearInterval(timer);
-}
-
 /** The least total memory of a machine whose entry may have the wide limits of large bodies: `tdx.large` has 8 GiB, `tdx.medium` 4. */
 export const WIDE_BODIES_MEMORY_BYTES = 7 * 1024 ** 3;
 
@@ -2925,7 +2846,6 @@ if (isMainModule()) {
     // ER9 as revised: the Worker's POST /stop stops workerd for good.
     const stopper = replicaStop === null ? null : entryStopper({ workerd: () => (state.running ? state.child : null) });
     if (stopper !== null) replicaStop.endpoint.attach(() => stopper.stop());
-    if (replicaStop !== null) reportCpu({ pid: () => (state.running ? (state.child?.pid ?? null) : null) });
     const code = await superviseWorkerd({
       first,
       restart: () => track(restart()),

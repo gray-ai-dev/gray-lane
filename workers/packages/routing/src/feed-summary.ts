@@ -26,11 +26,6 @@ export interface FedRecord {
  */
 export function fedRecord(summary: RecordSummary): FedRecord {
   const { est } = summaryEstimateOf(summary.est);
-  const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-  const ttftAt = count(summary.ttftAt) ? summary.ttftAt : undefined;
-  const tpsAt = count(summary.tpsAt) ? summary.tpsAt : undefined;
-  const ttftWarming = summary.ttftWarming === true ? true : undefined;
-  const tpsWarming = summary.tpsWarming === true ? true : undefined;
   const scoring: ScoringSummary = {
     s: summary.s,
     f: summary.f,
@@ -41,10 +36,6 @@ export function fedRecord(summary: RecordSummary): FedRecord {
     tpsCount: summary.tpsCount,
     at: summary.at,
     ...(est === undefined ? {} : { est: Object.freeze(est) }),
-    ...(ttftAt === undefined ? {} : { ttftAt }),
-    ...(tpsAt === undefined ? {} : { tpsAt }),
-    ...(ttftWarming === undefined ? {} : { ttftWarming }),
-    ...(tpsWarming === undefined ? {} : { tpsWarming }),
     measuredTps: decodeRate({ tokens: summary.tokens, decodeMs: summary.decodeMs }),
   };
   return { scoring: Object.freeze(scoring), tokens: summary.tokens, decodeMs: summary.decodeMs };
@@ -65,10 +56,6 @@ export function fedSummary(held: FedRecord): RecordSummary {
     tpsCount: s.tpsCount,
     at: s.at,
     ...(s.est === undefined ? {} : { est: { ...s.est } }),
-    ...(s.ttftAt === undefined ? {} : { ttftAt: s.ttftAt }),
-    ...(s.tpsAt === undefined ? {} : { tpsAt: s.tpsAt }),
-    ...(s.ttftWarming === undefined ? {} : { ttftWarming: s.ttftWarming }),
-    ...(s.tpsWarming === undefined ? {} : { tpsWarming: s.tpsWarming }),
   };
 }
 
