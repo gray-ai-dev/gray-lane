@@ -14,7 +14,7 @@
 //     --deploy-env testnet \
 //     --tls-domain lane.example.com \
 //     --bridge-url https://lane-bridge.example.com \
-//     --keyset-not-after 1798761600 \
+//     --keyset-not-after <unix seconds, within 400 days> \
 //     --image ghcr.io/gray-ai-dev/gray-lane@sha256:<64 hex>
 //
 // and, when the deployment measures its own pick budget (D109'), `--scheduler-pick-ms <ms>`.
