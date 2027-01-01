@@ -1,6 +1,7 @@
 import { emitStructuredLog } from "@gray/config/wide-log";
 import type { KeyedPublicKey, SignedReceipt } from "@gray/attest";
 import { RECEIPT_OBJECT_MAX_BYTES, RECEIPTS_GET_MAX_KEYS, RECEIPTS_PUT_MAX_OBJECTS, type ReceiptObject } from "@gray/lane-wire";
+import { machineShare } from "./machine-share.ts";
 import type { StoredPeerAttempt } from "./peer-model.ts";
 import {
   attestationAad,
@@ -775,7 +776,7 @@ export class ReceiptPersister implements PersistedReceipts {
     // The key's own budget first, so one key cannot use up the replica's; then the replica's.
     const mine = (this.#keyLookups.get(owner) ?? []).filter((at) => now - at < 1_000);
     while (this.#lookupTimes.length > 0 && now - (this.#lookupTimes[0] as number) >= 1_000) this.#lookupTimes.shift();
-    if (mine.length >= RECALL_PER_KEY_PER_SECOND || this.#lookupTimes.length >= RECALL_PER_SECOND) {
+    if (mine.length >= RECALL_PER_KEY_PER_SECOND || this.#lookupTimes.length >= machineShare(RECALL_PER_SECOND)) {
       this.#counters.lookup_unavailable += 1;
       return { outcome: "unavailable" };
     }

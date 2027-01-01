@@ -11,6 +11,7 @@ import {
 import { EVIDENCE_GET_MAX_PIECES } from "@gray/lane-wire";
 import { hasQueryCredentials, keyHash } from "../auth.ts";
 import { QUERY_CREDENTIALS_UNSUPPORTED_MESSAGE } from "../customer-edge-auth.ts";
+import { machineRate, machineShare } from "./machine-share.ts";
 import { checkedInner } from "./peer-inner.ts";
 import type { StoredPeerAttempt } from "./peer-model.ts";
 import { keepsRule, PEER_RECEIPT_WITHHELD, peerReceiptVerdict } from "./peer-withheld.ts";
@@ -64,7 +65,7 @@ import type { LaneReceiptStore, StoredReceipt } from "./types.ts";
 export const PEERS_SEGMENT = "/peers/";
 export const ATTESTATION_SEGMENT = "/attestation";
 export const UPSTREAM_EVIDENCE_SEGMENT = "/upstream-evidence/";
-/** Per-key burst and refill of the evidence route: each answer is many bridge reads. */
+/** Per-key burst and refill of the evidence route: each answer is many bridge reads. Entries of one machine divide them. */
 export const EVIDENCE_BURST_LIMIT = 4;
 export const EVIDENCE_REFILL_SECONDS = 15;
 const SESSION_ID_FORM = /^[0-9a-f]{64}$/;
@@ -308,7 +309,7 @@ function evidenceGuardFor(deps: ReceiptRouteDeps): ReceiptRouteGuard {
   if (deps.evidenceGuard !== undefined) return deps.evidenceGuard;
   let guard = evidenceGuards.get(deps.receipts);
   if (guard === undefined) {
-    guard = new ReceiptRouteGuard(EVIDENCE_BURST_LIMIT, 1 / EVIDENCE_REFILL_SECONDS);
+    guard = new ReceiptRouteGuard(machineShare(EVIDENCE_BURST_LIMIT), machineRate(1 / EVIDENCE_REFILL_SECONDS));
     evidenceGuards.set(deps.receipts, guard);
   }
   return guard;
