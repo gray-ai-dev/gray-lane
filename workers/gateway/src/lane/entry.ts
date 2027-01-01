@@ -1959,7 +1959,7 @@ async function route(
   const path = declared?.path ?? url.pathname;
   if (!isPublicPath(path) && path !== HEALTH_PATH && path !== READY_PATH) return unmatched(request, cfg, url, path);
   if (path === HEALTH_PATH) return health(request, url, identity, state, warmerOf(state, env, cfg), peers, replica, warmBridge);
-  if (path === READY_PATH) return readiness(request, env, cfg, state, warmerOf(state, env, cfg), peers, replica);
+  if (path === READY_PATH) return readiness(request, env, cfg, state, warmerOf(state, env, cfg), peers, replica, (work) => ctx.waitUntil(work));
   if (path === ENTRY_REFUSALS_PATH) return entryRefusalsRoute(request, env, url, state);
   if (path === ATTESTATION_PATH) return attestation(request, env, url, state, identity);
   if (path.startsWith(RECEIPTS_PATH)) {
@@ -2305,11 +2305,12 @@ async function readiness(
   warmer: LaneRouteWarmer,
   peers: EntryPeers | null,
   replica: LaneEntryRole | null,
+  background: (work: Promise<unknown>) => void,
 ): Promise<Response> {
   if (request.method !== "GET") return methodNotAllowed(state.keysetDigest, "GET");
   // At most one ask of egress per EGRESS_PROBE_EVERY_MS, bounded by EGRESS_PROBE_TIMEOUT_MS (egress-watch.ts).
   const egress = egressWatchOf(state, env);
-  if (egress !== null) await egress.check();
+  if (egress !== null) await egress.check(background);
   // The lane's large-body slots: the same pool and limit its body reads take them under (body-limits.ts intakeBodyBudget).
   const pool = laneIsolateOnce().load.answers;
   const largeBodyMax = state.timing.largeBodyMaxConcurrent ?? (state.stack !== null ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT);
