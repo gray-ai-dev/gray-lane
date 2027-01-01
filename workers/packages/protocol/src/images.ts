@@ -455,11 +455,100 @@ function emptyMedia(): UnitMedia {
   };
 }
 
+/**
+ * Member names vendors read media from: a URL or inline data string, an object with `url`, `uri` or
+ * `data` (or `audio.id` for an earlier audio reply), or a list of either. Kept in parity with
+ * `deploy/tee/egress/stack_remote_media.go` (`stackMediaMembers`).
+ */
+export const REMOTE_MEDIA_MEMBERS: readonly string[] = Object.freeze([
+  "audio",
+  "audio_url",
+  "document_url",
+  "fileUri",
+  "file_uri",
+  "file_url",
+  "image",
+  "image_url",
+  "video",
+  "video_url",
+]);
+const REMOTE_MEDIA_MEMBER_SET: ReadonlySet<string> = new Set(REMOTE_MEDIA_MEMBERS);
+
+/**
+ * Content-part `type` values whose input size is bounded by their JSON bytes (or expanded from
+ * declared tool definitions for `tool_reference`). Any object at a typed content-part position
+ * whose `type` is absent, non-string or unlisted (and not a formula-counted image or plain-text
+ * `document`) is treated as unbounded input.
+ */
+export const KNOWN_TEXT_PART_TYPES: readonly string[] = Object.freeze([
+  "advisor_tool_result",
+  "bash_code_execution_tool_result",
+  "code_execution_tool_result",
+  "compaction",
+  "connector_text",
+  "encrypted_content",
+  "fallback",
+  "input_text",
+  "mcp_tool_result",
+  "mcp_tool_use",
+  "output_text",
+  "reasoning",
+  "reasoning_text",
+  "redacted_thinking",
+  "refusal",
+  "search_result",
+  "server_tool_use",
+  "summary_text",
+  "text",
+  "text_editor_code_execution_tool_result",
+  "thinking",
+  "tool_reference",
+  "tool_result",
+  "tool_search_tool_result",
+  "tool_use",
+  "web_fetch_tool_result",
+  "web_search_tool_result",
+]);
+const KNOWN_TEXT_PART_TYPE_SET: ReadonlySet<string> = new Set(KNOWN_TEXT_PART_TYPES);
+
+/** Allowed keys on a typeless plain-text content part such as `{"text": "hi"}`. */
+const TYPELESS_TEXT_PART_KEYS: ReadonlySet<string> = new Set([
+  "annotations",
+  "cache_control",
+  "citations",
+  "prompt_cache_breakpoint",
+  "text",
+]);
+
+/** Whether an object at a content-part position omits `type` and holds only plain text and text metadata. */
+function isTypelessTextPart(object: JsonObject): boolean {
+  if (Object.hasOwn(object, "type")) return false;
+  if (typeof get(object, "text") !== "string") return false;
+  for (const key of Object.keys(object)) {
+    if (!TYPELESS_TEXT_PART_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
+/** Explicit MIME type from a `data:<mime>[;...],...` URL, or undefined when absent or not a data URL. */
+function dataUrlMediaType(url: string): string | undefined {
+  if (url.length < 5 || url.slice(0, 5).toLowerCase() !== "data:") return undefined;
+  const rest = url.slice(5);
+  const comma = rest.indexOf(",");
+  if (comma < 0) return undefined;
+  const header = rest.slice(0, comma);
+  const semi = header.indexOf(";");
+  const mime = (semi < 0 ? header : header.slice(0, semi)).trim().toLowerCase();
+  return mime.length > 0 ? mime : undefined;
+}
+
 type Image = { kind: "inline"; payload: string } | { kind: "url" };
 
 /** `image_of`: an Anthropic `image` block, a Chat `image_url` part, a Responses `input_image`. */
 function imageOf(object: JsonObject): Image | undefined {
-  const url = (link: string): Image => {
+  const url = (link: string): Image | undefined => {
+    const mime = dataUrlMediaType(link);
+    if (mime !== undefined && !mime.startsWith("image/")) return undefined;
     const payload = dataUrlPayload(link);
     return payload === undefined ? { kind: "url" } : { kind: "inline", payload };
   };
@@ -469,11 +558,17 @@ function imageOf(object: JsonObject): Image | undefined {
       if (source === undefined) return undefined;
       switch (asStr(get(source, "type"))) {
         case "base64": {
+          const mediaType = asStr(get(source, "media_type"));
+          if (mediaType !== undefined && !mediaType.toLowerCase().startsWith("image/")) return undefined;
           const data = asStr(get(source, "data"));
           return data === undefined ? undefined : { kind: "inline", payload: data };
         }
-        case "url":
-          return { kind: "url" };
+        case "url": {
+          const link = asStr(get(source, "url"));
+          if (link === undefined) return undefined;
+          const mime = dataUrlMediaType(link);
+          return mime !== undefined && !mime.startsWith("image/") ? undefined : { kind: "url" };
+        }
         default:
           return undefined;
       }
@@ -494,6 +589,16 @@ function imageOf(object: JsonObject): Image | undefined {
   }
 }
 
+/** Whether an Anthropic `document` block carries only inline plain text or a nested content list. */
+function isTextDocument(object: JsonObject): boolean {
+  const source = get(object, "source");
+  if (!isObject(source)) return false;
+  const kind = asStr(get(source, "type"));
+  if (kind === "text") return true;
+  if (kind === "content") return isArray(get(source, "content"));
+  return false;
+}
+
 /** `inline_media`: media carried inline that no formula here counts ("image": a Gemini image). */
 function inlineMedia(object: JsonObject): "image" | "other" | undefined {
   const field = (value: Json, keys: readonly [string, string]) => {
@@ -511,34 +616,62 @@ function inlineMedia(object: JsonObject): "image" | "other" | undefined {
     return "other";
   }
   switch (asStr(get(object, "type"))) {
-    case "document": {
-      const source = get(object, "source");
-      if (source === undefined) return undefined;
-      const kind = asStr(get(source, "type"));
-      return kind === "text" || kind === "content" ? undefined : "other";
-    }
-    case "file": {
-      const fileData = get(get(object, "file"), "file_data");
-      return fileData !== undefined && fileData !== null ? "other" : undefined;
-    }
-    case "input_file": {
-      const fileData = get(object, "file_data");
-      return fileData !== undefined && fileData !== null ? "other" : undefined;
-    }
+    case "document":
+      return isTextDocument(object) ? undefined : "other";
+    case "file":
+    case "input_file":
     case "input_audio":
+      return "other";
+    case "image":
+    case "image_url":
+    case "input_image":
+      // Reached only when `imageOf` did not recognize a formula-bounded image (e.g. file-backed,
+      // missing/unknown source, or non-image data: MIME). Fails closed without setting `found.image`.
       return "other";
     default:
       return undefined;
   }
 }
 
-/** `refers`: a file by id or URL, a Responses `item_reference`, or a Chat assistant's earlier audio reply by id. */
-function refers(object: JsonObject): boolean {
-  for (const key of ["file_id", "file_url", "fileUri", "file_uri"]) {
-    if (typeof get(object, key) === "string") return true;
+function carriesMediaValue(key: string, value: Json): boolean {
+  if (typeof value === "string") return true;
+  if (isArray(value)) return value.some((item) => carriesMediaValue(key, item));
+  if (isObject(value)) {
+    if (
+      typeof get(value, "url") === "string" ||
+      typeof get(value, "uri") === "string" ||
+      typeof get(value, "data") === "string"
+    ) {
+      return true;
+    }
+    if (key === "audio") return typeof get(value, "id") === "string";
   }
-  if (get(object, "type") === "item_reference" && typeof get(object, "id") === "string") return true;
-  return typeof get(get(object, "audio"), "id") === "string";
+  return false;
+}
+
+/** Whether `key` is a `REMOTE_MEDIA_MEMBERS` name whose `value` carries media or a media address. */
+export function carriesMediaMemberValue(key: string, value: Json): boolean {
+  return REMOTE_MEDIA_MEMBER_SET.has(key) && carriesMediaValue(key, value);
+}
+
+/** Whether a top-level non-unit member carries an unbounded reference or remote media value. */
+export function isUnboundedTopLevelMember(key: string, value: Json): boolean {
+  if (key === "file_id") return typeof value === "string";
+  if (carriesMediaMemberValue(key, value)) return true;
+  return scan(value, NO_COUNTING).unbounded;
+}
+
+/** `refers`: a file by id or URL, a Responses `item_reference`, or a media/URL reference member. */
+function refers(object: JsonObject, skip: string | undefined): boolean {
+  if (skip !== "file_id" && typeof get(object, "file_id") === "string") return true;
+  const kind = asStr(get(object, "type"));
+  if (kind === "item_reference" && typeof get(object, "id") === "string") return true;
+  for (const key of REMOTE_MEDIA_MEMBERS) {
+    if (key === skip) continue;
+    const value = get(object, key);
+    if (value !== undefined && carriesMediaValue(key, value)) return true;
+  }
+  return false;
 }
 
 function markUnbounded(found: UnitMedia): void {
@@ -549,23 +682,55 @@ function markUnbounded(found: UnitMedia): void {
 /** `scan`: what `unit` holds besides text, at any depth, its images counted as `counting` says. */
 export function scan(unit: Json, counting: Counting): UnitMedia {
   const found = emptyMedia();
-  walk(unit, counting, found);
+  walk(unit, counting, found, false);
+  return found;
+}
+
+/**
+ * `scanContentPart`: `scan` at a typed content-part position (Chat `messages[].content[]`,
+ * Anthropic `system[]` / `messages[].content[]`, or nested tool/document content lists). Unknown or
+ * missing `type` values fail closed as unbounded.
+ */
+export function scanContentPart(part: Json, counting: Counting): UnitMedia {
+  const found = emptyMedia();
+  walk(part, counting, found, true);
   return found;
 }
 
 /** `scan_fields`: `scan` of an object without its own field `skip`. */
 export function scanFields(object: JsonObject, counting: Counting, skip: string): UnitMedia {
   const found = emptyMedia();
-  walkObject(object, counting, found, skip);
+  walkObject(object, counting, found, skip, false);
   return found;
 }
 
-function walk(value: Json, counting: Counting, found: UnitMedia): void {
-  if (isObject(value)) walkObject(value, counting, found, undefined);
-  else if (isArray(value)) for (const item of value) walk(item, counting, found);
+function walk(value: Json, counting: Counting, found: UnitMedia, asContentPart: boolean): void {
+  if (isObject(value)) walkObject(value, counting, found, undefined, asContentPart);
+  else if (isArray(value)) for (const item of value) walk(item, counting, found, false);
 }
 
-function walkObject(object: JsonObject, counting: Counting, found: UnitMedia, skip: string | undefined): void {
+function walkContentParts(items: readonly Json[], counting: Counting, found: UnitMedia): void {
+  for (const item of items) {
+    if (isObject(item)) walkObject(item, counting, found, undefined, true);
+    else if (isArray(item)) walk(item, counting, found, false);
+  }
+}
+
+function walkMemberValue(key: string, child: Json, counting: Counting, found: UnitMedia): void {
+  if (carriesMediaMemberValue(key, child) || (key === "file_id" && typeof child === "string")) {
+    markUnbounded(found);
+  } else {
+    walk(child, counting, found, false);
+  }
+}
+
+function walkObject(
+  object: JsonObject,
+  counting: Counting,
+  found: UnitMedia,
+  skip: string | undefined,
+  asContentPart: boolean,
+): void {
   const image = imageOf(object);
   if (image !== undefined) {
     found.image = true;
@@ -577,6 +742,20 @@ function walkObject(object: JsonObject, counting: Counting, found: UnitMedia, sk
       found.tokens = satAdd(found.tokens, familyTokens(counting.family, dimensions(image.payload)));
     } else {
       found.tokens = satAdd(found.tokens, familyTokens(counting.family, undefined));
+    }
+    const kind = asStr(get(object, "type"));
+    const consumed = kind === "image" ? "source" : "image_url";
+    for (const key of sortedKeys(object)) {
+      if (key === skip || key === "type" || key === consumed) continue;
+      walkMemberValue(key, object[key] as Json, counting, found);
+    }
+    const holder = get(object, consumed);
+    if (isObject(holder)) {
+      for (const key of sortedKeys(holder)) {
+        if (consumed === "image_url" && (key === "url" || key === "detail")) continue;
+        if (consumed === "source" && (key === "type" || key === "data" || key === "media_type" || key === "url")) continue;
+        walkMemberValue(key, holder[key] as Json, counting, found);
+      }
     }
     return;
   }
@@ -596,21 +775,80 @@ function walkObject(object: JsonObject, counting: Counting, found: UnitMedia, sk
       markUnbounded(found);
       found.geminiUncounted ||= counting.gemini !== undefined;
     }
+    for (const key of sortedKeys(object)) {
+      if (key === skip || key === "inlineData" || key === "inline_data") continue;
+      walkMemberValue(key, object[key] as Json, counting, found);
+    }
     return;
   }
   if (media === "other") {
     markUnbounded(found);
     return;
   }
-  if (refers(object)) markUnbounded(found);
+  if (refers(object, skip)) markUnbounded(found);
   const kind = asStr(get(object, "type"));
+  const textDocument = kind === "document" && isTextDocument(object);
+  if (
+    asContentPart &&
+    !textDocument &&
+    !isTypelessTextPart(object) &&
+    (kind === undefined || !KNOWN_TEXT_PART_TYPE_SET.has(kind))
+  ) {
+    markUnbounded(found);
+  }
   if (kind === "tool_reference") found.references.push(asStr(get(object, "tool_name")));
-  // A tool call's arguments are the model's own text, never media: a `file_id` there is data.
+  const hasContentParts =
+    typeof get(object, "role") === "string" ||
+    kind === "message" ||
+    kind === "tool_result" ||
+    kind === "search_result" ||
+    kind === "mcp_tool_result";
+  const hasToolOutputParts = kind === "function_call_output" || kind === "custom_tool_call_output";
+  const hasInlineTools =
+    kind === "additional_tools" || kind === "tool_search_output" || kind === "mcp_list_tools";
+  // Tool definitions/arguments, echoed citations/annotations, and Gemini `functionResponse.response`
+  // hold data rather than vendor-fetched input media.
   for (const key of sortedKeys(object)) {
     if (key === skip) continue;
+    if (key === "annotations" || key === "citations") continue;
     if (key === "functionCall" || key === "function_call") continue;
-    if (key === "input" && (kind === "tool_use" || kind === "server_tool_use")) continue;
-    walk(object[key] as Json, counting, found);
+    if (key === "input" && (kind === "tool_use" || kind === "server_tool_use" || kind === "mcp_tool_use")) continue;
+    if (key === "arguments" && kind === "tool_search_call") continue;
+    if (key === "tools" && hasInlineTools) continue;
+    const child = object[key] as Json;
+    if ((key === "functionResponse" || key === "function_response") && isObject(child)) {
+      walkObject(child, counting, found, "response", false);
+      continue;
+    }
+    if (key === "content" && hasContentParts && isArray(child)) {
+      walkContentParts(child, counting, found);
+      continue;
+    }
+    if (key === "source" && isObject(child)) {
+      const sourceType = asStr(get(child, "type"));
+      if (sourceType === "url" && typeof get(child, "url") === "string") {
+        markUnbounded(found);
+        continue;
+      }
+      if (textDocument && sourceType === "content") {
+        for (const sk of sortedKeys(child)) {
+          const sv = child[sk] as Json;
+          if (sk === "content" && isArray(sv)) walkContentParts(sv, counting, found);
+          else walkMemberValue(sk, sv, counting, found);
+        }
+        continue;
+      }
+    }
+    if (key === "output" && hasToolOutputParts && isArray(child)) {
+      walkContentParts(child, counting, found);
+      continue;
+    }
+    if (key === "output" && kind === "computer_call_output") {
+      if (isArray(child)) walkContentParts(child, counting, found);
+      else walk(child, counting, found, true);
+      continue;
+    }
+    walk(child, counting, found, false);
   }
 }
 

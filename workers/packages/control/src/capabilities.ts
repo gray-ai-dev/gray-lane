@@ -112,3 +112,5 @@ export function sameCapabilities(a: Capabilities, b: Capabilities): boolean {
  */
 export const CLAIMS = ["tools", "structured_output", "vision", "reasoning", "image_output", "embedding_base64", "embedding_dimensions", "timed_transcripts", "buffered", "streaming", "cache_ttl"] as const;
 export type Claim = (typeof CLAIMS)[number];
+
+export { PROBEABLE_CAPABILITIES, type ProbeableCapability } from "./probeable-capabilities.ts";
