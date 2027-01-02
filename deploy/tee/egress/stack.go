@@ -48,6 +48,8 @@ type stack struct {
 	dropIdle func(account string)
 	// pacing enforces per-account max_concurrency and sliding request windows pre-dial across the VM.
 	pacing *stackPacing
+	// silent watches for accounts that leave large calls without an answer; it refuses nothing (stack_silent.go).
+	silent silentWatch
 	// highRiskBetas tracks monotonic per-(account, closed beta rule) hits for P1-280 allow-mode observe/enforce.
 	highRiskBetas *highRiskBetaTracker
 	// excludeBetas tracks monotonic per-(account, header, closed value) hits for P1-280 exclude-mode observe/enforce.
@@ -305,6 +307,7 @@ func (st *stack) setAccounts(version, push uint64, accounts map[string]stackAcco
 	// credential can set an entry between the two. Pacing updates configured limits while preserving active counters.
 	effects := st.health.tableChanged(accounts)
 	st.pacing.tableChanged(accounts)
+	st.silent.keep(accounts)
 	st.mu.Unlock()
 	st.health.dispatchAuthEffects(effects)
 	return true

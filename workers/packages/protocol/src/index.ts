@@ -173,7 +173,9 @@ export {
   MEMBER_HELD_BYTES,
   TooManyMembers,
   capOverlay,
+  layoutFromPreScan,
   locateMembers,
+  locateMembersJs,
   memberHeldBytes,
   openAiFamily,
   serializeOverlaid,
@@ -198,14 +200,21 @@ export {
 } from "./reservation.ts";
 export {
   CLAUDE_MAX_VISUAL_TOKENS,
+  KNOWN_TEXT_PART_TYPES,
+  NO_COUNTING,
+  REMOTE_MEDIA_MEMBERS,
   type Counting,
   type ImageFamily,
   OPENAI_MAX_PATCHES,
+  carriesMediaMemberValue,
   dataUrlPayload,
   dimensions,
   familyTokens,
   imageBoundFamily,
   imageFamily,
+  isUnboundedTopLevelMember,
+  scan,
+  scanContentPart,
 } from "./images.ts";
 export { type CanonicalResponse, type ToolCall, parseProviderError, parseResponse } from "./response.ts";
 export { KEPT_STRING_UNITS, SCAN_KEY_ENTRY_BYTES, STRING_BUFFER_BYTES, type ScanListener, type ScanPartial, type ScanString, type ScanStringSink, StrictJsonScan, exactStrings, refuseByteOrderMark } from "./answer-scan.ts";

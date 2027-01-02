@@ -96,6 +96,8 @@ export const snapshotCurrentRequestSchema = z
     ranking_seq: uintSchema.optional(),
     ranking_records: z.literal("1").optional(),
     ranking_est: z.enum(SNAPSHOT_RANKING_ESTIMATES).optional(),
+    /** Opt-in flag (`ranking_adaptive=1`) for entries that accept per-record freshness/warming timestamps, prompt-size TTFT buckets (`ttft_by_size`), and global `load_ratio`; omitted for older entries whose strict schema would reject them. */
+    ranking_adaptive: z.literal("1").optional(),
     /** Opt-in flag (`private_pools=1`) for confidential-lane entries that understand `snapshot.privatePools`; absent strips `privatePools` at `lane-bridge` so deployed entries stay untouched. */
     private_pools: z.literal("1").optional(),
   })
@@ -113,6 +115,9 @@ export const snapshotCurrentRequestSchema = z
     }
     if (value.ranking_est !== undefined && value.ranking_records === undefined) {
       ctx.addIssue({ code: "custom", path: ["ranking_est"], message: "ranking_est comes with ranking_records" });
+    }
+    if (value.ranking_adaptive !== undefined && value.ranking_records === undefined) {
+      ctx.addIssue({ code: "custom", path: ["ranking_adaptive"], message: "ranking_adaptive comes with ranking_records" });
     }
   });
 export type SnapshotCurrentRequest = z.infer<typeof snapshotCurrentRequestSchema>;
@@ -158,6 +163,7 @@ export function snapshotCurrentQuery(request: SnapshotCurrentRequest): string {
   if (parsed.ranking === "since") parts.push(`ranking_epoch=${parsed.ranking_epoch}`, `ranking_seq=${parsed.ranking_seq}`);
   if (parsed.ranking_records !== undefined) parts.push("ranking_records=1");
   if (parsed.ranking_est !== undefined) parts.push(`ranking_est=${parsed.ranking_est}`);
+  if (parsed.ranking_adaptive !== undefined) parts.push("ranking_adaptive=1");
   if (parsed.private_pools !== undefined) parts.push("private_pools=1");
   return parts.join("&");
 }
@@ -178,6 +184,7 @@ const SNAPSHOT_PARAMETERS: ReadonlySet<string> = new Set([
   "ranking_seq",
   "ranking_records",
   "ranking_est",
+  "ranking_adaptive",
   "private_pools",
 ]);
 
@@ -213,6 +220,8 @@ export function snapshotCurrentRequestOf(search: string): SnapshotCurrentRequest
   if (records !== null && records !== "1") throw new BridgeWireError("invalid_document", "ranking_records", "ranking_records is 1");
   const est = params.get("ranking_est");
   if (est !== null && !(SNAPSHOT_RANKING_ESTIMATES as readonly string[]).includes(est)) throw new BridgeWireError("invalid_document", "ranking_est", "ranking_est is 1 or quantiles");
+  const adaptive = params.get("ranking_adaptive");
+  if (adaptive !== null && adaptive !== "1") throw new BridgeWireError("invalid_document", "ranking_adaptive", "ranking_adaptive is 1");
   const privatePools = params.get("private_pools");
   if (privatePools !== null && privatePools !== "1") throw new BridgeWireError("invalid_document", "private_pools", "private_pools is 1");
   const request = {
@@ -225,6 +234,7 @@ export function snapshotCurrentRequestOf(search: string): SnapshotCurrentRequest
     ...(seq === null ? {} : { ranking_seq: seq }),
     ...(records === null ? {} : { ranking_records: "1" as const }),
     ...(est === null ? {} : { ranking_est: est as (typeof SNAPSHOT_RANKING_ESTIMATES)[number] }),
+    ...(adaptive === null ? {} : { ranking_adaptive: "1" as const }),
     ...(privatePools === null ? {} : { private_pools: "1" as const }),
   };
   const parsed = snapshotCurrentRequestSchema.safeParse(request);
@@ -267,6 +277,23 @@ export interface SnapshotRankingKey {
   readonly circuit?: { readonly open: boolean; readonly until: number | null; readonly probe: boolean };
 }
 
+/** Per-prompt-size TTFT bucket summary in a feed answer (`ranking_adaptive=1`). */
+export interface SnapshotTtftBucketSummary {
+  readonly p50: number | null;
+  readonly p90: number | null;
+  readonly p99: number | null;
+  readonly count: number;
+  readonly at?: number | null;
+  readonly warming?: true;
+}
+
+/** Optional per-prompt-size TTFT summaries (`small` / `medium` / `large`) in a feed answer (`ranking_adaptive=1`). */
+export interface SnapshotTtftBySizeSummary {
+  readonly small?: SnapshotTtftBucketSummary;
+  readonly medium?: SnapshotTtftBucketSummary;
+  readonly large?: SnapshotTtftBucketSummary;
+}
+
 /** A root's long-record summary in a feed answer (r17, @gray/routing `RecordSummary`). */
 export interface SnapshotRecordSummary {
   readonly s: number;
@@ -284,6 +311,18 @@ export interface SnapshotRecordSummary {
    * (`ranking_est=quantiles`): its points, its revision and its figures, each null while not published.
    */
   readonly est?: SnapshotRecordEstimate;
+  /** Last streamed TTFT sample timestamp (ms), carried only when the reader opted in (`ranking_adaptive=1`). */
+  readonly ttftAt?: number;
+  /** Last decode throughput sample timestamp (ms), carried only when the reader opted in (`ranking_adaptive=1`). */
+  readonly tpsAt?: number;
+  /** Post-stale-reset TTFT warmup marker, carried only when the reader opted in (`ranking_adaptive=1`). */
+  readonly ttftWarming?: true;
+  /** Post-stale-reset TPS warmup marker, carried only when the reader opted in (`ranking_adaptive=1`). */
+  readonly tpsWarming?: true;
+  /** Prompt-size-bucketed TTFT summaries, carried only when the reader opted in (`ranking_adaptive=1`). */
+  readonly ttftBySize?: SnapshotTtftBySizeSummary;
+  /** Global concurrency utilization ratio `(active + inDoubt) / ceiling` in `[0, 1]`, carried only when `ranking_adaptive=1`. */
+  readonly loadRatio?: number;
 }
 
 /**
@@ -320,11 +359,13 @@ export interface SnapshotRanking {
 
 /**
  * What the writer of a feed answer carries: the records and circuits (r17) only to a read that asked (`ranking_records`),
- * and each record's estimate (r26) only to one that asked for it too (`ranking_est=quantiles`).
+ * each record's estimate (r26) only to one that asked for it too (`ranking_est=quantiles`), and each record's adaptive
+ * metadata (`ttftAt`/`tpsAt`/`ttftWarming`/`tpsWarming`/`ttftBySize`/`loadRatio`) only to one that asked (`ranking_adaptive=1`).
  */
 export interface SnapshotRankingOptions {
   readonly records?: boolean;
   readonly est?: boolean;
+  readonly adaptive?: boolean;
 }
 
 /** The measures' width on the wire: 32-bit unsigned integers, or 64-bit floats for a key with a value past 32 bits. */
@@ -336,6 +377,26 @@ export const RANKING_MEASURES_TYPES = ["u32", "f64"] as const;
  */
 /** A float of a record's summary: finite, not negative (`@gray/json` writes a JS number as one, `0.0` included). */
 const amountSchema = z.number().finite().min(0);
+
+/** A prompt-size TTFT bucket summary on the wire (`ranking_adaptive=1`). */
+const ttftBucketSummarySchema = z
+  .object({
+    p50: amountSchema.nullable(),
+    p90: amountSchema.nullable(),
+    p99: amountSchema.nullable(),
+    count: uintSchema,
+    at: uintSchema.nullable().optional(),
+    warming: z.literal(true).optional(),
+  })
+  .strict();
+
+const ttftBySizeSummarySchema = z
+  .object({
+    small: ttftBucketSummarySchema.optional(),
+    medium: ttftBucketSummarySchema.optional(),
+    large: ttftBucketSummarySchema.optional(),
+  })
+  .strict();
 
 /** A record's summary on the wire (r17): its counts and time integers (M27), its sums and quantiles floats. */
 const recordSummarySchema = z
@@ -354,6 +415,12 @@ const recordSummarySchema = z
       .object({ n: uintSchema, rev: uintSchema, ttft_p50_ms: amountSchema.nullable(), ttft_p90_ms: amountSchema.nullable(), ttft_p99_ms: amountSchema.nullable(), tps: amountSchema.nullable() })
       .strict()
       .optional(),
+    ttft_at: uintSchema.optional(),
+    tps_at: uintSchema.optional(),
+    ttft_warming: z.literal(true).optional(),
+    tps_warming: z.literal(true).optional(),
+    ttft_by_size: ttftBySizeSummarySchema.optional(),
+    load_ratio: z.number().finite().min(0).max(1).optional(),
   })
   .strict();
 
@@ -441,13 +508,61 @@ function feedAmount(value: unknown, field: string): number {
   return value;
 }
 
+const TTFT_SIZE_BUCKET_KEYS = ["small", "medium", "large"] as const;
+
+function ttftBucketDtoOf(value: unknown, field: string): z.infer<typeof ttftBucketSummarySchema> {
+  const b = feedObject(value, field);
+  const quantile = (v: unknown, name: string) => (v === null ? null : feedAmount(v, `${field}.${name}`));
+  return {
+    p50: quantile(b.p50, "p50"),
+    p90: quantile(b.p90, "p90"),
+    p99: quantile(b.p99, "p99"),
+    count: feedCount(b.count, `${field}.count`),
+    ...(b.at === undefined ? {} : { at: b.at === null ? null : feedCount(b.at, `${field}.at`) }),
+    ...(b.warming === true ? { warming: true as const } : {}),
+  };
+}
+
+function ttftBySizeDtoOf(value: unknown, field: string): z.infer<typeof ttftBySizeSummarySchema> | undefined {
+  const map = feedObject(value, field);
+  const out: Partial<Record<(typeof TTFT_SIZE_BUCKET_KEYS)[number], z.infer<typeof ttftBucketSummarySchema>>> = {};
+  let any = false;
+  for (const key of TTFT_SIZE_BUCKET_KEYS) {
+    const raw = map[key];
+    if (raw === undefined) continue;
+    out[key] = ttftBucketDtoOf(raw, `${field}.${key}`);
+    any = true;
+  }
+  return any ? out : undefined;
+}
+
 /**
  * A root's summary as the wire writes it (r17), or a throw naming the field. `est` (r26, a read that asked): its estimate
- * too, when it has one.
+ * too, when it has one. `adaptive` (`ranking_adaptive=1`): per-metric staleness/warmup fields, prompt-size TTFT buckets,
+ * and live global `load_ratio`, omitted for older entries whose strict schema rejects unknown members.
  */
-function recordSummaryDtoOf(value: unknown, field: string, est: boolean): z.infer<typeof recordSummarySchema> {
+function recordSummaryDtoOf(value: unknown, field: string, est: boolean, adaptive: boolean): z.infer<typeof recordSummarySchema> {
   const r = feedObject(value, field);
   const quantile = (v: unknown, name: string) => (v === null ? null : feedAmount(v, `${field}.${name}`));
+  let adaptiveMembers: Partial<z.infer<typeof recordSummarySchema>> = {};
+  if (adaptive) {
+    const bySize = r.ttftBySize === undefined ? undefined : ttftBySizeDtoOf(r.ttftBySize, `${field}.ttftBySize`);
+    let loadRatio: number | undefined;
+    if (r.loadRatio !== undefined) {
+      if (typeof r.loadRatio !== "number" || !Number.isFinite(r.loadRatio) || r.loadRatio < 0 || r.loadRatio > 1) {
+        throw new BridgeWireError("invalid_document", `${field}.loadRatio`, `ranking ${field}.loadRatio is a finite number in [0, 1]`);
+      }
+      loadRatio = r.loadRatio;
+    }
+    adaptiveMembers = {
+      ...(r.ttftAt === undefined ? {} : { ttft_at: feedCount(r.ttftAt, `${field}.ttftAt`) }),
+      ...(r.tpsAt === undefined ? {} : { tps_at: feedCount(r.tpsAt, `${field}.tpsAt`) }),
+      ...(r.ttftWarming === true ? { ttft_warming: true as const } : {}),
+      ...(r.tpsWarming === true ? { tps_warming: true as const } : {}),
+      ...(bySize === undefined ? {} : { ttft_by_size: bySize }),
+      ...(loadRatio === undefined ? {} : { load_ratio: loadRatio }),
+    };
+  }
   return {
     s: feedAmount(r.s, `${field}.s`),
     f: feedAmount(r.f, `${field}.f`),
@@ -460,6 +575,7 @@ function recordSummaryDtoOf(value: unknown, field: string, est: boolean): z.infe
     tps_count: feedCount(r.tpsCount, `${field}.tpsCount`),
     at: r.at === null ? null : feedCount(r.at, `${field}.at`),
     ...(est && r.est !== undefined ? { est: estimateDtoOf(r.est, `${field}.est`) } : {}),
+    ...adaptiveMembers,
   };
 }
 
@@ -499,6 +615,7 @@ export function snapshotRankingDtoOf(value: unknown, options: SnapshotRankingOpt
   const a = feedObject(value, "answer");
   const records = options.records === true;
   const est = records && options.est === true;
+  const adaptive = records && options.adaptive === true;
   const epoch = feedText(a.epoch, "epoch");
   if (!RANKING_EPOCH_PATTERN.test(epoch)) throw new BridgeWireError("invalid_document", "epoch", "ranking epoch is 1 to 128 URL-unreserved characters");
   if (!Array.isArray(a.keys)) throw new BridgeWireError("invalid_document", "keys", "ranking keys is an array");
@@ -548,16 +665,16 @@ export function snapshotRankingDtoOf(value: unknown, options: SnapshotRankingOpt
       };
     }),
     removed: (a.removed as unknown[]).map((key, i) => feedText(key, `removed.${i}`)),
-    ...(records && a.records !== undefined ? { records: recordsDtoOf(a.records, est) } : {}),
+    ...(records && a.records !== undefined ? { records: recordsDtoOf(a.records, est, adaptive) } : {}),
     ...(records && a.removedRecords !== undefined ? { removed_records: textsOf(a.removedRecords, "removedRecords") } : {}),
   };
 }
 
-function recordsDtoOf(value: unknown, est: boolean): z.infer<typeof snapshotRankingSchema>["records"] {
+function recordsDtoOf(value: unknown, est: boolean, adaptive: boolean): z.infer<typeof snapshotRankingSchema>["records"] {
   if (!Array.isArray(value)) throw new BridgeWireError("invalid_document", "records", "ranking records is an array");
   return (value as unknown[]).map((entry, i) => {
     const r = feedObject(entry, `records.${i}`);
-    return { root: feedText(r.root, `records.${i}.root`), summary: recordSummaryDtoOf(r.summary, `records.${i}.summary`, est) };
+    return { root: feedText(r.root, `records.${i}.root`), summary: recordSummaryDtoOf(r.summary, `records.${i}.summary`, est, adaptive) };
   });
 }
 
@@ -587,6 +704,13 @@ const RECORD_FIXED_BYTES =
 
 /** What a record's estimate adds at the least (r26): its member, the shortest values (`null` is not shorter than `0.0`), a comma. */
 const EST_FIXED_BYTES = toJsonString({ est: { n: 0n, rev: 0n, tps: 0, ttft_p50_ms: 0, ttft_p90_ms: 0, ttft_p99_ms: 0 } } as unknown as Json).length - 1;
+
+/** Lower-bound serialized bytes added per optional adaptive record summary member (`ranking_adaptive=1`). */
+const TTFT_AT_FIXED_BYTES = toJsonString({ ttft_at: 0n } as unknown as Json).length - 1;
+const TPS_AT_FIXED_BYTES = toJsonString({ tps_at: 0n } as unknown as Json).length - 1;
+const LOAD_RATIO_FIXED_BYTES = toJsonString({ load_ratio: 0 } as unknown as Json).length - 1;
+const TTFT_BY_SIZE_WRAP_BYTES = toJsonString({ ttft_by_size: {} } as unknown as Json).length - 1;
+const TTFT_BUCKET_FIXED_BYTES = toJsonString({ small: { count: 0n, p50: 0, p90: 0, p99: 0 } } as unknown as Json).length - 2;
 
 /**
  * A lower bound of the bytes a replica's feed answer comes to once written (`snapshotRankingDtoOf`, then `toJsonString`),
@@ -619,7 +743,21 @@ export function snapshotRankingBytesAtLeast(value: unknown, options: SnapshotRan
       for (const entry of records as unknown[]) {
         const { root, summary } = typeof entry === "object" && entry !== null ? (entry as { readonly root?: unknown; readonly summary?: unknown }) : {};
         bytes += RECORD_FIXED_BYTES + (typeof root === "string" ? UTF8.encode(root).length : 0);
-        if (options.est === true && typeof summary === "object" && summary !== null && (summary as { readonly est?: unknown }).est !== undefined) bytes += EST_FIXED_BYTES;
+        if (typeof summary === "object" && summary !== null) {
+          const sum = summary as Record<string, unknown>;
+          if (options.est === true && sum.est !== undefined) bytes += EST_FIXED_BYTES;
+          if (options.adaptive === true) {
+            if (sum.ttftAt !== undefined) bytes += TTFT_AT_FIXED_BYTES;
+            if (sum.tpsAt !== undefined) bytes += TPS_AT_FIXED_BYTES;
+            if (sum.loadRatio !== undefined) bytes += LOAD_RATIO_FIXED_BYTES;
+            if (typeof sum.ttftBySize === "object" && sum.ttftBySize !== null) {
+              const bySize = sum.ttftBySize as Record<string, unknown>;
+              let bucketCount = 0;
+              for (const k of TTFT_SIZE_BUCKET_KEYS) if (bySize[k] !== undefined) bucketCount += 1;
+              if (bucketCount > 0) bytes += TTFT_BY_SIZE_WRAP_BYTES + bucketCount * TTFT_BUCKET_FIXED_BYTES;
+            }
+          }
+        }
       }
     }
     if (Array.isArray(removedRecords)) for (const root of removedRecords as unknown[]) if (typeof root === "string") bytes += UTF8.encode(root).length + 2;
@@ -688,11 +826,34 @@ export function snapshotRankingOf(dto: SnapshotRankingDto): SnapshotRanking {
                       tps: r.summary.est.tps,
                     },
                   }),
+              ...(r.summary.ttft_at === undefined ? {} : { ttftAt: asNumber(r.summary.ttft_at, "ttft_at") }),
+              ...(r.summary.tps_at === undefined ? {} : { tpsAt: asNumber(r.summary.tps_at, "tps_at") }),
+              ...(r.summary.ttft_warming === true ? { ttftWarming: true as const } : {}),
+              ...(r.summary.tps_warming === true ? { tpsWarming: true as const } : {}),
+              ...(r.summary.ttft_by_size === undefined ? {} : { ttftBySize: ttftBySizeOf(r.summary.ttft_by_size) }),
+              ...(r.summary.load_ratio === undefined ? {} : { loadRatio: r.summary.load_ratio }),
             },
           })),
         }),
     ...(dto.removed_records === undefined ? {} : { removedRecords: [...dto.removed_records] }),
   };
+}
+
+function ttftBySizeOf(dto: z.infer<typeof ttftBySizeSummarySchema>): SnapshotTtftBySizeSummary {
+  const out: { small?: SnapshotTtftBucketSummary; medium?: SnapshotTtftBucketSummary; large?: SnapshotTtftBucketSummary } = {};
+  for (const key of TTFT_SIZE_BUCKET_KEYS) {
+    const b = dto[key];
+    if (b === undefined) continue;
+    out[key] = {
+      p50: b.p50,
+      p90: b.p90,
+      p99: b.p99,
+      count: asNumber(b.count, `ttft_by_size.${key}.count`),
+      ...(b.at === undefined ? {} : { at: b.at === null ? null : asNumber(b.at, `ttft_by_size.${key}.at`) }),
+      ...(b.warming === true ? { warming: true as const } : {}),
+    };
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------------------------------------- the answer

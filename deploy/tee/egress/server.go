@@ -97,16 +97,16 @@ var (
 type dialFunc func(context.Context, string, string) (net.Conn, error)
 
 type server struct {
-	cfg              config
-	client           *http.Client
-	transport        *http.Transport // direct requests: HTTP/2 allowed
-	proxiedTransport *http.Transport // proxied requests: HTTP/1.1 only
-	// relayClient carries relay calls (S16): the same two transports, except that the direct one's HTTP/2
-	// receive windows are bounded (relayHTTP2Config), so a relay that reads slowly holds at most a window
-	// per call of vendor data in the transport. The entry's direct calls keep Go's defaults.
-	relayClient           *http.Client
-	relayTransport        *http.Transport
-	relayProxiedTransport *http.Transport
+	cfg         config
+	client      *http.Client
+	transport   *http.Transport       // direct requests: HTTP/2 allowed
+	proxiedPool *proxiedTransportPool // proxied requests: bounded per-proxy HTTP/2 pool
+	// relayClient carries relay calls (S16): the same direct transport and per-proxy pool, except that
+	// their HTTP/2 receive windows are bounded (relayHTTP2Config), so a relay that reads slowly holds
+	// at most a window per call of vendor data in the transport. The entry's calls keep Go's defaults.
+	relayClient      *http.Client
+	relayTransport   *http.Transport
+	relayProxiedPool *proxiedTransportPool
 	// mirror is the pool of vendor connections that repeat a container's ClientHello (mirror_dial.go).
 	mirror *mirrorPool
 	// profiles are the handshake shapes egress learned and repeats; relayProbe, when set, says whether the relay
@@ -170,30 +170,30 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 		logger = log.New(io.Discard, "", 0)
 	}
 	direct := newTransport(cfg, roots, dial, true)
-	proxied := newTransport(cfg.proxied(), roots, dial, false)
+	proxied := newProxiedTransportPool(cfg.proxied(), roots, dial, proxiedHTTP2Config(nil), defaultProxiedPoolMaxEntries, defaultProxiedPoolMaxIdleConns)
 	relayDirect := newTransport(cfg, roots, dial, true)
 	relayDirect.HTTP2 = relayHTTP2Config(cfg)
-	relayProxied := newTransport(cfg.proxied(), roots, dial, false)
+	relayProxied := newProxiedTransportPool(cfg.proxied(), roots, dial, proxiedHTTP2Config(relayHTTP2Config(cfg)), defaultProxiedPoolMaxEntries, defaultProxiedPoolMaxIdleConns)
 	mirror := newMirrorPool(cfg, roots, dial)
 	nowFn := time.Now
 	srv := &server{
-		cfg:                   cfg,
-		client:                newVendorClient(direct, proxied),
-		transport:             direct,
-		proxiedTransport:      proxied,
-		relayClient:           newVendorClient(relayDirect, relayProxied),
-		mirror:                mirror,
-		profiles:              newHelloProfilesWithin("", cfg.stackMaxBytes),
-		relayTransport:        relayDirect,
-		relayProxiedTransport: relayProxied,
-		logger:                logger,
-		afterFunc:             time.AfterFunc,
-		signIn:                newSignInState(),
-		startedMS:             nowFn().UnixMilli(),
-		now:                   nowFn,
-		readRSS:               readProcStatmRSS,
-		roots:                 roots,
-		dial:                  dial,
+		cfg:              cfg,
+		client:           newVendorClient(direct, proxied),
+		transport:        direct,
+		proxiedPool:      proxied,
+		relayClient:      newVendorClient(relayDirect, relayProxied),
+		mirror:           mirror,
+		profiles:         newHelloProfilesWithin("", cfg.stackMaxBytes),
+		relayTransport:   relayDirect,
+		relayProxiedPool: relayProxied,
+		logger:           logger,
+		afterFunc:        time.AfterFunc,
+		signIn:           newSignInState(),
+		startedMS:        nowFn().UnixMilli(),
+		now:              nowFn,
+		readRSS:          readProcStatmRSS,
+		roots:            roots,
+		dial:             dial,
 	}
 	srv.signIn.logger = logger
 	// Relay calls made in a vendor tunnel repeat the tunnel's ClientHello (mirror_dial.go), and account
@@ -226,7 +226,7 @@ func newServer(cfg config, roots *x509.CertPool, dial dialFunc, logger *log.Logg
 	return srv
 }
 
-func newVendorClient(direct, proxied *http.Transport) *http.Client {
+func newVendorClient(direct *http.Transport, proxied *proxiedTransportPool) *http.Client {
 	return &http.Client{
 		Transport: &modeRoundTripper{direct: direct, proxied: proxied},
 		// A redirect is an upstream answer, not something this program may
@@ -237,9 +237,10 @@ func newVendorClient(direct, proxied *http.Transport) *http.Client {
 
 // closeIdleConnections closes every transport's idle vendor connections.
 func (s *server) closeIdleConnections() {
-	for _, transport := range []*http.Transport{s.transport, s.proxiedTransport, s.relayTransport, s.relayProxiedTransport} {
-		transport.CloseIdleConnections()
-	}
+	s.transport.CloseIdleConnections()
+	s.proxiedPool.CloseIdleConnections()
+	s.relayTransport.CloseIdleConnections()
+	s.relayProxiedPool.CloseIdleConnections()
 	s.mirror.closeIdle()
 	if s.peers != nil {
 		s.peers.closeIdleConnections()
@@ -256,11 +257,8 @@ func (s *server) closeIdleConnections() {
 }
 
 // newTransport builds a Transport with the shared TLS, dial and limit settings.
-// allowHTTP2 is false for the proxy path: net/http's bundled HTTP/2 pool is
-// keyed by origin authority only, so with two proxies it can reuse the first
-// proxy's multiplexed tunnel for a request that named the second proxy without
-// calling Transport.Proxy at all. HTTP/1.1 pools are keyed by proxy + origin,
-// so the proxy path stays HTTP/1.1. The direct path keeps HTTP/2.
+// Direct requests and each isolated per-proxy transport in proxiedTransportPool set
+// allowHTTP2=true; one-shot HTTP/1.1 probes such as checkProxy set allowHTTP2=false.
 func newTransport(cfg config, roots *x509.CertPool, dial dialFunc, allowHTTP2 bool) *http.Transport {
 	transport := &http.Transport{
 		Proxy:                  proxyFromContext,
@@ -284,10 +282,10 @@ func newTransport(cfg config, roots *x509.CertPool, dial dialFunc, allowHTTP2 bo
 }
 
 // modeRoundTripper chooses the transport by whether the request carries a
-// validated egress spec. The two transports never share a pool.
+// validated egress spec. Direct requests and per-proxy transports never share a pool.
 type modeRoundTripper struct {
 	direct  *http.Transport
-	proxied *http.Transport
+	proxied *proxiedTransportPool
 	// mirror, when set, carries the requests that have a container's ClientHello to repeat (mirror_dial.go).
 	mirror *mirrorPool
 }

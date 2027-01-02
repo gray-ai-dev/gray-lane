@@ -19,6 +19,7 @@ import {
   DEFAULT_PRICE_OVERFLOW_MULTIPLE,
   DEFAULT_ROUTING_POLICY,
   MAX_CAPACITY_FALLBACK_BANDS,
+  adaptivePolicyOf,
   allowsCapacityCrossBandFallback,
   drawsExploration,
   effectiveMetrics,
@@ -26,6 +27,7 @@ import {
   evaluateOfficialReferenceAnchor,
   exceedsDefaultPriceOverflowGuard,
   excludesEveryRankedCandidate,
+  expireStaleMetrics,
   explorePriceCap,
   failedConstraint,
   idleDecayed,
@@ -38,12 +40,14 @@ import {
   rankedEstimate,
   rateWithinOfficialComponents,
   relaxedFloor,
+  resolvedWorkloadForInput,
   routeRatesWithinOfficialReference,
   Ranker,
   workloadCost,
   type Candidate,
   type CongestionMode,
   type MaxPrice,
+  type ObservedWorkloadTotals,
   type OfficialCheckedLongContext,
   type OfficialCheckedRouteRates,
   type OfficialComponentTarget,
@@ -1228,7 +1232,13 @@ export function feedUnavailableReason(snapshot: GatewaySnapshot, nowMs: number):
 /** A route's customer price as the formula reads it (docs/utility-routing.md "Score"): per token, or its unit price. */
 export function routePrice(rate: CustomerRate): RoutePrice {
   if (billsUnits(rate)) return { meter: "units", unit: rate.media.unit ?? 0n };
-  return { meter: "tokens", input: rate.input, output: rate.output, cacheRead: rate.cacheRead ?? null };
+  return {
+    meter: "tokens",
+    input: rate.input,
+    output: rate.output,
+    cacheRead: rate.cacheRead ?? null,
+    ...(rate.cacheWrite === undefined ? {} : { cacheWrite: rate.cacheWrite }),
+  };
 }
 
 /** What a request ranks its routes by besides them (docs/utility-routing.md "Request parameters", "Score", "Draw and order"). */
@@ -1262,6 +1272,14 @@ export interface UtilityAsk {
   readonly clientProtocol?: Protocol;
   /** True when the request opted into throughput-first `:nitro` routing. */
   readonly nitro?: boolean;
+  /** Request body size in bytes for prompt-size-bucketed TTFT calibration. */
+  readonly requestBytes?: number;
+  /** Rolling observed workload totals for this model (`snapshot.routing.observedWorkloads`). */
+  readonly observedWorkload?: ObservedWorkloadTotals | null;
+  /** True when the request explicitly stated `routing.workload`. */
+  readonly explicitWorkload?: boolean;
+  /** Live concurrency load ratios (`inFlight / maxConcurrency`), by endpoint id. */
+  readonly loadRatios?: ReadonlyMap<string, number> | null;
 }
 
 /** A request's routes as the formula reads them (`utilityRoutesOf`). */
@@ -1280,14 +1298,17 @@ const UNPRICED: RoutePrice = { meter: "tokens", input: 0n, output: 0n, cacheRead
  * `routes`, a request's of one model, and their population as the formula reads them (docs/utility-routing.md "The
  * rankers"): each route's rank key in the request's mode, operator, protocol and customer price, what the formula reads
  * of its record at its capacity key and whether its circuit for that key is open, as the snapshot's ranker holds them
- * (`scoringSummary`, `circuitOf`), the record's availability counts decayed to `nowMs` (@gray/routing `idleDecayed`: the one
- * place they are, so the formula, the checks, the standing and the record view read the same). Each key is in the route's egress region (`regionOf`, the gateway's own by default): an entry reads its
+ * (`scoringSummary`, `circuitOf`), with availability counts decayed (`idleDecayed`) and stale or post-reset warming
+ * TTFT/throughput/buffered estimates expired to `nowMs` when at least one active closed-circuit peer on the same model
+ * and protocol holds fresh data (`expireStaleMetrics`: the one place they are, so the formula, the checks, the standing
+ * and the record view read the same). Each key is in the route's egress region (`regionOf`, the gateway's own by default): an entry reads its
  * endpoint routes' circuits under the keys their attempts take permits under; the record is the endpoint root's, one for
  * every region.
  */
 export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Route[], nowMs: number, stream: boolean, regionOf?: RankRegionOf, feedAt = nowMs): UtilityRoutes {
   const ranker = rankerFor(snapshot, nowMs, feedAt);
-  const decay = (snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY).record;
+  const policy = snapshot.routing?.policy ?? DEFAULT_ROUTING_POLICY;
+  const decay = policy.record;
   const read = (capacityKey: string) => {
     const summary = ranker.scoringSummary(capacityKey);
     return summary === null ? null : idleDecayed(summary, nowMs, decay);
@@ -1313,13 +1334,14 @@ export function utilityRoutesOf(snapshot: GatewaySnapshot, routes: readonly Rout
     if (!keyed.has(route.key)) keyed.set(route.key, route);
   }
   const model = routes[0]?.record.model;
-  const population = model === undefined ? [] : snapshot.routes.filter((r) => r.model === model && routeServes(r.expiresAt, nowMs)).map((r) => keyed.get(rankKeyOf(r, stream, regionOf?.(r))) ?? of(r, UNPRICED));
-  return { routes: [...keyed.values()], population, feedAvailable: feedAvailable(snapshot, feedAt) };
+  const rawPopulation = model === undefined ? [] : snapshot.routes.filter((r) => r.model === model && routeServes(r.expiresAt, nowMs)).map((r) => keyed.get(rankKeyOf(r, stream, regionOf?.(r))) ?? of(r, UNPRICED));
+  const settled = expireStaleMetrics([...keyed.values()], rawPopulation, nowMs, policy.start, adaptivePolicyOf(policy).ttftBucketMinSamples);
+  return { routes: settled.routes, population: settled.population, feedAvailable: feedAvailable(snapshot, feedAt) };
 }
 
 /** `route` passes the request's constraints and price cap (`failedConstraint`), as a due probe must (docs "Draw and order"). */
 export function passesConstraints(route: UtilityRoute, ask: UtilityAsk, routes: UtilityRoutes): boolean {
-  const metrics = effectiveMetrics(route, routes.population, ask.policy, routes.feedAvailable);
+  const metrics = effectiveMetrics(route, routes.population, ask.policy, routes.feedAvailable, ask.requestBytes);
   return (
     failedConstraint(route, metrics, {
       params: ask.params,
@@ -1330,6 +1352,8 @@ export function passesConstraints(route: UtilityRoute, ask: UtilityAsk, routes: 
       feedAvailable: routes.feedAvailable,
       presetBandFloor: ask.presetBandFloor ?? null,
       ...(ask.clientProtocol === undefined ? {} : { clientProtocol: ask.clientProtocol }),
+      ...(ask.observedWorkload === undefined ? {} : { observedWorkload: ask.observedWorkload }),
+      ...(ask.explicitWorkload === undefined ? {} : { explicitWorkload: ask.explicitWorkload }),
     }) === null
   );
 }
@@ -1355,7 +1379,13 @@ export function screenConstraints(routes: readonly Route[], ask: UtilityAsk, u: 
   }
   if (passing.length === 0) return { passing: [...routes], excluded: [] };
   if (ask.floorIsPreset !== true || !drawsExploration(ask)) return { passing, excluded };
-  const cost = (r: Route) => workloadCost(routePrice(r.rate), ask.params.workload);
+  const effWorkload = resolvedWorkloadForInput({
+    params: ask.params,
+    policy: ask.policy,
+    ...(ask.observedWorkload === undefined ? {} : { observedWorkload: ask.observedWorkload }),
+    ...(ask.explicitWorkload === undefined ? {} : { explicitWorkload: ask.explicitWorkload }),
+  }).workload;
+  const cost = (r: Route) => workloadCost(routePrice(r.rate), effWorkload);
   const cap = explorePriceCap(Math.max(...passing.map(cost)));
   const explorable = new Set(presetFloorAlone(excluded, passing, ask, u, stream, regionOf).filter((r) => cost(r) <= cap));
   return { passing: routes.filter((r) => explorable.has(r) || passing.includes(r)), excluded: excluded.filter((r) => !explorable.has(r)) };
@@ -1415,6 +1445,10 @@ export function utilityInputOf(ask: UtilityAsk, u: UtilityRoutes): UtilityInput 
     ...(ask.floorIsPreset === true ? { floorIsPreset: true } : {}),
     ...(ask.clientProtocol === undefined ? {} : { clientProtocol: ask.clientProtocol }),
     ...(ask.nitro === true ? { nitro: true } : {}),
+    ...(ask.requestBytes === undefined ? {} : { requestBytes: ask.requestBytes }),
+    ...(ask.observedWorkload === undefined ? {} : { observedWorkload: ask.observedWorkload }),
+    ...(ask.explicitWorkload === undefined ? {} : { explicitWorkload: ask.explicitWorkload }),
+    ...(ask.loadRatios === undefined ? {} : { loadRatios: ask.loadRatios }),
   };
 }
 

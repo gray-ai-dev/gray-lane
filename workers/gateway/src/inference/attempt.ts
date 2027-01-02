@@ -16,7 +16,7 @@ import { accountBlockIsolate } from "../account-blocks.ts";
 import { type AttemptEnd, Dispatcher, type HeldRefusal, type PassFacts, attemptCode, failureEnd, servedLater } from "../dispatcher.ts";
 import { type ReleaseFacts, notePermit, probeAnswered, releasePermit } from "../endpoints.ts";
 import { peerTookBody } from "../lane/full-peers.ts";
-import { laneOutcomeWord, laneSafeLog, laneUpstreamOf, laneUsage, latencyBand, receiptDraft } from "../lane/hooks.ts";
+import { emitUpstreamEdgeBlockedLog, laneOutcomeWord, laneSafeLog, laneUpstreamOf, laneUsage, latencyBand, receiptDraft } from "../lane/hooks.ts";
 import { planOverlay, planRewrites } from "../lane/plan.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import { RELAY_CHANGE_REFUSED } from "../lane/stack.ts";
@@ -151,14 +151,13 @@ export function endAttempt(
       markSessionDeclined(run.deps.sessions ?? isolateSessions(run.deps.cfg), run.caller.key.workspaceId, run.routing.session.key, record.endpointId, run.routing.sessionEstablishedAt);
     }
   }
-  // A warm session's request carried this route's overdue probe and the relay declined it: one ceiling passes before
-  // another warm session's does (preference.ts `pauseWarmCarry`). A `key` session and a request without one go as before.
+  // A warm session's request, or one bound to the operator it dials, carried this route's overdue probe and the relay
+  // declined it: one ceiling passes before another such request does (preference.ts `pauseWarmCarry`). Any other `key`
+  // session and a request without one go as before.
   if (
     outcome.kind === "not_counted" &&
     (outcome.reason === "relay_declined" || outcome.reason === "relay_pacing_declined") &&
-    run.routing.sessionHit &&
-    run.routing.session?.kind !== "key" &&
-    run.routing.sessionProvider !== record.endpointId &&
+    (run.routing.operatorLocked || (run.routing.sessionHit && run.routing.session?.kind !== "key" && run.routing.sessionProvider !== record.endpointId)) &&
     run.admitting.planProbe === record.endpointId
   ) {
     pauseWarmCarry(run.deps.sessions ?? isolateSessions(run.deps.cfg), rankKeyOf(record, run.facts.stream === true, rankRegion(run, record)), run.deps.clock() + run.deps.cfg.endpointProbeCeilingSeconds * 1000);
@@ -338,6 +337,7 @@ export function endAttempt(
     ...(pinnedNeutral ? neutralRest : rest),
     stream: run.facts.stream === true,
     ...(pinned ? {} : { measure }),
+    ...(pinned || !sampled || run.facts.requestBytes <= 0 ? {} : { requestBytes: run.facts.requestBytes }),
     ...(est === null ? {} : { est }),
     ...(attempt.totalTokens !== undefined && attempt.totalTokens > 0 ? { tokens: attempt.totalTokens } : {}),
     // The shard's view of the account-block gates hears the answer too (a refusal's block comes in `facts`).
@@ -876,6 +876,19 @@ export function failAttempt(
   if (previous !== null && d.held !== previous) dropHeld(run, previous);
   const pinned = pinnedByCustomer(run.caller, run.routing.preference, run.routing.ignoreSingleSupplier);
   const noRecheck = run.caller.fingerprintCheck;
+  if (outcome.edgeBlocked === true && outcome.edgeBlockCode !== undefined) {
+    emitUpstreamEdgeBlockedLog({
+      requestId: run.requestId,
+      endpointId: attempt.route.record.endpointId,
+      cfCode: outcome.edgeBlockCode,
+      workspaceId: run.caller.key?.workspaceId ?? null,
+      attempt: attempt.index,
+      lane:
+        run.lane === null
+          ? null
+          : { affinityKey: run.lane.state?.affinityKey, affinityKeySource: run.lane.state?.affinityKeySource, nowMs: run.deps.clock() },
+    });
+  }
   if (end.corroboratedForbidden === true && outcome.ambiguousForbiddenSignature !== undefined) {
     dropAmbiguousForbiddens(run, d, outcome.ambiguousForbiddenSignature);
     emitStructuredLog(

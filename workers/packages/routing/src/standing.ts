@@ -3,11 +3,40 @@
 // weights its draw uses (utility.ts `prepare`, `band`), shared with the server (standing.rs) through the `utility`
 // area's vectors. Wire shapes in snake_case: the console passes them on as the API carries them.
 
-import { tauOf } from "./policy.ts";
-import { band, bandCongestionOf, bandTotal, checkLimit, COST_FLOOR_USD, effectiveMetrics, effectiveWorkloadForRoute, exploreCandidates, explorePool, failureMultiplier, judged, meterGroups, prepare, routePreferenceOf, TPS_FLOOR, TTFT_FLOOR_MS, unselectedChance, weightBelow } from "./utility.ts";
-import type { Band, Check, Facts, Scored } from "./utility.ts";
+import {
+  adaptiveLoadActive,
+  adaptivePolicyOf,
+  combinedPressurePenalty,
+  ttftSizeBucketOf,
+  type AdaptiveRankReason,
+} from "./adaptive.ts";
+import { CONGESTION_MAX_PENALTY } from "./soft-capacity.ts";
+import {
+  activeTtftSizeBucket,
+  band,
+  bandCongestionOf,
+  bandTotal,
+  checkLimit,
+  COST_FLOOR_USD,
+  effectiveMetrics,
+  effectiveWorkloadForRoute,
+  exploreCandidates,
+  explorePool,
+  failureMultiplier,
+  judged,
+  meterGroups,
+  prepare,
+  resolvedWorkloadForInput,
+  routePreferenceOf,
+  tauOf,
+  TPS_FLOOR,
+  TTFT_FLOOR_MS,
+  unselectedChance,
+  weightBelow,
+} from "./utility-core.ts";
+import type { Band, Check, Facts, Scored } from "./utility-core.ts";
 import { isNitroRouteTier, NITRO_MIN_FAILURE_KAPPA, TRANSLATION_PENALTY_LN_U } from "./utility-types.ts";
-import type { Constraint as RoutingRequirementName, EstimateState, MetricSource, Preset, RoutePrice, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute, Workload } from "./utility-types.ts";
+import type { Constraint as RoutingRequirementName, EstimateState, MetricSource, Preset, RouteDiagnostic, RoutePrice, RoutingDiagnosticReport, RoutingPolicy, SummaryEstimate, TtftPercentile, UtilityInput, UtilityRoute, Workload } from "./utility-types.ts";
 
 /** What routing reads of one route, the same for its provider and an operator. */
 export interface RoutingRecordView {
@@ -96,24 +125,58 @@ export interface PresetStanding extends Omit<StandingResult, "state"> {
 /** The presets in the order the reads list them. */
 export const STANDING_PRESETS: readonly Preset[] = ["standard", "interactive", "autonomous", "flex"];
 
+/** Normal draw vs guarded exploration first-choice probability split per scored candidate index. */
+export interface FirstChoiceShareParts {
+  readonly draw: number;
+  readonly explore: number;
+  readonly total: number;
+}
+
 /**
- * Exact closed-form first-choice probabilities within one meter group's band, matching `orderGroup`:
- * each base-window route `wIdx` is the pick with probability `wWeight / (the base window's total)`. If exploration has
- * eligible routes against `scored[wIdx].facts.cost`, `chance` of that is split across the operator-weighted pool. The rest
- * goes to the head as drawn: `wIdx` itself, or a congestion spillover route, which leads with its own weight's probability
- * whichever base route is the pick (a draw without replacement keeps the two independent).
+ * Exact closed-form first-choice probabilities split into `draw` (base window + congestion spillover) and `explore`
+ * (guarded outside-band exploration), matching `orderGroup`.
  */
-function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], policy: RoutingPolicy, pastFloor: readonly number[], clientProtocol?: string): Map<number, number> {
-  const shares = new Map<number, number>();
+export function groupFirstChoiceShareParts(
+  groupBand: Band,
+  scored: readonly Scored[],
+  policy: RoutingPolicy,
+  pastFloor: readonly number[],
+  clientProtocol?: string,
+): Map<number, FirstChoiceShareParts> {
+  const parts = new Map<number, { draw: number; explore: number }>();
+  const addDraw = (idx: number, p: number) => {
+    const cur = parts.get(idx) ?? { draw: 0, explore: 0 };
+    cur.draw += p;
+    parts.set(idx, cur);
+  };
+  const addExplore = (idx: number, p: number) => {
+    const cur = parts.get(idx) ?? { draw: 0, explore: 0 };
+    cur.explore += p;
+    parts.set(idx, cur);
+  };
   const totalW = bandTotal(groupBand);
+  if (totalW <= 0) return new Map();
   const share = policy.unselectedShare;
   const exploreOutside = explorePool(groupBand, pastFloor, scored, clientProtocol);
-  const spilled = groupBand.window.filter(([i]) => groupBand.spillover?.includes(i) === true);
-  const base = spilled.length === 0 ? groupBand.window : groupBand.window.filter(([i]) => groupBand.spillover?.includes(i) !== true);
-  const baseTotal = spilled.length === 0 ? totalW : base.reduce((sum, [, weight]) => sum + weight, 0);
+  const nonBaseSet = new Set<number>([
+    ...(groupBand.spillover ?? []),
+    ...(groupBand.loadSpillover ?? []),
+    ...(groupBand.softTail ?? []),
+  ]);
+  const nonBase = nonBaseSet.size === 0 ? [] : groupBand.window.filter(([i]) => nonBaseSet.has(i));
+  const base = nonBaseSet.size === 0 ? groupBand.window : groupBand.window.filter(([i]) => !nonBaseSet.has(i));
+  const baseTotal = nonBaseSet.size === 0 ? totalW : base.reduce((sum, [, weight]) => sum + weight, 0);
+  if (baseTotal <= 0) {
+    const out = new Map<number, FirstChoiceShareParts>();
+    for (const [i, weight] of groupBand.window) {
+      const p = weight / totalW;
+      out.set(i, { draw: p, explore: 0, total: p });
+    }
+    return out;
+  }
   const keep = (wIdx: number, p: number) => {
-    shares.set(wIdx, (shares.get(wIdx) ?? 0) + (spilled.length === 0 ? p : p * (baseTotal / totalW)));
-    for (const [i, weight] of spilled) shares.set(i, (shares.get(i) ?? 0) + p * (weight / totalW));
+    addDraw(wIdx, nonBase.length === 0 ? p : p * (baseTotal / totalW));
+    for (const [i, weight] of nonBase) addDraw(i, p * (weight / totalW));
   };
   for (const [wIdx, wWeight] of base) {
     const pInW = wWeight / baseTotal;
@@ -124,12 +187,28 @@ function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], poli
       let poolTotal = 0;
       for (const [, weight] of pool) poolTotal += weight;
       for (const [oIdx, oWeight] of pool) {
-        shares.set(oIdx, (shares.get(oIdx) ?? 0) + pInW * chance * (oWeight / poolTotal));
+        addExplore(oIdx, pInW * chance * (oWeight / poolTotal));
       }
     } else {
       keep(wIdx, pInW);
     }
   }
+  const out = new Map<number, FirstChoiceShareParts>();
+  for (const [idx, v] of parts) out.set(idx, { draw: v.draw, explore: v.explore, total: v.draw + v.explore });
+  return out;
+}
+
+/**
+ * Exact closed-form first-choice probabilities within one meter group's band, matching `orderGroup`:
+ * each base-window route `wIdx` is the pick with probability `wWeight / (the base window's total)`. If exploration has
+ * eligible routes against `scored[wIdx].facts.cost`, `chance` of that is split across the operator-weighted pool. The rest
+ * goes to the head as drawn: `wIdx` itself, or a congestion spillover route, which leads with its own weight's probability
+ * whichever base route is the pick (a draw without replacement keeps the two independent).
+ */
+function groupFirstChoiceShares(groupBand: Band, scored: readonly Scored[], policy: RoutingPolicy, pastFloor: readonly number[], clientProtocol?: string): Map<number, number> {
+  const parts = groupFirstChoiceShareParts(groupBand, scored, policy, pastFloor, clientProtocol);
+  const shares = new Map<number, number>();
+  for (const [idx, v] of parts) shares.set(idx, v.total);
   return shares;
 }
 
@@ -143,7 +222,7 @@ export function firstChoiceShares(input: UtilityInput): ReadonlyMap<string, numb
   if (outcome.kind !== "passed") return shares;
   const group = meterGroups(outcome.alive, scored).find((routes) => routes.length > 0);
   if (group === undefined) return shares;
-  const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol, input.nitro === true);
+  const groupBand = band(group, scored, input.policy, bandCongestionOf(input), input.clientProtocol, input.nitro === true, input.feedAvailable);
   const computed = groupFirstChoiceShares(groupBand, scored, input.policy, pastFloor, input.clientProtocol);
   for (const [i, share] of computed) shares.set(scored[i]!.route.key, share);
   return shares;
@@ -181,7 +260,7 @@ export function presetStanding(input: UtilityInput, subject: string): StandingRe
       score_drivers: null,
     };
   }
-  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol, modeled.nitro === true);
+  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol, modeled.nitro === true, modeled.feedAvailable);
   const base: StandingResult = {
     state: "behind",
     share: 0,
@@ -229,18 +308,25 @@ function hasMixedProtocols(scored: readonly Scored[], clientProtocol: string | u
   return false;
 }
 
-/** Non-cache (uncached input + output) and cached-input sticker USD costs matching `utility.ts` `tokenCost`. */
+/** Non-cache (uncached input + output) and cache (read + write) sticker USD costs matching `utility.ts` `tokenCost`. */
 function tokenStickerParts(price: Extract<RoutePrice, { readonly meter: "tokens" }>, workload: Workload): readonly [nonCache: number, cache: number] {
   const tokensIn = workload.avgInputTokens;
   const hit = workload.cacheHitRatio;
+  const rawWrite = workload.cacheWriteRatio;
   const inputUsd = Number(price.input) / 1e12;
   const outputUsd = Number(price.output) / 1e12;
   const cacheUsd = Number(price.cacheRead ?? price.input) / 1e12;
-  return [tokensIn * (1 - hit) * inputUsd + workload.avgOutputTokens * outputUsd, tokensIn * hit * cacheUsd];
+  if (rawWrite === undefined || rawWrite <= 0) {
+    return [tokensIn * (1 - hit) * inputUsd + workload.avgOutputTokens * outputUsd, tokensIn * hit * cacheUsd];
+  }
+  const write = Math.min(Math.max(0, 1 - hit), rawWrite);
+  const uncached = Math.max(0, 1 - hit - write);
+  const writeUsd = Number(price.cacheWrite ?? price.input) / 1e12;
+  return [tokensIn * uncached * inputUsd + workload.avgOutputTokens * outputUsd, tokensIn * hit * cacheUsd + tokensIn * write * writeUsd];
 }
 
 /** Leader in `groupBand.window` achieving the highest `lnU` (first in canonical order on an exact tie). */
-function bestInWindow(groupBand: Band, scored: readonly Scored[]): number {
+export function bestInWindow(groupBand: Band, scored: readonly Scored[]): number {
   let bestIdx = -1;
   let bestLnU = -Infinity;
   for (const [i] of groupBand.window) {
@@ -266,7 +352,7 @@ function bestInWindow(groupBand: Band, scored: readonly Scored[]): number {
  * - `preference` captures `route_preference` log-weight differences and mixed-protocol translation penalty.
  * Every bucket sums exactly to `best.lnU - own.lnU`.
  */
-function decomposeScoreGap(own: Scored, best: Scored, input: UtilityInput, penalizeTranslated: boolean): ScoreGapBreakdown {
+export function decomposeScoreGap(own: Scored, best: Scored, input: UtilityInput, penalizeTranslated: boolean): ScoreGapBreakdown {
   const params = input.params;
   const kappa = input.policy.failureCostKappa;
   const nitroTokenGen = input.nitro === true && input.generative && !own.facts.unit;
@@ -297,8 +383,9 @@ function decomposeScoreGap(own: Scored, best: Scored, input: UtilityInput, penal
   let priceDelta = costDelta;
   let cachePriceDelta = 0;
   if (costDelta > 0 && own.route.price.meter === "tokens" && best.route.price.meter === "tokens" && (own.route.price.cacheRead !== null || best.route.price.cacheRead !== null)) {
-    const [ownNonCache, ownCache] = tokenStickerParts(own.route.price, effectiveWorkloadForRoute(params.workload, own.route.protocol, input.clientProtocol));
-    const [bestNonCache, bestCache] = tokenStickerParts(best.route.price, effectiveWorkloadForRoute(params.workload, best.route.protocol, input.clientProtocol));
+    const effWorkload = resolvedWorkloadForInput(input).workload;
+    const [ownNonCache, ownCache] = tokenStickerParts(own.route.price, effectiveWorkloadForRoute(effWorkload, own.route.protocol, input.clientProtocol));
+    const [bestNonCache, bestCache] = tokenStickerParts(best.route.price, effectiveWorkloadForRoute(effWorkload, best.route.protocol, input.clientProtocol));
     const posNonCache = Math.max(0, ownNonCache - bestNonCache);
     const posCache = Math.max(0, ownCache - bestCache);
     const posTotal = posNonCache + posCache;
@@ -356,7 +443,7 @@ function decomposeScoreGap(own: Scored, best: Scored, input: UtilityInput, penal
 }
 
 /** Material positive causal score drivers for a route standing behind the draw band, ordered largest deficit first. */
-function scoreDriversOf(groupBand: Band, subjectIndex: number, scored: readonly Scored[], input: UtilityInput): readonly ScoreDriver[] | null {
+export function scoreDriversOf(groupBand: Band, subjectIndex: number, scored: readonly Scored[], input: UtilityInput): readonly ScoreDriver[] | null {
   const bestIdx = bestInWindow(groupBand, scored);
   if (bestIdx < 0) return null;
   const own = scored[subjectIndex]!;
@@ -394,7 +481,7 @@ export function scoreGapBreakdown(input: UtilityInput, subject: string): ScoreGa
   if ((exclusions[s] ?? null) !== null || outcome.kind !== "passed") return null;
   const [tokens, units] = meterGroups(outcome.alive, scored);
   if (own.facts.unit && tokens.length > 0) return null;
-  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol, modeled.nitro === true);
+  const groupBand = band(own.facts.unit ? units : tokens, scored, modeled.policy, bandCongestionOf(modeled), modeled.clientProtocol, modeled.nitro === true, modeled.feedAvailable);
   const bestIdx = bestInWindow(groupBand, scored);
   if (bestIdx < 0) return null;
   return decomposeScoreGap(own, scored[bestIdx]!, modeled, hasMixedProtocols(scored, modeled.clientProtocol));
@@ -516,4 +603,187 @@ export interface RoutingViewsAnswer {
     readonly record: RoutingRecordView | null;
     readonly presets: readonly PresetStanding[] | null;
   }[];
+}
+
+/** Reads the route's overall summary TTFT at `percentile` (ms), or null when unavailable. */
+function overallSummaryTtftMs(route: UtilityRoute, percentile: TtftPercentile): number | null {
+  const s = route.summary;
+  if (s === null) return null;
+  if (percentile === "p90") return s.ttftP90;
+  if (percentile === "p99") return s.ttftP99;
+  return s.ttftP50;
+}
+
+/** Reads the route's per-size-bucket TTFT at `percentile` (ms) and its sample count. */
+function bucketSummaryTtft(
+  route: UtilityRoute,
+  bucket: ReturnType<typeof ttftSizeBucketOf> | null,
+  percentile: TtftPercentile,
+): { readonly ms: number | null; readonly count: number } {
+  if (bucket === null || route.summary?.ttftBySize === undefined) return { ms: null, count: 0 };
+  const entry = route.summary.ttftBySize[bucket];
+  if (entry === undefined) return { ms: null, count: 0 };
+  const ms = percentile === "p90" ? entry.p90 : percentile === "p99" ? entry.p99 : entry.p50;
+  return { ms, count: entry.count };
+}
+
+/**
+ * Pure zero-I/O structured diagnostic breakdown of a utility routing decision (`diagnoseUtilityRouting`):
+ * evaluates the exact same `prepare()`, `band()`, and `groupFirstChoiceShares()` pipeline as `rankByUtility()` and
+ * returns a serializable snake_case report naming every route's effective price, cache mix source, bucket vs overall
+ * TTFT, TPS, load ratio/penalty, decline rate/congestion factor, soft-tail weight, exact first-choice share, and
+ * rank reason so `/ops` monitoring can explain live traffic allocation without recomputing formulas.
+ */
+export function diagnoseUtilityRouting(input: UtilityInput): RoutingDiagnosticReport {
+  const policy = input.policy;
+  const adaptive = adaptivePolicyOf(policy);
+  const tau = tauOf(policy);
+  const percentile = input.params.ttftPercentile;
+  const requestBucket =
+    input.requestBytes !== undefined && Number.isFinite(input.requestBytes) && input.requestBytes >= 0
+      ? ttftSizeBucketOf(input.requestBytes)
+      : null;
+  const activeBucket = activeTtftSizeBucket(policy, input.requestBytes);
+  const resolved = resolvedWorkloadForInput(input);
+  const { scored, excluded: exclusions, outcome, pastFloor } = prepare(input);
+  const congestionOpts = bandCongestionOf(input);
+
+  let leadingBand: Band | null = null;
+  let shares = new Map<number, number>();
+  let refusal: RoutingDiagnosticReport["refusal_constraint"] = null;
+  if (outcome.kind === "no_reference") {
+    refusal = "reference_price_unavailable";
+  } else if (outcome.kind === "emptied") {
+    refusal = outcome.check.kind;
+  } else {
+    const group = meterGroups(outcome.alive, scored).find((routes) => routes.length > 0);
+    if (group !== undefined) {
+      leadingBand = band(group, scored, policy, congestionOpts, input.clientProtocol, input.nitro === true, input.feedAvailable);
+      shares = groupFirstChoiceShares(leadingBand, scored, policy, pastFloor, input.clientProtocol);
+    }
+  }
+
+  const spilloverSet = new Set<number>(leadingBand?.spillover ?? []);
+  const loadSpilloverSet = new Set<number>(leadingBand?.loadSpillover ?? []);
+  const softTailSet = new Set<number>(leadingBand?.softTail ?? []);
+  const windowSet = new Set<number>((leadingBand?.window ?? []).map(([i]) => i));
+  let coreWindowCount = 0;
+  let leaderIdx = -1;
+  let leaderLnU = -Infinity;
+  for (const i of windowSet) {
+    if (!spilloverSet.has(i) && !loadSpilloverSet.has(i) && !softTailSet.has(i)) {
+      coreWindowCount += 1;
+      if (scored[i]!.lnU > leaderLnU) {
+        leaderLnU = scored[i]!.lnU;
+        leaderIdx = i;
+      }
+    }
+  }
+
+  const maxLoadRatio = scored.reduce((m, s) => (s.loadRatio > m ? s.loadRatio : m), 0);
+  const declineActive = congestionOpts !== undefined && scored.some((s) => s.declineRate > 0);
+
+  const routes: RouteDiagnostic[] = scored.map((s, i) => {
+    const excludedBy = exclusions[i]?.kind ?? null;
+    const declinePenalty = declineActive && s.declineRate > 0 ? CONGESTION_MAX_PENALTY * s.declineRate : 0;
+    const congestionPenalty = combinedPressurePenalty(declinePenalty, s.loadPenalty);
+    const congestionFactor = congestionPenalty > 0 ? Math.exp(-congestionPenalty) : s.drawFactor;
+    const softTailW = leadingBand?.softTailWeights?.get(i) ?? 0;
+    const lnUEffective = s.lnU - congestionPenalty;
+    const deficit = leadingBand === null ? 0 : Math.max(0, leadingBand.lnMax - s.lnU);
+    const finalShare = shares.get(i) ?? 0;
+    const bucketInfo = bucketSummaryTtft(s.route, requestBucket, percentile);
+    let rankReason: AdaptiveRankReason;
+    if (excludedBy !== null) rankReason = "excluded";
+    else if (spilloverSet.has(i)) rankReason = "decline_spillover";
+    else if (loadSpilloverSet.has(i)) rankReason = "load_spillover";
+    else if (softTailSet.has(i)) rankReason = "soft_tail";
+    else if (i === leaderIdx) rankReason = "leader";
+    else if (windowSet.has(i)) rankReason = "core_window";
+    else if (finalShare > 0) rankReason = "explored";
+    else rankReason = "behind";
+
+    return {
+      route_key: s.route.key,
+      endpoint_id: s.route.endpointId,
+      operator: s.route.operator,
+      model: s.route.model,
+      protocol: s.route.protocol,
+      tier: s.route.tier ?? null,
+      open: s.route.open,
+      effective_price: s.facts.cost,
+      cache_mix_source: s.cacheMixSource,
+      ttft_bucket: requestBucket,
+      ttft_bucket_ms: bucketInfo.ms,
+      ttft_bucket_count: bucketInfo.count,
+      ttft_overall_ms: overallSummaryTtftMs(s.route, percentile),
+      ttft_effective_ms: s.facts.metrics.ttftMs[percentile],
+      ttft_source: s.ttftBasis,
+      tps: s.facts.metrics.tps,
+      tps_source: s.facts.metrics.source.tps,
+      availability: s.facts.metrics.availability,
+      load_ratio: s.loadRatio,
+      load_penalty: s.loadPenalty,
+      decline_rate: s.declineRate,
+      decline_penalty: declinePenalty,
+      congestion_penalty: congestionPenalty,
+      congestion_factor: congestionFactor,
+      soft_tail_weight: softTailW,
+      ln_u_base: s.lnU,
+      ln_u_effective: lnUEffective,
+      deficit_ln_u: deficit,
+      final_share: finalShare,
+      rank_reason: rankReason,
+      excluded_by: excludedBy,
+    };
+  });
+
+  const anchorCost =
+    leadingBand === null
+      ? null
+      : leadingBand.anchorCost ?? leadingBand.spilloverAnchorCost ?? (() => {
+          let best = Infinity;
+          for (const i of windowSet) {
+            if (spilloverSet.has(i) || loadSpilloverSet.has(i) || softTailSet.has(i)) continue;
+            const c = scored[i]!.facts.cost;
+            if (Number.isFinite(c) && c < best) best = c;
+          }
+          return Number.isFinite(best) ? best : null;
+        })();
+
+  return {
+    policy_version: policy.version,
+    preset: input.params.preset,
+    feed_available: input.feedAvailable,
+    ttft_percentile: percentile,
+    ttft_size_bucket: requestBucket,
+    cache_mix_source: resolved.source,
+    effective_workload: {
+      avg_input_tokens: resolved.workload.avgInputTokens,
+      avg_output_tokens: resolved.workload.avgOutputTokens,
+      cache_hit_ratio: resolved.workload.cacheHitRatio,
+      cache_write_ratio: resolved.workload.cacheWriteRatio ?? 0,
+    },
+    adaptive: {
+      soft_tail_active: adaptive.softTailRatio > 0 && policy.delta > 0,
+      load_adaptive_active: adaptiveLoadActive(adaptive.loadPenaltyScale, maxLoadRatio, adaptive.loadKnee),
+      ttft_size_buckets_active: activeBucket !== null,
+      observed_workload_active: resolved.source === "observed" || resolved.source === "blended",
+      soft_tail_ratio: adaptive.softTailRatio,
+      soft_tail_span: policy.delta * adaptive.softTailRatio,
+      load_penalty_scale: adaptive.loadPenaltyScale,
+      load_knee: adaptive.loadKnee,
+      load_exponent: adaptive.loadExponent,
+    },
+    delta: policy.delta,
+    tau,
+    ln_u_max: leadingBand?.lnMax ?? null,
+    anchor_cost: anchorCost,
+    core_window_count: coreWindowCount,
+    soft_tail_count: softTailSet.size,
+    spillover_count: spilloverSet.size + loadSpilloverSet.size,
+    ok: outcome.kind === "passed",
+    refusal_constraint: refusal,
+    routes,
+  };
 }

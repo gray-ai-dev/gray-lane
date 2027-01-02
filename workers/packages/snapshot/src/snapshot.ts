@@ -3,8 +3,8 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { partitionAcceptedClients } from "@gray/client-apps";
 import type { Protocol } from "@gray/protocol";
-import { parsePlain, utf8Length } from "@gray/json";
-import { DEFAULT_ROUTING_POLICY, officialReferencePricesOf, referencePricesOf, routingPolicyOfText, type OfficialReferencePrice, type OfficialReferencePriceValues, type ReferencePrice, type ReferencePriceValues, type RoutingPolicy } from "@gray/routing";
+import { compareUtf8, parsePlain, utf8Length } from "@gray/json";
+import { DEFAULT_ROUTING_POLICY, officialReferencePricesOf, referencePricesOf, routingPolicyOfText, type ModelObservedWorkload, type ObservedWorkloadTotals, type OfficialReferencePrice, type OfficialReferencePriceValues, type ReferencePrice, type ReferencePriceValues, type RoutingPolicy } from "@gray/routing";
 // The subpath, not the package: the gateway bundles this package, and @gray/control's other modules bring zod.
 import { binds, kept, recordFromRow, type CodingAgentRecord, type CodingAgentRow, type OpencodeThinking } from "@gray/control/coding-agent";
 import { streamsMedia } from "@gray/control";
@@ -569,6 +569,11 @@ export interface SnapshotRouting {
    * catalog entry (`openrouter_1p_top` or `openrouter_1p_endpoint`); NEVER market `pricing_raw`. Omitted when empty.
    */
   readonly officialPrices?: readonly OfficialReferencePrice[];
+  /**
+   * Optional rolling per-model observed workload totals (from `route_usage_hours`) used when
+   * `policy.adaptive.observedWorkload` is enabled. Omitted when absent or empty.
+   */
+  readonly observedWorkloads?: readonly ModelObservedWorkload[];
 }
 
 /** A published snapshot: the content, its version and when the rebuild that first produced it ran. */
@@ -928,6 +933,11 @@ export interface SnapshotReader {
    */
   routingPolicy?(): Promise<RoutingPolicyRow | null>;
   /**
+   * Per-model rolling observed workload totals (from `route_usage_hours`) for real-workload effective pricing
+   * (`adaptive.observed_workload`). Absent in minimal unit-test readers (omits `observedWorkloads` from snapshot).
+   */
+  observedWorkloads?(models: readonly string[], nowMs: number): Promise<ReadonlyMap<string, ObservedWorkloadTotals>>;
+  /**
    * Normalized private rate overlay pools with active route overlays and active member workspaces.
    * Omitted when unused (adds 0 bytes to the snapshot).
    */
@@ -1013,6 +1023,7 @@ export function snapshotRouting(
   prices: ((model: string) => ReferencePriceValues | null) | undefined,
   officialPrices?: ((model: string, nowMs?: number) => OfficialReferencePriceValues | null) | undefined,
   nowMs?: number,
+  observedWorkloads?: ((model: string) => ObservedWorkloadTotals | null) | undefined,
 ): SnapshotRouting {
   const version = row?.updated_at ?? 0;
   const document = row?.document ?? null;
@@ -1028,11 +1039,19 @@ export function snapshotRouting(
     audited: row?.audited === true,
     ...(row?.overrideAsOfMs === undefined ? {} : { asOfMsByModel: row.overrideAsOfMs }),
   });
+  const observed: ModelObservedWorkload[] = [];
+  if (policy.adaptive?.observedWorkload === true && observedWorkloads !== undefined) {
+    for (const model of [...uniqueModels].sort(compareUtf8)) {
+      const totals = observedWorkloads(model);
+      if (totals !== null && totals.requests > 0) observed.push({ model, ...totals });
+    }
+  }
   return {
     version,
     document,
     referencePrices: referencePricesOf(policy, uniqueModels, prices ?? (() => null)),
     ...(official.length === 0 ? {} : { officialPrices: official }),
+    ...(observed.length === 0 ? {} : { observedWorkloads: observed }),
   };
 }
 
@@ -2449,13 +2468,35 @@ export async function buildSnapshot(
 
   // Reserved routes name no model to the public: neither facts, limits nor a reference price come from them.
   const liveRoutes = routes.filter((r) => !stackRouteNamesOnly(r) && !reserved(r.endpointId));
+  const routedModelNames = [...new Set(liveRoutes.map((r) => r.mapping.requested_model))].sort(byText);
   const [models, rawRoutingPolicy, rawPools] = await Promise.all([
     routedModels(reader, liveRoutes, reference),
     reader.routingPolicy === undefined ? Promise.resolve(undefined) : reader.routingPolicy(),
     reader.privatePools === undefined ? Promise.resolve(undefined) : reader.privatePools(nowMs),
   ]);
-  // The routing policy as stored, and each routed model's reference and active-window first-party official prices (live lane routes' models among them).
-  const routing = rawRoutingPolicy === undefined ? undefined : snapshotRouting(rawRoutingPolicy, liveRoutes.map((r) => r.mapping.requested_model), reference?.prices, reference?.officialPrices, nowMs);
+  const observedWorkloadEnabled =
+    rawRoutingPolicy !== undefined &&
+    routingPolicyOfSnapshot({ version: rawRoutingPolicy?.updated_at ?? 0, document: rawRoutingPolicy?.document ?? null, referencePrices: [] }).policy.adaptive?.observedWorkload === true;
+  let rawObservedWorkloads: ReadonlyMap<string, ObservedWorkloadTotals> | undefined;
+  if (observedWorkloadEnabled && reader.observedWorkloads !== undefined && routedModelNames.length > 0) {
+    try {
+      rawObservedWorkloads = await reader.observedWorkloads(routedModelNames, nowMs);
+    } catch {
+      rawObservedWorkloads = undefined;
+    }
+  }
+  // The routing policy as stored, and each routed model's reference, active-window first-party official prices, and rolling observed workload totals.
+  const routing =
+    rawRoutingPolicy === undefined
+      ? undefined
+      : snapshotRouting(
+          rawRoutingPolicy,
+          liveRoutes.map((r) => r.mapping.requested_model),
+          reference?.prices,
+          reference?.officialPrices,
+          nowMs,
+          rawObservedWorkloads === undefined ? undefined : (model) => rawObservedWorkloads.get(model) ?? null,
+        );
   let privatePools: PrivatePoolOverlay[] | undefined;
   if (rawPools !== undefined && rawPools.length > 0) {
     const normalized: PrivatePoolOverlay[] = [];
@@ -2684,6 +2725,71 @@ export function withModelCheckHolds(content: SnapshotContent, held: ReadonlySet<
 /** The endpoints of `routes` whose kept coding-agent results a rebuild reads (gray-control `coding_agent_results`' argument): each once, in byte order. */
 export function codingAgentEndpoints(routes: readonly SnapshotRoute[]): string[] {
   return [...new Set(routes.map((r) => r.endpointId))].sort(byText);
+}
+
+/**
+ * The sorted unique public model ids whose rolling observed workloads (`route_usage_hours`) a rebuild should read.
+ * Returns empty when `routing` is absent or `routing_policy.adaptive.observed_workload` is disabled so steady-state
+ * rebuilds issue zero `route_usage_hours` queries and never hash unused workload rows into `contentDigest`.
+ */
+export function observedWorkloadModels(content: Pick<SnapshotContent, "routing" | "routes" | "streamedOnlyRoutes">): string[] {
+  if (content.routing === undefined) return [];
+  if (routingPolicyOfSnapshot(content.routing).policy.adaptive?.observedWorkload !== true) return [];
+  const all = content.streamedOnlyRoutes === undefined ? content.routes : [...content.routes, ...content.streamedOnlyRoutes];
+  const live = all.filter((r) => !stackRouteNamesOnly(r));
+  return [...new Set(live.map((r) => r.mapping.requested_model))].sort(byText);
+}
+
+/**
+ * The rebuild's read of rolling closed-hour observed workloads (`route_usage_hours`), run outside the core snapshot
+ * read transaction so a slow or failing `route_usage_hours` query never blocks snapshot publication. Any failure is
+ * logged once (`observed_workloads_unavailable`) and returned as `null` for `withObservedWorkloads` to fall back.
+ */
+export async function readObservedWorkloads(
+  read: () => Promise<ReadonlyMap<string, ObservedWorkloadTotals>>,
+  log: (line: Record<string, unknown>) => void,
+): Promise<ReadonlyMap<string, ObservedWorkloadTotals> | null> {
+  try {
+    return await read();
+  } catch (error) {
+    log({ event: "observed_workloads_unavailable", level: "warn", detail: error instanceof Error ? error.message : String(error) });
+    return null;
+  }
+}
+
+/**
+ * Attaches closed-hour observed workload totals onto `content.routing` when `adaptive.observed_workload` is enabled,
+ * omits `observedWorkloads` whenever disabled or empty, and falls back to `previous.routing.observedWorkloads`
+ * filtered to currently routed models when the auxiliary read failed (`totals === null`).
+ */
+export function withObservedWorkloads(
+  content: SnapshotContent,
+  totals: ReadonlyMap<string, ObservedWorkloadTotals> | null,
+  previous: Pick<SnapshotContent, "routing"> | null,
+): SnapshotContent {
+  if (content.routing === undefined) return content;
+  const models = observedWorkloadModels(content);
+  const { observedWorkloads: _prev, ...routingWithout } = content.routing;
+  if (models.length === 0) {
+    return content.routing.observedWorkloads === undefined ? content : { ...content, routing: routingWithout };
+  }
+  const observed: ModelObservedWorkload[] = [];
+  if (totals !== null) {
+    for (const model of models) {
+      const t = totals.get(model);
+      if (t !== undefined && t.requests > 0) observed.push({ model, ...t });
+    }
+  } else if (previous?.routing?.observedWorkloads !== undefined) {
+    const allowed = new Set(models);
+    for (const entry of previous.routing.observedWorkloads) {
+      if (allowed.has(entry.model) && entry.requests > 0) observed.push(entry);
+    }
+    observed.sort((a, b) => compareUtf8(a.model, b.model));
+  }
+  return {
+    ...content,
+    routing: observed.length === 0 ? routingWithout : { ...routingWithout, observedWorkloads: observed },
+  };
 }
 
 /**

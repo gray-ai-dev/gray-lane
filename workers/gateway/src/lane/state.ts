@@ -1201,6 +1201,9 @@ export async function createLaneState(options: LaneStateOptions): Promise<LanePr
     get affinityKey() {
       return affinity.key;
     },
+    get affinityKeySource() {
+      return affinity.source;
+    },
     affinity,
     get continuationKey() {
       return continuation.key;
@@ -1635,12 +1638,13 @@ function largestSelectionBytes(registry: PolicyRecord["policy"]["registry"]): nu
 
 /**
  * How long a relay that left the snapshot keeps what this boot holds for it (its sealed credentials,
- * policy and scheduler client) before they are cleared: SNAPSHOT_TTL_SECONDS (300 s,
- * workers/console/src/provider/snapshots.ts). A relay leaves the snapshot whenever no route of it is
+ * policy and scheduler client) before they are cleared: 300 s (originally sized to the legacy 300 s
+ * snapshot TTL and matching gateway `UNCONFIRMED_RECHECK_MS`, kept independent of the 600 s
+ * `SNAPSHOT_TTL_SECONDS`). A relay leaves the snapshot whenever no route of it is
  * published, for a moment too: on 2026-10-31 the test relay's mapping edit unbound its offer 19 s
  * before the new one was approved (08:48:50Z to 08:49:09Z), and clearing then cost it 17.5 minutes
  * of 502s until gray-relay's lease renewal re-sealed (up to half its 3,580 s lease). A withdrawn
- * relay's routes may still be served from a signed snapshot that lasts this long, so keeping its
+ * relay's routes may still be served from a cached snapshot during this window, so keeping its
  * credentials as long, unusable, adds nothing a stale snapshot does not already allow.
  *
  * It does not apply to a stack relay whose accounts this boot keeps in a vault (`trackStackRelay`).

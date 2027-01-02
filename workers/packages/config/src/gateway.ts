@@ -3140,7 +3140,7 @@ export const GATEWAY_SETTINGS: readonly SettingSpec[] = [
     source:
       "The server's client for the services it calls (MOSS, the identity bridge) times out after 20 s (crates/gray-gateway/src/state.rs:181); " +
       "the setup scripts agent.md hands an agent wait 60 s for each answer (setup.rs opencode_python, urlopen timeout=60), the maximum here " +
-      "(capped at 32,999 ms on gray-console so SnapshotRenewalDO's full worst-case renewal cycle fits strictly below the 75 s snapshot renewal margin). " +
+      "(checked on gray-console so SnapshotRenewalDO's full worst-case renewal cycle fits strictly below the snapshot renewal bound: min(375 s margin, 225 s renewal age)). " +
       "gray-jobs' wait for the console's payment reconciliation is the same call to another service; the server's mint loop waits for that " +
       "step without a limit (background.rs mints), so this bound only keeps the mints going, and a call given up on is not started again " +
       "until it ends, however long the mint period (CREDIT_MINT_SECONDS).",

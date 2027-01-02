@@ -1,8 +1,8 @@
 /**
  * When a route stops serving (crates/gray-gateway/src/inference.rs `route_expires`, `route_serves`;
  * conformance area `snapshot`, target `route_expiry`). A direct route stands on two signed things, the
- * provider workspace's signed snapshot that lists its endpoint (SNAPSHOT_TTL_SECONDS, 300 s, signed
- * again by the console's maintenance at three quarters of that) and the pass it was verified by, and
+ * provider workspace's signed snapshot that lists its endpoint (SNAPSHOT_TTL_SECONDS, 600 s, renewed
+ * by the console from 225 s on) and the pass it was verified by, and
  * ends with the first to expire. The gateway also ends it with its quote's eligibility
  * (`gatewayView`), which the server checks when it takes a permit (inference.rs `acquire`).
  *

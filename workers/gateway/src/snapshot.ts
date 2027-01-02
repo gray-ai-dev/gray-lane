@@ -600,10 +600,29 @@ export const CONFIG_NAME = "config";
 
 /**
  * How long before a route's expiry the writer already holds its renewal (`SnapshotCache.ahead`): a provider workspace's
- * signed snapshot lasts SNAPSHOT_TTL_SECONDS (300 s, workers/console/src/provider/snapshots.ts) and the console signs it
- * again at three quarters of that (@gray/snapshot `expiry.ts`), a quarter of the TTL before the old one ends.
+ * signed snapshot lasts `MAINTENANCE_SNAPSHOT_TTL_SECONDS` (600 s, renewed from 225 s on, giving a 375 s safety margin;
+ * legacy 300 s snapshots renewed at three quarters with a 75 s margin, `@gray/snapshot` `expiry.ts`). Keeping the lead
+ * at 75 s proactively refreshes routes ahead of expiry across both 300 s and 600 s snapshots without changing signed-image
+ * timing.
  */
 export const RENEWAL_LEAD_MS = 75_000;
+
+/**
+ * Maximum time an isolate serves a cached snapshot without waiting for a confirmation check (`SnapshotCache.read`):
+ * 300 s. With signed workspace snapshots valid for 600 s (`MAINTENANCE_SNAPSHOT_TTL_SECONDS`), an idle isolate's cached
+ * routes stay unexpired for up to 600 s; waiting synchronously once confirmation age exceeds 300 s keeps offline and
+ * withdrawal propagation to cold isolates bounded to <= 300 s, while still falling back to serving the unexpired cached
+ * copy (up to `expiresAt`) if the refresh fails or times out.
+ */
+export const UNCONFIRMED_RECHECK_MS = 300_000;
+
+/**
+ * Maximum time a request waits synchronously for an `UNCONFIRMED_RECHECK_MS`-only refresh when the cached copy is
+ * still usable and has no lapsed route: 1 s (matching `CONFIG_HEDGE_MS`, leaving the rest of `REQUEST_PRE_BUDGET_MS`
+ * for account admission and permit acquisition so a hung control plane never turns an unexpired 600 s snapshot into
+ * `503 billing_admission_unavailable`).
+ */
+export const UNCONFIRMED_RECHECK_WAIT_MS = 1_000;
 
 /**
  * gray-jobs' snapshot as the gateway reads it: keys by token hash, routes with their quotes and capacity keys, workspace regions.
@@ -1121,17 +1140,19 @@ export type SnapshotRead = { readonly ok: true; readonly snapshot: GatewaySnapsh
  * cannot amplify upstream load. A key made in the database is usable once `ConfigDO.rebuild()` has
  * saved it and a confirmation has seen it.
  *
- * A copy is also not read as it is once one of its routes reached its expiry after the copy was last
- * confirmed current (`lapsed`; a route's expiry is its provider workspace's signed snapshot's, 300 s
- * after signing, or an earlier one of its pass or quote): an isolate that served nothing for longer than
- * that holds routes the writer has since renewed, and used to drop them all and answer its first request
- * 503 no_available_provider (TEE session, 2026-10-21). The read waits for a newer KV copy, the check under
- * way or the one due, as a request without a copy does; the server never meets this, as it
- * refreshes every 2 s in the background whether or not requests come (background.rs `Periods`). A check
- * that answers the same version moves the confirmation past the expiry, so with the database away the
- * copy is read as it is from then on, its expired routes unused (the 6 h rule above); a check that
- * fails leaves the copy as it is, served within CONFIG_MAX_AGE_MS, and is not waited for again within
- * the interval. A copy with no such route keeps the fast path.
+ * A copy is also not read as it is once either (a) one of its routes reached its expiry after the copy
+ * was last confirmed current (`lapsed`; a route's expiry is its provider workspace's signed snapshot's,
+ * 600 s after signing, or an earlier one of its pass or quote), or (b) the copy has gone unconfirmed
+ * for longer than `UNCONFIRMED_RECHECK_MS` (300 s, `unconfirmedTooLong`): an isolate that served
+ * nothing for longer than that may hold routes the writer has since renewed or withdrawn. The read waits
+ * for a newer KV copy, the check under way or the one due, as a request without a copy does; the server
+ * never meets this, as it refreshes every 2 s in the background whether or not requests come
+ * (background.rs `Periods`). A check that answers the same version moves the confirmation forward, so
+ * with the database away (or an unchanged version confirmed) subsequent requests serve without waiting
+ * again until the next expiry or 300 s confirmation bound; a check that fails or times out leaves the
+ * copy as it is, still served within CONFIG_MAX_AGE_MS and each route's `expiresAt`, and is not waited
+ * for again within the interval. Active isolates confirmed within 300 s with unexpired routes keep the
+ * fast path.
  *
  * No check holds the cache up for longer than one whole check: a check that has not answered within
  * `checkMaxMs` is given up and the next request starts another (its late answer still counts), and a
@@ -1171,6 +1192,13 @@ export class SnapshotCache {
   private feedFailing = false;
   /** When a request's wait for a ranking base last ended without one (`refreshRanking`); cleared once a check brings one. */
   private rankingGaveUpAt = -Infinity;
+  /**
+   * When an `unconfirmedTooLong`-only wait ended without confirming the copy (timed out at
+   * `UNCONFIRMED_RECHECK_WAIT_MS`, failed, or got an older/unconfirmed copy): suppresses further synchronous
+   * waits while background checks continue at `timing.checkMs`, until confirmation advances (`take`) or
+   * `UNCONFIRMED_RECHECK_MS` elapses.
+   */
+  private unconfirmedGaveUpAt = -Infinity;
   /**
    * The collector's word the base held when that wait ended (`RankingBase.heldAsOf`): only a check that brings a later
    * one ends the cooldown. A base that still serves inside a request's margin (`refreshRanking`'s `marginMs`) is not one.
@@ -1236,14 +1264,30 @@ export class SnapshotCache {
     const withGap = (r: SnapshotRead): SnapshotRead => (r.ok ? { ...r, gapMs } : r);
     const pending = this.pending(timing, now);
     const due = pending === null && now - this.checkedAt >= timing.checkMs;
-    // A copy with a route lapsed since it was last confirmed waits for the check under way or the one due
-    // (`lapsed`); with neither (the interval's check settled and left it so) it is read as it is.
-    if (this.usable(timing, now) && !(this.lapsed(now) && (pending !== null || due))) {
+    const lapsed = this.lapsed(now);
+    const callerWaitMs = Math.max(0, waitMs);
+    const recheckCapMs =
+      timing.hedgeMs !== undefined && timing.hedgeMs > 0
+        ? Math.min(UNCONFIRMED_RECHECK_WAIT_MS, timing.hedgeMs)
+        : UNCONFIRMED_RECHECK_WAIT_MS;
+    const unconfirmedWaitMs = Math.min(callerWaitMs, recheckCapMs);
+    const unconfirmedOnly =
+      !lapsed && this.unconfirmedTooLong(now) && !this.unconfirmedGaveUp(now) && unconfirmedWaitMs > 0;
+    // A copy with a route lapsed since it was last confirmed (`lapsed`) waits up to the caller's budget;
+    // an unexpired copy unconfirmed for > UNCONFIRMED_RECHECK_MS (`unconfirmedOnly`) waits up to the short
+    // UNCONFIRMED_RECHECK_WAIT_MS ceiling so a hung control plane cannot exhaust REQUEST_PRE_BUDGET_MS.
+    // Once an unconfirmed-only wait misses, subsequent requests serve the unexpired copy immediately while
+    // background checks continue until a fresh confirmation clears `unconfirmedGaveUpAt`.
+    if (this.usable(timing, now) && !((lapsed || unconfirmedOnly) && (pending !== null || due))) {
       // No request waits for this check: it brings the ranking too.
       if (due) background(this.check(source, now, timing, run, undefined, true));
       return withGap(this.result(timing, now));
     }
-    await this.awaitCopy(source, timing, now, background, run, Math.max(0, waitMs));
+    const effectiveWaitMs = unconfirmedOnly ? unconfirmedWaitMs : callerWaitMs;
+    await this.awaitCopy(source, timing, now, background, run, effectiveWaitMs, unconfirmedOnly);
+    if (unconfirmedOnly && this.unconfirmedTooLong(now) && timing.signal?.aborted !== true) {
+      this.unconfirmedGaveUpAt = now;
+    }
     return withGap(this.result(timing, now));
   }
 
@@ -1354,7 +1398,7 @@ export class SnapshotCache {
    * ranking, review r31 finding 5). Whichever makes the copy ready first ends the wait; what is still under way then
    * goes on in `background`.
    */
-  private async awaitCopy(source: SnapshotSource, timing: SnapshotTiming, now: number, background: (p: Promise<unknown>) => void, run: Runner | undefined, waitMs: number): Promise<void> {
+  private async awaitCopy(source: SnapshotSource, timing: SnapshotTiming, now: number, background: (p: Promise<unknown>) => void, run: Runner | undefined, waitMs: number, shortRecheck = false): Promise<void> {
     if (timing.signal?.aborted === true) return;
     const deadline = sleep(waitMs, timing.timers, timing.signal);
     try {
@@ -1367,7 +1411,10 @@ export class SnapshotCache {
               return false;
             });
       if (safeStored !== null) {
-        const hedge = sleep(Math.min(timing.hedgeMs ?? 0, waitMs), timing.timers, timing.signal);
+        // Under a short unconfirmed-only wait (e.g. 1 s == CONFIG_HEDGE_MS), cap KV's head start to half the
+        // wait budget so a hung KV read still leaves room to query live replicas before the short deadline fires.
+        const kvHedgeCap = shortRecheck ? Math.floor(waitMs / 2) : waitMs;
+        const hedge = sleep(Math.min(timing.hedgeMs ?? 0, kvHedgeCap), timing.timers, timing.signal);
         try {
           if (await Promise.race([safeStored, hedge.done.then(() => false), deadline.done.then(() => false)])) return;
         } finally {
@@ -1447,9 +1494,9 @@ export class SnapshotCache {
     return reading;
   }
 
-  /** The copy can be read as it is: within CONFIG_MAX_AGE_MS, no route lapsed since it was confirmed. */
+  /** The copy can be read as it is: within CONFIG_MAX_AGE_MS, no route lapsed, and confirmed within UNCONFIRMED_RECHECK_MS. */
   private ready(timing: SnapshotTiming, now: number): boolean {
-    return this.usable(timing, now) && !this.lapsed(now);
+    return this.usable(timing, now) && !this.lapsed(now) && !this.unconfirmedTooLong(now);
   }
 
   /** Whether the cached copy was confirmed at or after `arrivedAt` on both source and isolate clocks. */
@@ -1692,13 +1739,30 @@ export class SnapshotCache {
   }
 
   /**
+   * Whether the cached copy has gone longer than `UNCONFIRMED_RECHECK_MS` (300 s) without confirmation on
+   * either the source clock (`confirmedAt`) or the isolate clock (`confirmedLocalAt`). Keeps cold/idle
+   * isolates bounded to <= 300 s offline propagation even when signed workspace snapshots last 600 s.
+   */
+  private unconfirmedTooLong(now: number): boolean {
+    return (
+      this.copy !== null &&
+      (now - this.confirmedAt > UNCONFIRMED_RECHECK_MS || now - this.confirmedLocalAt > UNCONFIRMED_RECHECK_MS)
+    );
+  }
+
+  /** Whether a prior unconfirmed-only wait already gave up within `UNCONFIRMED_RECHECK_MS` without confirming. */
+  private unconfirmedGaveUp(now: number): boolean {
+    return now - this.unconfirmedGaveUpAt < UNCONFIRMED_RECHECK_MS;
+  }
+
+  /**
    * Whether a route of the copy reached its expiry (`RouteRecord.expiresAt`: its provider workspace's
    * signed snapshot, its pass or its quote ran out) after a source last confirmed the copy's version
-   * current: the writer may hold it renewed (the console signs a workspace again at three quarters of
-   * SNAPSHOT_TTL_SECONDS, 300 s), so the copy is not read as it is before a check. A route already past
-   * its expiry when the copy was confirmed is the writer's own state (a pass not renewed, the database
-   * away and ConfigDO unable to rebuild), which no check changes. A copy with no such route keeps the
-   * fast path. A binary search of the copy's distinct expiries (`expiries`), worked out once per copy.
+   * current: the writer may hold it renewed (the console renews 600 s workspace snapshots from 225 s on,
+   * and legacy 300 s snapshots at three quarters), so the copy is not read as it is before a check. A route
+   * already past its expiry when the copy was confirmed is the writer's own state (a pass not renewed, the
+   * database away and ConfigDO unable to rebuild), which no check changes. A copy with no such route keeps
+   * the fast path. A binary search of the copy's distinct expiries (`expiries`), worked out once per copy.
    */
   private lapsed(now: number): boolean {
     const e = this.expiries;
@@ -1840,6 +1904,8 @@ export class SnapshotCache {
     }
     // Close any stale/expired alert this isolate raised as soon as it holds a newer copy (from a check, confirm or KV).
     this.resolveSaidIfNewer(localAt);
+    // Clear any unconfirmed-recheck give-up backoff once confirmation has moved within UNCONFIRMED_RECHECK_MS.
+    if (!this.unconfirmedTooLong(localAt)) this.unconfirmedGaveUpAt = -Infinity;
     // The ranking feed's changes go to the base whatever the snapshot's version says (the base outlives versions), after
     // the snapshot: an answer the base cannot read leaves ranking unmeasured, never the snapshot behind (`apply` never throws).
     // True when it brought a ranking answer the base took.
@@ -1888,6 +1954,7 @@ export class SnapshotCache {
     this.feedFailing = false;
     this.rankingGaveUpAt = -Infinity;
     this.rankingGaveUpAsOf = 0;
+    this.unconfirmedGaveUpAt = -Infinity;
     this.confirming = null;
     this.confirmStartedAt = -Infinity;
     this.confirmOutcome = "none";

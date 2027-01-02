@@ -16,8 +16,9 @@ import { ModelApiRun, modelApi } from "../apis.ts";
 import { CountTokensRun } from "../count-tokens.ts";
 import { entryStandardApi } from "./standard-api.ts";
 import { InferenceRun } from "../inference.ts";
+import "./body-scanner.ts";
 import "./policy-interpreter.ts";
-import { AttestationFailureError, AttestationGuard, attestationFor, attestationSlot } from "./attestation.ts";
+import { ATTESTATION_MAX_CONCURRENT, ATTESTATION_PUBLIC_BURST, ATTESTATION_PUBLIC_REFILL_PER_SECOND, AttestationFailureError, AttestationGuard, attestationFor, attestationSlot } from "./attestation.ts";
 import { calibrateLaneStep, calibrationLogRecord, LaneCalibrationError } from "./calibration.ts";
 import { bridgeFetch, egressBindingOf, endpointRouteDeps, laneBridgeKeySeed, laneGatewayDeps, laneIsolate, laneRegion, missingLaneBindings, type LaneEnv, type LaneIsolate } from "./deps.ts";
 import { applyCredentialMessage, type CredentialIntake, intakePolicyBundle, policyRegistryDocument, readSignedLoginStart, readJsonBody, refusalBody, INTAKE_MAX_BYTES, RELAY_CREDENTIALS_PATH, RELAY_POLICY_BUNDLE_PATH, RELAY_POLICY_PREFIX } from "./intake.ts";
@@ -58,6 +59,7 @@ import { DEBUG_REQUESTS_PREFIX, debugCorsOrigin, debugGrantsOf, debugRequestIdOf
 import { answerRelayDebug, stackDebugOf } from "./stack-debug.ts";
 import { apiArrival, verifyLaneWatchRequest } from "./api-arrival.ts";
 import { readLoginCallback, readLoginInput, RELAY_DEBUG_PATH, RELAY_LOGIN_KEY_HEADER, RELAY_LOGIN_PATH, RELAY_LOGIN_SESSION_PATTERN } from "@gray/relay-connector";
+import { entrySetsOf, machineRate, machineShare, setEntrySets } from "./machine-share.ts";
 import { LaneLoginSessions, MemoryLoginPins, UNKNOWN_SESSION, type LoginAnswer } from "./login-session.ts";
 import { BOOT_BOX_DELIVERY_PATH } from "@gray/relay-connector/boot-box";
 import type { LaneRequestState } from "./deps.ts";
@@ -259,6 +261,8 @@ export interface LaneGatewayEnv extends LaneEnv {
    * TLS_REPLICA_DOMAIN; with it the replica reads its role through the bridge and counts its requests (`entry-role.ts`).
    */
   readonly LANE_REPLICA?: unknown;
+  /** How many entries share the machine (machine-share.ts); absent on a machine with one. */
+  readonly LANE_ENTRY_SETS?: unknown;
   /** ER9 as revised: the entrypoint's stop socket (`POST /stop`), an external service rendered with LANE_REPLICA only. */
   readonly ENTRY_STOP?: unknown;
   readonly GUEST_AGENT_URL?: unknown;
@@ -1804,6 +1808,9 @@ async function serveLane(request: Request, env: LaneGatewayEnv, ctx: ExecutionCo
     const replica = laneReplicaIndex(env, identity.tls.replicaDomain);
     if (replica.problem !== null) throw new LaneBootError([replica.problem]);
     replicaIndex = replica.index;
+    const sets = entrySetsOf(env);
+    if (sets.problem !== null) throw new LaneBootError([sets.problem]);
+    setEntrySets(sets.sets);
     setLaneNonceReplica(replicaIndex ?? identity.tls.replicaDomain);
   } catch (thrown) {
     return bootFailure(thrown);
@@ -1952,7 +1959,7 @@ async function route(
   const path = declared?.path ?? url.pathname;
   if (!isPublicPath(path) && path !== HEALTH_PATH && path !== READY_PATH) return unmatched(request, cfg, url, path);
   if (path === HEALTH_PATH) return health(request, url, identity, state, warmerOf(state, env, cfg), peers, replica, warmBridge);
-  if (path === READY_PATH) return readiness(request, env, cfg, state, warmerOf(state, env, cfg), peers, replica);
+  if (path === READY_PATH) return readiness(request, env, cfg, state, warmerOf(state, env, cfg), peers, replica, (work) => ctx.waitUntil(work));
   if (path === ENTRY_REFUSALS_PATH) return entryRefusalsRoute(request, env, url, state);
   if (path === ATTESTATION_PATH) return attestation(request, env, url, state, identity);
   if (path.startsWith(RECEIPTS_PATH)) {
@@ -2298,11 +2305,12 @@ async function readiness(
   warmer: LaneRouteWarmer,
   peers: EntryPeers | null,
   replica: LaneEntryRole | null,
+  background: (work: Promise<unknown>) => void,
 ): Promise<Response> {
   if (request.method !== "GET") return methodNotAllowed(state.keysetDigest, "GET");
   // At most one ask of egress per EGRESS_PROBE_EVERY_MS, bounded by EGRESS_PROBE_TIMEOUT_MS (egress-watch.ts).
   const egress = egressWatchOf(state, env);
-  if (egress !== null) await egress.check();
+  if (egress !== null) await egress.check(background);
   // The lane's large-body slots: the same pool and limit its body reads take them under (body-limits.ts intakeBodyBudget).
   const pool = laneIsolateOnce().load.answers;
   const largeBodyMax = state.timing.largeBodyMaxConcurrent ?? (state.stack !== null ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT);
@@ -2359,7 +2367,13 @@ const attestationGuards = new WeakMap<LaneProcessState, AttestationGuard>();
 function attestationGuardOf(state: LaneProcessState): AttestationGuard {
   let guard = attestationGuards.get(state);
   if (guard === undefined) {
-    guard = new AttestationGuard();
+    // One guest agent makes the quotes of every entry on the machine: what the public may ask of it is divided among them.
+    // A stack VM's quotes are not: it asks each entry for its own.
+    guard = new AttestationGuard({
+      maxConcurrent: machineShare(ATTESTATION_MAX_CONCURRENT),
+      publicBurst: machineShare(ATTESTATION_PUBLIC_BURST),
+      publicRefillPerSecond: machineRate(ATTESTATION_PUBLIC_REFILL_PER_SECOND),
+    });
     attestationGuards.set(state, guard);
   }
   return guard;

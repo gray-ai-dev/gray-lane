@@ -2,7 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { ReceiptBuilder } from "@gray/attest";
 import { ApiError } from "@gray/errors";
-import { type JsonObject, isObject, readSerdeBytes } from "@gray/json";
+import { BodyScanTrapError, type FusedBodyScan, type JsonObject, isObject, readSerdeBytes } from "@gray/json";
 import { GRAY_LANE_REWRITES_V2, apiChangeSegments, apiRewriteRuleFor, applyApiChanges, formBodyBoundary, formBoundaryOf, isRewriteApi, type GrayApiOp, type RewriteApi } from "@gray/lane";
 import { passedClientHeaders } from "@gray/lane-wire";
 import { type FormPart, formBoundary, isVideoReferenceMediaFormField, partText } from "@gray/media";
@@ -10,6 +10,7 @@ import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/p
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
 import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
 import { ENTRY_FORM_OWNER_SHARE, type JsonBodyRefusal, bodyIdleMs, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, slowBodyLimits, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
+import { logBodyScanTrapped } from "./bridge-budgets.ts";
 import { readForm } from "../form.ts";
 import type { AnswerShare } from "../retained.ts";
 import { EGRESS_HEADER, addReceiptEvents, laneDuplicateKey } from "./hooks.ts";
@@ -118,7 +119,11 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
   const idleMs = Math.min(limits.idleMs ?? bodyIdleMs(limits.waitMs), limits.waitMs);
   if (!form) {
     const jsonBounds = laneJsonPoolBounds(false, limits.jsonPooledBytes, limits.jsonParsedPooledBytes);
-    const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner, limits.onJsonBodyRejected);
+    const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner, limits.onJsonBodyRejected, {
+      requireWasm: true,
+      layoutMaxBytes: 0,
+      onTrap: (stage) => logBodyScanTrapped(stage),
+    });
     // The cap is the lane's (`jsonBytes`), so a 413 names it as the text APIs' lane does (inference.ts `receive`).
     const read = await readBody(
       request,
@@ -162,12 +167,24 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
       return gatewayMemoryCapacityError();
     }
     held(bytes.length);
+    let preScan: FusedBodyScan | undefined;
+    if (jsonReserve.finishScan !== undefined) {
+      try {
+        preScan = jsonReserve.finishScan(bytes);
+      } catch (error) {
+        jsonReserve.release();
+        held(0);
+        if (error instanceof BodyScanTrapError) return new ApiError(500, "internal_error");
+        throw error;
+      }
+    }
     let document: ReturnType<typeof readSerdeBytes>;
     try {
-      document = readSerdeBytes(bytes);
-    } catch {
+      document = readSerdeBytes(bytes, preScan);
+    } catch (error) {
       jsonReserve.release();
       held(0);
+      if (error instanceof BodyScanTrapError) return new ApiError(500, "internal_error");
       return new ApiError(400, "invalid_json");
     }
     if (!isObject(document.value)) {

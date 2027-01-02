@@ -11,6 +11,7 @@ import { accountBlockIsolate, blockGates } from "../account-blocks.ts";
 import { type StreamTimers, platformTimers } from "../client.ts";
 import { isolateSoftCapacity, resolveCongestionMode } from "../declines.ts";
 import { type BlockGates, type DispatchEnv, type DispatchPlan, Dispatcher, skipLabel } from "../dispatcher.ts";
+import { operatorLockOf } from "../parse.ts";
 import { type ShardChoice, acquirePermit, otherShard, releasePermit, releaseRetry, reserveRetry, settledWithin, shardFor } from "../endpoints.ts";
 import { settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
@@ -199,7 +200,7 @@ export function dispatchPlan(run: DispatchEnvRun, o: Dispatch): DispatchPlan {
     blocks: modelBlockGates(run, o.canonical.model),
     steered: run.routing.steeredAway,
     accountPool: (route) => laneAccountPool(run, route),
-    lockOperatorOnDial: o.parsed.accountBoundState ? "always" : o.parsed.opaqueProviderState ? "unless_no_work" : null,
+    lockOperatorOnDial: operatorLockOf(o.parsed),
     continuationPinned: run.admitting.pinned,
     // Off in production until the follow-up hardens signature specificity and repeated-stop circuit blame.
     corroborateAmbiguousForbidden: run.deps.corroborateAmbiguousForbidden === true,

@@ -7,7 +7,7 @@ import { emitStructuredLog } from "@gray/config/wide-log";
 import { UNROUTED } from "@gray/account";
 import { storesContinuation } from "@gray/continuation";
 import { ApiError, attemptsAllowed, coldRepeatAllowed, retryAfterSeconds } from "@gray/errors";
-import { type Json, type JsonObject, isObject, toJsonString } from "@gray/json";
+import { BodyScanTrapError, type Json, type JsonObject, isObject, toJsonString } from "@gray/json";
 import { generatedIdSeed } from "@gray/ledger-keys";
 import { type BodyLayout, type CanonicalRequest, type ClientBody, Overlay, type ScrubSpan, attemptOverlay, countCanonicalRequestInputTokens, locateMembers, responsesCarriedInputTokens, scrubNative, tokensFromUtf8Bytes } from "@gray/protocol";
 import type { StreamStage } from "@gray/translation";
@@ -306,7 +306,8 @@ export function prepare(run: DispatchRun, o: Dispatch): Prepared {
   let layout: BodyLayout | null = null;
   try {
     layout = locateMembers(bytes);
-  } catch {
+  } catch (error) {
+    if (error instanceof BodyScanTrapError) throw error;
     // serde_json's own output always locates; a body that does not is sent as written below.
   }
   return {
@@ -352,7 +353,8 @@ export function scrubbed(run: DispatchRun, parsed: ParsedRequest): { readonly va
   let layout: BodyLayout | null = null;
   try {
     layout = locateMembers(bytes);
-  } catch {
+  } catch (error) {
+    if (error instanceof BodyScanTrapError) throw error;
     // serde_json's own output always locates; a body that does not is sent as written.
   }
   return { value, body: { bytes, value, duplicateKeys: false }, layout, removals: [] };

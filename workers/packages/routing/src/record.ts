@@ -9,9 +9,10 @@
  * The record is kept as JSON in row 4 of its endpoint root; `recordFromJson` reads it back, and refuses another `v` or a
  * bad shape.
  */
-import { availabilityOutcome, BUFFERED, countOutcome, decayFactor, estimateWindow, isBufferedPoint, textSumsEmpty, TTFT_STATES, type BufferedFigures, type BufferedPoint } from "@gray/perf-metrics";
+import { availabilityOutcome, bucketQuantile, bucketWeight, BUFFERED, countOutcome, decayFactor, decayFactorBelowFloor, estimateWindow, isBufferedPoint, later, mergedBuckets, textSumsEmpty, ttftBucket, TTFT_STATES, withBucket, type BufferedFigures, type BufferedPoint } from "@gray/perf-metrics";
 import * as streamedText from "@gray/perf-metrics/text";
-import { TPS_FLOOR_HALF_LIFE_MS, TPS_FLOOR_MIN_WEIGHT, TTFT_FLOOR_HALF_LIFE_MS, TTFT_FLOOR_MIN_WEIGHT, type RecordDelta, type RecordEstimation, type RecordParams, type RecordSummary, type LongRecord, type ScoringSummary, type SummaryEstimate } from "./utility-types.ts";
+import { DEFAULT_ADAPTIVE_ROUTING, TTFT_SIZE_BUCKETS, ttftSizeBucketOf, type TtftSizeBucket } from "./adaptive.ts";
+import { TPS_FLOOR_HALF_LIFE_MS, TPS_FLOOR_MIN_WEIGHT, TTFT_FLOOR_HALF_LIFE_MS, TTFT_FLOOR_MIN_WEIGHT, type LongRecord, type RecordDelta, type RecordEstimation, type RecordParams, type RecordSummary, type ScoringSummary, type StartRules, type SummaryEstimate, type TtftBucketRecord, type TtftBucketSummary, type TtftBySizeDelta, type TtftBySizeRecord, type TtftBySizeSummary, type UtilityRoute } from "./utility-types.ts";
 
 export { bucketValue, ttftBucket } from "@gray/perf-metrics";
 import type { AttemptTtftMs } from "@gray/perf-metrics";
@@ -34,7 +35,13 @@ export function emptyDelta(): RecordDelta {
 
 /** Whether `delta` adds nothing. */
 export function deltaEmpty(delta: RecordDelta): boolean {
-  return textSumsEmpty(delta);
+  if (!textSumsEmpty(delta)) return false;
+  if (delta.ttftBySize === undefined) return true;
+  for (const key of TTFT_SIZE_BUCKETS) {
+    const b = delta.ttftBySize[key];
+    if (b !== undefined && b.length > 0) return false;
+  }
+  return true;
 }
 
 /**
@@ -51,13 +58,74 @@ export function deltaEmpty(delta: RecordDelta): boolean {
  * counts. A success with a TTFT (a streamed answer) adds one to its bucket, and with output tokens and decode time
  * (`latency − ttft > 0`) a throughput sample whose decode time is at least the tokens at `maxRateTps`. Without a measure
  * only availability. A null TTFT alone says nothing of the modality or of a client that buffered: such a success counts
- * in availability only.
+ * in availability only. When `requestBytes` is provided alongside a streamed TTFT sample, the sample also increments the
+ * corresponding prompt-size TTFT bucket (`small` / `medium` / `large`); omitted `requestBytes` leaves `ttftBySize` absent.
  */
-export function addAttempt(delta: RecordDelta, success: boolean | null, measure: AttemptMeasure | undefined, maxRateTps: number, reason?: string | null): RecordDelta {
+export function addAttempt(
+  delta: RecordDelta,
+  success: boolean | null,
+  measure: AttemptMeasure | undefined,
+  maxRateTps: number,
+  reason?: string | null,
+  requestBytes?: number,
+): RecordDelta {
   const outcome = availabilityOutcome(success, measure === undefined ? reason : measure[3], measure?.[4] === 1);
-  if (outcome !== "success") return countOutcome(delta, outcome);
-  if (measure === undefined || measure[1] === null) return countOutcome(delta, "success");
-  return streamedText.add(delta, { kind: "streamedText", outcome: "success", measure: { durationMs: measure[0], ttftMs: measure[1], outputTokens: measure[2], maxRateTps } });
+  if (outcome !== "success") {
+    const next = countOutcome(delta, outcome);
+    return delta.ttftBySize === undefined ? next : { ...next, ttftBySize: delta.ttftBySize };
+  }
+  if (measure === undefined || measure[1] === null) {
+    const next = countOutcome(delta, "success");
+    return delta.ttftBySize === undefined ? next : { ...next, ttftBySize: delta.ttftBySize };
+  }
+  const base = streamedText.add(delta, { kind: "streamedText", outcome: "success", measure: { durationMs: measure[0], ttftMs: measure[1], outputTokens: measure[2], maxRateTps } });
+  if (requestBytes === undefined || !Number.isFinite(requestBytes) || requestBytes < 0) {
+    return delta.ttftBySize === undefined ? base : { ...base, ttftBySize: delta.ttftBySize };
+  }
+  const sizeKey = ttftSizeBucketOf(requestBytes);
+  const existing = delta.ttftBySize?.[sizeKey] ?? [];
+  const nextBucket = withBucket(existing, ttftBucket(measure[1]));
+  const nextBySize: TtftBySizeDelta = { ...(delta.ttftBySize ?? {}), [sizeKey]: nextBucket };
+  return { ...base, ttftBySize: nextBySize };
+}
+
+function mergeTtftBySize(
+  prior: TtftBySizeRecord | undefined,
+  inc: TtftBySizeDelta | undefined,
+  atMs: number,
+  params: RecordParams,
+): TtftBySizeRecord | undefined {
+  if (prior === undefined && inc === undefined) return undefined;
+  const out: Partial<Record<TtftSizeBucket, TtftBucketRecord>> = {};
+  let any = false;
+  for (const key of TTFT_SIZE_BUCKETS) {
+    const p = prior?.[key];
+    const d = inc?.[key];
+    if (d === undefined || d.length === 0) {
+      if (p !== undefined) {
+        out[key] = p;
+        any = true;
+      }
+      continue;
+    }
+    const base: TtftBucketRecord = p ?? { buckets: [], at: null, count: 0 };
+    const staleGap = base.at !== null && atMs - base.at > STALE_TTFT_MS;
+    const weight = bucketWeight(base.buckets);
+    const g = staleGap
+      ? 0
+      : base.count >= params.floorTtft
+        ? decayFactorBelowFloor(weight, base.at, atMs, params.halfLifeTtftMs, params.floorTtft, TTFT_FLOOR_HALF_LIFE_MS, TTFT_FLOOR_MIN_WEIGHT)
+        : decayFactor(weight, base.at, atMs, params.halfLifeTtftMs, params.floorTtft);
+    let added = 0;
+    for (const [, c] of d) added += c;
+    out[key] = {
+      buckets: mergedBuckets(base.buckets, g, d),
+      at: later(base.at, atMs),
+      count: base.count + added,
+    };
+    any = true;
+  }
+  return any ? out : undefined;
 }
 
 /**
@@ -80,10 +148,23 @@ export function mergeDelta(record: LongRecord, delta: RecordDelta, atMs: number,
     ...params,
     floorHalfLifeTpsMs: TPS_FLOOR_HALF_LIFE_MS,
     floorMinTps: TPS_FLOOR_MIN_WEIGHT,
+    staleResetTpsMs: STALE_TPS_MS,
     floorHalfLifeTtftMs: TTFT_FLOOR_HALF_LIFE_MS,
     floorMinTtft: TTFT_FLOOR_MIN_WEIGHT,
+    staleResetTtftMs: STALE_TTFT_MS,
   });
-  return { v: 1, params: params.version, avail, tps, ttft, ttftCount, tpsCount, ...(record.est === undefined ? {} : { est: record.est }) };
+  const ttftBySize = mergeTtftBySize(record.ttftBySize, delta.ttftBySize, atMs, params);
+  return {
+    v: 1,
+    params: params.version,
+    avail,
+    tps,
+    ttft,
+    ttftCount,
+    tpsCount,
+    ...(record.est === undefined ? {} : { est: record.est }),
+    ...(ttftBySize === undefined ? {} : { ttftBySize }),
+  };
 }
 
 /** The figures of a window that publishes nothing yet: too few points. */
@@ -167,39 +248,139 @@ function updatedAtOf(record: LongRecord): number | null {
 /**
  * How long a route that keeps answering may go without a throughput sample before its summary stops carrying the speed
  * it holds (docs/utility-routing.md "Effective metrics"): one day. An answer that reasons before its first content gives
- * none (docs/live-speed.md "Output speed"), and the record decays its throughput group only when a sample arrives, at the
- * floor's weight at least, so a route whose answers all reason first would otherwise keep its last speed as its own.
+ * none (docs/live-speed.md "Output speed"), and when a new sample arrives after a gap past `STALE_TPS_MS` the stale
+ * totals are reset (`mergeDelta`) rather than carrying a zombie floor weight forward.
  */
 export const STALE_TPS_MS = 86_400_000;
 
 /**
- * Whether `record`'s throughput group is stale: its last sample more than `STALE_TPS_MS` before its latest answer, the
- * later of its availability's and its TTFT's last merges. An idle record (nothing merged since its sample) is not.
+ * How long a route may go without a streamed TTFT sample before its TTFT histogram is considered stale (symmetric with
+ * `STALE_TPS_MS`): one day. When a new TTFT sample arrives after a gap past `STALE_TTFT_MS`, `mergeDelta` drops the
+ * stale histogram instead of retaining a zombie floor weight; while no new sample has arrived, `expireStaleMetrics`
+ * expires stale TTFT/TPS/est at read time only when at least one active peer on the same model and protocol holds fresh
+ * data, avoiding collapsing all-stale or single-route models to hardcoded `fixed` defaults.
  */
-function tpsStale(record: LongRecord): boolean {
+export const STALE_TTFT_MS = 86_400_000;
+
+/**
+ * Minimum effective sample weight required before a previously warm route (`count >= STALE_RESET_MIN_WEIGHT`, e.g.
+ * after a > 24 h stale reset drops the old histogram or throughput totals) publishes its own TTFT percentiles or decode
+ * speed again: 4 (`TTFT_FLOOR_MIN_WEIGHT + 1` / `TPS_FLOOR_MIN_WEIGHT + 1`). While effective weight is below this
+ * threshold, the summary withholds TTFT/TPS so a single outlier sample after idle cannot dictate the route's metrics
+ * and the route uses the neutral `start` prior until 4 fresh samples accumulate. Routes with sample gaps <= 24 h stay
+ * at weight >= 4 because below-floor decay retains at least 3 samples before adding the new sample.
+ */
+export const STALE_RESET_MIN_WEIGHT = 4;
+
+/** Floating-point slack for comparing decayed weight against `STALE_RESET_MIN_WEIGHT` (e.g. `(3 / w) * w + 1`). */
+const MIN_FRESH_WEIGHT_EPS = 1e-9;
+
+/**
+ * Whether `record`'s throughput group stopped receiving samples while the route kept streaming answers (e.g. every
+ * streamed answer reasons before its first content): `ttft.at` more than `STALE_TPS_MS` past `tps.at`.
+ */
+function tpsStaleByStream(record: LongRecord): boolean {
   const sampled = record.tps.at;
-  if (sampled === null) return false;
-  const answered = Math.max(record.avail.at ?? sampled, record.ttft.at ?? sampled);
-  return answered - sampled > STALE_TPS_MS;
+  const streamed = record.ttft.at;
+  return sampled !== null && streamed !== null && streamed - sampled > STALE_TPS_MS;
+}
+
+/** Whether every bucket weight in `buckets` is an exact integer (true while un-decayed after a stale reset). */
+function isIntegerBuckets(buckets: readonly (readonly [number, number])[]): boolean {
+  for (const [, w] of buckets) if (!Number.isInteger(w)) return false;
+  return true;
+}
+
+/**
+ * Whether `record`'s TTFT histogram is in post-reset warmup (`count >= STALE_RESET_MIN_WEIGHT`, positive total weight
+ * below `STALE_RESET_MIN_WEIGHT`, and exact integer bucket weights — true after a `> STALE_TTFT_MS` stale reset drops
+ * old buckets and 1–3 fresh samples arrive while below-floor decay holds `weight <= TTFT_FLOOR_MIN_WEIGHT`, false for
+ * synthetic `floor = 0` decay).
+ */
+function ttftWarmingUp(record: LongRecord): boolean {
+  if (record.ttftCount < STALE_RESET_MIN_WEIGHT) return false;
+  const w = bucketWeight(record.ttft.buckets);
+  return w > 0 && w < STALE_RESET_MIN_WEIGHT - MIN_FRESH_WEIGHT_EPS && isIntegerBuckets(record.ttft.buckets);
+}
+
+/** Whether `record`'s TPS totals are in post-reset warmup (symmetric with `ttftWarmingUp`). */
+function tpsWarmingUp(record: LongRecord): boolean {
+  const n = record.tps.n;
+  return record.tpsCount >= STALE_RESET_MIN_WEIGHT && n > 0 && n < STALE_RESET_MIN_WEIGHT - MIN_FRESH_WEIGHT_EPS && Number.isInteger(n);
+}
+
+/**
+ * Last TTFT merge time to tag on the summary when non-TTFT availability updates (`avail.at`, e.g. model checks,
+ * buffered calls, failures) have outrun `ttft.at` by more than `STALE_TTFT_MS`. Absent otherwise.
+ */
+function staleTtftAtOf(record: LongRecord): number | undefined {
+  const sampled = record.ttft.at;
+  const answered = record.avail.at;
+  return sampled !== null && answered !== null && answered - sampled > STALE_TTFT_MS ? sampled : undefined;
+}
+
+/**
+ * Last throughput merge time to tag on the summary when non-TTFT availability updates (`avail.at`) have outrun `tps.at`
+ * by more than `STALE_TPS_MS` (without streamed TTFT already marking `tpsStaleByStream`). Absent otherwise.
+ */
+function staleTpsAtOf(record: LongRecord): number | undefined {
+  const sampled = record.tps.at;
+  const answered = record.avail.at;
+  return sampled !== null && answered !== null && answered - sampled > STALE_TPS_MS ? sampled : undefined;
 }
 
 /**
  * The record as the root pushes it (the transport shape). Each TTFT quantile p (0.5, 0.9, 0.99) from the decayed
  * buckets: `target = p × total`, the first bucket in ascending order whose running sum is at least the target answers
  * its value (`bucketValue`); no buckets: none. `at` is the latest of the groups' last merges, the estimate's among them.
- * A stale throughput group (`tpsStale`) reads 0 tokens over 0 ms, which every reader takes as no measured speed; its
- * sample count stays. These ten members, and the buffered estimate the record holds once it has one
- * (`estimateSummary`): the figures' others stay in this process.
+ * A throughput group stale against streamed answers (`tpsStaleByStream`) reads 0 tokens over 0 ms while its cumulative
+ * count stays. When non-TTFT availability updates outrun `ttft.at` or `tps.at` past 24 h, the values stay in the
+ * summary with `ttftAt` / `tpsAt` tagged; when a stale-reset group has accumulated 1–3 fresh samples, `ttftWarming` /
+ * `tpsWarming` is tagged. `expireStaleMetrics` expires tagged metrics only when an active fresh peer exists on the same
+ * model and protocol so all-stale and single-route models never collapse to hardcoded `fixed` defaults.
  */
+/** Builds optional per-prompt-size TTFT summary entries from `record.ttftBySize`, omitted when absent. */
+function ttftBySizeSummaryOf(record: LongRecord): TtftBySizeSummary | undefined {
+  const bySize = record.ttftBySize;
+  if (bySize === undefined) return undefined;
+  const out: Partial<Record<TtftSizeBucket, TtftBucketSummary>> = {};
+  let any = false;
+  for (const key of TTFT_SIZE_BUCKETS) {
+    const b = bySize[key];
+    if (b === undefined) continue;
+    const staleAt = b.at !== null && record.avail.at !== null && record.avail.at - b.at > STALE_TTFT_MS ? b.at : undefined;
+    const w = bucketWeight(b.buckets);
+    const warming =
+      staleAt === undefined && b.count >= STALE_RESET_MIN_WEIGHT && w > 0 && w < STALE_RESET_MIN_WEIGHT - MIN_FRESH_WEIGHT_EPS && isIntegerBuckets(b.buckets)
+        ? (true as const)
+        : undefined;
+    out[key] = {
+      p50: bucketQuantile(b.buckets, 0.5),
+      p90: bucketQuantile(b.buckets, 0.9),
+      p99: bucketQuantile(b.buckets, 0.99),
+      count: b.count,
+      ...(staleAt === undefined ? {} : { at: staleAt }),
+      ...(warming === undefined ? {} : { warming }),
+    };
+    any = true;
+  }
+  return any ? out : undefined;
+}
+
 export function summaryOf(record: LongRecord): RecordSummary {
   const figures = streamedText.decayedFigures(record);
   const est = estimateSummary(record);
-  const stale = tpsStale(record);
+  const hideTps = tpsStaleByStream(record);
+  const ttftAt = staleTtftAtOf(record);
+  const tpsAt = hideTps ? undefined : staleTpsAtOf(record);
+  const ttftWarming = ttftAt === undefined && ttftWarmingUp(record) ? true : undefined;
+  const tpsWarming = !hideTps && tpsAt === undefined && tpsWarmingUp(record) ? true : undefined;
+  const ttftBySize = ttftBySizeSummaryOf(record);
   return {
     s: figures.s,
     f: figures.f,
-    tokens: stale ? 0 : figures.tokens,
-    decodeMs: stale ? 0 : figures.decodeMs,
+    tokens: hideTps ? 0 : figures.tokens,
+    decodeMs: hideTps ? 0 : figures.decodeMs,
     ttftP50: figures.ttftP50,
     ttftP90: figures.ttftP90,
     ttftP99: figures.ttftP99,
@@ -207,18 +388,29 @@ export function summaryOf(record: LongRecord): RecordSummary {
     tpsCount: figures.tpsCount,
     at: updatedAtOf(record),
     ...(est === undefined ? {} : { est }),
+    ...(ttftAt === undefined ? {} : { ttftAt }),
+    ...(tpsAt === undefined ? {} : { tpsAt }),
+    ...(ttftWarming === undefined ? {} : { ttftWarming }),
+    ...(tpsWarming === undefined ? {} : { tpsWarming }),
+    ...(ttftBySize === undefined ? {} : { ttftBySize }),
   };
 }
 
 /**
- * The record as the formula reads it (`ScoringSummary`): `summaryOf`'s counts, quantiles, time and estimate from the
- * same figures, and in place of the decode totals the measured decode speed those figures hold (@gray/perf-metrics
- * `streamedText`), none while the throughput group is stale (`tpsStale`). A new object; nothing of `record` is shared but
+ * The record as the formula reads it (`ScoringSummary`): `summaryOf`'s counts, quantiles, time, staleness/warmup tags
+ * and estimate from the same figures, and in place of the decode totals the measured decode speed those figures hold
+ * (@gray/perf-metrics `streamedText`), none while `tpsStaleByStream`. A new object; nothing of `record` is shared but
  * the estimate's numbers.
  */
 export function scoringSummaryOf(record: LongRecord): ScoringSummary {
   const figures = streamedText.decayedFigures(record);
   const est = estimateSummary(record);
+  const hideTps = tpsStaleByStream(record);
+  const ttftAt = staleTtftAtOf(record);
+  const tpsAt = hideTps ? undefined : staleTpsAtOf(record);
+  const ttftWarming = ttftAt === undefined && ttftWarmingUp(record) ? true : undefined;
+  const tpsWarming = !hideTps && tpsAt === undefined && tpsWarmingUp(record) ? true : undefined;
+  const ttftBySize = ttftBySizeSummaryOf(record);
   return {
     s: figures.s,
     f: figures.f,
@@ -229,7 +421,12 @@ export function scoringSummaryOf(record: LongRecord): ScoringSummary {
     tpsCount: figures.tpsCount,
     at: updatedAtOf(record),
     ...(est === undefined ? {} : { est }),
-    measuredTps: tpsStale(record) ? null : figures.decodeTokensPerSecond,
+    ...(ttftAt === undefined ? {} : { ttftAt }),
+    ...(tpsAt === undefined ? {} : { tpsAt }),
+    ...(ttftWarming === undefined ? {} : { ttftWarming }),
+    ...(tpsWarming === undefined ? {} : { tpsWarming }),
+    ...(ttftBySize === undefined ? {} : { ttftBySize }),
+    measuredTps: hideTps ? null : figures.decodeTokensPerSecond,
   };
 }
 
@@ -238,7 +435,8 @@ export function scoringSummaryOf(record: LongRecord): ScoringSummary {
  * decayed over the time since its last merge by the factor a merge at `nowMs` would apply (@gray/perf-metrics
  * `decayFactor`, the same half-life and floor), so a failed route that gets no traffic drifts back to the prior by itself.
  * Nothing decayed is stored: the root, the feed and the ranker keep the record as merged, and a caller applies this once,
- * to what the ranker holds (gateway routes.ts `utilityRoutesOf`). A time before the last merge decays nothing.
+ * to what the ranker holds (gateway routes.ts `utilityRoutesOf`), followed by `expireStaleMetrics` across the model's
+ * population. A time before the last merge decays nothing.
  *
  * The time is the summary's `at`, the latest of its groups' merges. Every latency sample comes with a success, so that is
  * the availability group's own merge; were another group's later, the counts would fade slower, never faster.
@@ -246,6 +444,251 @@ export function scoringSummaryOf(record: LongRecord): ScoringSummary {
 export function idleDecayed(summary: ScoringSummary, nowMs: number, params: Pick<RecordParams, "halfLifeAvailMs" | "floorAvail">): ScoringSummary {
   const g = decayFactor(summary.s + summary.f, summary.at, nowMs, params.halfLifeAvailMs, params.floorAvail);
   return g === 1 ? summary : { ...summary, s: summary.s * g, f: summary.f * g };
+}
+
+/** Effective last TTFT sample time of `summary` (`ttftAt` when availability outran TTFT, else `at`). */
+function ttftObservedAt(summary: ScoringSummary): number | null {
+  return summary.ttftAt !== undefined ? summary.ttftAt : summary.at;
+}
+
+/** Effective last throughput sample time of `summary` (`tpsAt` when availability outran TPS, else `at`). */
+function tpsObservedAt(summary: ScoringSummary): number | null {
+  return summary.tpsAt !== undefined ? summary.tpsAt : summary.at;
+}
+
+/** Whether `summary`'s TTFT is more than `STALE_TTFT_MS` old at `nowMs`. */
+function summaryTtftStaleAt(summary: ScoringSummary, nowMs: number): boolean {
+  const at = ttftObservedAt(summary);
+  return at !== null && Math.max(0, nowMs - at) > STALE_TTFT_MS;
+}
+
+/** Whether `summary`'s throughput is more than `STALE_TPS_MS` old at `nowMs`. */
+function summaryTpsStaleAt(summary: ScoringSummary, nowMs: number): boolean {
+  const at = tpsObservedAt(summary);
+  return at !== null && Math.max(0, nowMs - at) > STALE_TPS_MS;
+}
+
+/** Whether `summary`'s buffered estimate is more than `STALE_TTFT_MS` old at `nowMs`. */
+function summaryEstStaleAt(summary: ScoringSummary, nowMs: number): boolean {
+  return summary.at !== null && Math.max(0, nowMs - summary.at) > STALE_TTFT_MS;
+}
+
+interface PeerStart {
+  readonly p50: number | null;
+  readonly p90: number | null;
+  readonly p99: number | null;
+  readonly tps: number | null;
+}
+
+interface FreshVotes {
+  readonly p50: Map<string, number>;
+  readonly p90: Map<string, number>;
+  readonly p99: Map<string, number>;
+  readonly tps: Map<string, number>;
+}
+
+/** An operator's best fresh vote (lowest for latency, highest for throughput), matching `utility.ts` `vote`. */
+function recordVote(votes: Map<string, number>, operator: string, value: number, lowest: boolean): void {
+  const best = votes.get(operator);
+  if (best === undefined || (lowest && value < best) || (!lowest && value > best)) votes.set(operator, value);
+}
+
+/** Quantile `q` of `votes` sorted best-first, matching `utility.ts` `quantile`. */
+function recordQuantile(votes: Map<string, number>, q: number, lowest: boolean): number | null {
+  const values = [...votes.values()];
+  if (values.length === 0) return null;
+  values.sort((a, b) => (lowest ? a - b : b - a));
+  return values[Math.min(Math.floor(q * values.length), values.length - 1)]!;
+}
+
+/**
+ * Expires stale (> 24 h) or post-reset warming TTFT percentiles, measured decode speed and buffered estimates on
+ * `routes` and `population` at `nowMs`, strictly gated per metric and per protocol on:
+ * 1. At least one closed-circuit peer route in `population` holding fresh, non-warming qualifying own data
+ *    (`startValues` voter) for that metric, AND
+ * 2. The route's stale/warming value being worse than the fresh peers' effective `start` baseline (slower latency:
+ *    `ttft > start / discount`; lower speed: `tps < start * discount`).
+ *
+ * Stale slow telemetry causes permanent lockout (the route is never drawn and can never refresh), so expiring it back
+ * to the active peers' neutral `start` lets it re-enter the draw window. Stale fast telemetry can never lock a route
+ * out — it gets drawn, and if the route actually slowed down, the `g = 0` stale reset on the first fresh sample
+ * replaces the old histogram immediately — whereas expiring a fast idle route down to a busy slow peer's `start`
+ * would falsely reject customer `max_ttft_ms` / `min_tps` constraints and drop its share to 0. All-stale and
+ * single-route models have no fresh peers and keep their historical measurements rather than collapsing to `fixed`.
+ */
+export function expireStaleMetrics(
+  routes: readonly UtilityRoute[],
+  population: readonly UtilityRoute[],
+  nowMs: number,
+  rules: Pick<StartRules, "threshold" | "thresholdP99" | "quantile" | "discount">,
+  bucketMinSamples: number = DEFAULT_ADAPTIVE_ROUTING.ttftBucketMinSamples,
+): { readonly routes: readonly UtilityRoute[]; readonly population: readonly UtilityRoute[] } {
+  const votesByProtocol = new Map<string, FreshVotes>();
+  // Per-(protocol, sizeBucket) fresh peer votes so each prompt-size TTFT bucket is compared strictly against
+  // peers' same bucket (never against overall TTFT, which mixes fast small-prompt latencies with large prompts).
+  const bucketVotesByProtocol = new Map<string, Map<TtftSizeBucket, Pick<FreshVotes, "p50" | "p90" | "p99">>>();
+  const bucketP99Min = Math.max(bucketMinSamples, rules.thresholdP99);
+  for (const route of population) {
+    if (route.open || route.summary === null) continue;
+    const s = route.summary;
+    const ttftFresh = s.ttftWarming !== true && !summaryTtftStaleAt(s, nowMs);
+    const tpsFresh = s.tpsWarming !== true && !summaryTpsStaleAt(s, nowMs);
+    const hasTtft = ttftFresh && s.ttftCount >= rules.threshold && s.ttftP50 !== null && s.ttftP90 !== null;
+    const hasTtftP99 = ttftFresh && s.ttftCount >= rules.thresholdP99 && s.ttftP99 !== null;
+    const hasTps = tpsFresh && s.tpsCount >= rules.threshold && s.measuredTps !== null;
+    if (hasTtft || hasTtftP99 || hasTps) {
+      let entry = votesByProtocol.get(route.protocol);
+      if (entry === undefined) {
+        entry = { p50: new Map(), p90: new Map(), p99: new Map(), tps: new Map() };
+        votesByProtocol.set(route.protocol, entry);
+      }
+      if (hasTtft) {
+        recordVote(entry.p50, route.operator, s.ttftP50, true);
+        recordVote(entry.p90, route.operator, s.ttftP90, true);
+      }
+      if (hasTtftP99) recordVote(entry.p99, route.operator, s.ttftP99, true);
+      if (hasTps) recordVote(entry.tps, route.operator, s.measuredTps, false);
+    }
+    if (s.ttftBySize !== undefined) {
+      for (const sizeKey of TTFT_SIZE_BUCKETS) {
+        const b = s.ttftBySize[sizeKey];
+        if (b === undefined) continue;
+        const bAt = b.at !== undefined ? b.at : s.at;
+        const bFresh = b.warming !== true && !(bAt !== null && Math.max(0, nowMs - bAt) > STALE_TTFT_MS);
+        const hasBHead = bFresh && b.count >= bucketMinSamples && b.p50 !== null && b.p90 !== null;
+        const hasBP99 = bFresh && b.count >= bucketP99Min && b.p99 !== null;
+        if (!hasBHead && !hasBP99) continue;
+        let protoMap = bucketVotesByProtocol.get(route.protocol);
+        if (protoMap === undefined) {
+          protoMap = new Map();
+          bucketVotesByProtocol.set(route.protocol, protoMap);
+        }
+        let bv = protoMap.get(sizeKey);
+        if (bv === undefined) {
+          bv = { p50: new Map(), p90: new Map(), p99: new Map() };
+          protoMap.set(sizeKey, bv);
+        }
+        if (hasBHead) {
+          recordVote(bv.p50, route.operator, b.p50, true);
+          recordVote(bv.p90, route.operator, b.p90, true);
+        }
+        if (hasBP99) recordVote(bv.p99, route.operator, b.p99, true);
+      }
+    }
+  }
+  if (votesByProtocol.size === 0 && bucketVotesByProtocol.size === 0) return { routes, population };
+
+  const startByProtocol = new Map<string, PeerStart>();
+  for (const [protocol, v] of votesByProtocol) {
+    const rawP50 = recordQuantile(v.p50, rules.quantile, true);
+    const rawP90 = recordQuantile(v.p90, rules.quantile, true);
+    const rawP99 = recordQuantile(v.p99, rules.quantile, true);
+    const rawTps = recordQuantile(v.tps, rules.quantile, false);
+    const hasHead = rawP50 !== null && rawP90 !== null;
+    startByProtocol.set(protocol, {
+      p50: hasHead ? rawP50 / rules.discount : null,
+      p90: hasHead ? rawP90 / rules.discount : null,
+      p99: rawP99 !== null ? rawP99 / rules.discount : null,
+      tps: rawTps !== null ? rawTps * rules.discount : null,
+    });
+  }
+
+  const bucketStartByProtocol = new Map<string, Map<TtftSizeBucket, PeerStart>>();
+  for (const [protocol, protoMap] of bucketVotesByProtocol) {
+    const out = new Map<TtftSizeBucket, PeerStart>();
+    for (const [sizeKey, bv] of protoMap) {
+      const rawP50 = recordQuantile(bv.p50, rules.quantile, true);
+      const rawP90 = recordQuantile(bv.p90, rules.quantile, true);
+      const rawP99 = recordQuantile(bv.p99, rules.quantile, true);
+      const hasHead = rawP50 !== null && rawP90 !== null;
+      out.set(sizeKey, {
+        p50: hasHead ? rawP50 / rules.discount : null,
+        p90: hasHead ? rawP90 / rules.discount : null,
+        p99: rawP99 !== null ? rawP99 / rules.discount : null,
+        tps: null,
+      });
+    }
+    bucketStartByProtocol.set(protocol, out);
+  }
+
+  const headWorse = (p50: number | null, p90: number | null, peers: PeerStart): boolean =>
+    peers.p50 !== null && peers.p90 !== null && ((p50 !== null && p50 > peers.p50) || (p90 !== null && p90 > peers.p90));
+  const tailWorse = (p99: number | null, peers: PeerStart): boolean => peers.p99 !== null && p99 !== null && p99 > peers.p99;
+  const tpsWorse = (tps: number | null, peers: PeerStart): boolean => peers.tps !== null && tps !== null && tps < peers.tps;
+
+  const expireRoute = (route: UtilityRoute): UtilityRoute => {
+    const s = route.summary;
+    if (s === null) return route;
+    const peers = startByProtocol.get(route.protocol);
+    const bucketPeersMap = bucketStartByProtocol.get(route.protocol);
+    if (peers === undefined && bucketPeersMap === undefined) return route;
+    const staleTtft = s.ttftWarming === true || summaryTtftStaleAt(s, nowMs);
+    const staleTps = s.tpsWarming === true || summaryTpsStaleAt(s, nowMs);
+    const staleEst = s.est !== undefined && summaryEstStaleAt(s, nowMs);
+    const dropTtftHead = peers !== undefined && staleTtft && headWorse(s.ttftP50, s.ttftP90, peers);
+    const dropTtftP99 = peers !== undefined && staleTtft && tailWorse(s.ttftP99, peers);
+    const dropTps = peers !== undefined && staleTps && tpsWorse(s.measuredTps, peers);
+    const dropEstTtftHead = peers !== undefined && staleEst && headWorse(s.est!.ttftP50Ms, s.est!.ttftP90Ms, peers);
+    const dropEstTtftP99 = peers !== undefined && staleEst && tailWorse(s.est!.ttftP99Ms, peers);
+    const dropEstTps = peers !== undefined && staleEst && tpsWorse(s.est!.tps, peers);
+
+    let nextBySize = s.ttftBySize;
+    let bySizeChanged = false;
+    if (s.ttftBySize !== undefined && bucketPeersMap !== undefined) {
+      const updated: Partial<Record<TtftSizeBucket, TtftBucketSummary>> = {};
+      for (const sizeKey of TTFT_SIZE_BUCKETS) {
+        const b = s.ttftBySize[sizeKey];
+        if (b === undefined) continue;
+        const bucketPeers = bucketPeersMap.get(sizeKey);
+        const bAt = b.at !== undefined ? b.at : s.at;
+        const bStale = b.warming === true || (bAt !== null && Math.max(0, nowMs - bAt) > STALE_TTFT_MS);
+        const dropBHead = bucketPeers !== undefined && bStale && headWorse(b.p50, b.p90, bucketPeers);
+        const dropBP99 = bucketPeers !== undefined && bStale && tailWorse(b.p99, bucketPeers);
+        if (dropBHead || dropBP99) {
+          bySizeChanged = true;
+          updated[sizeKey] = {
+            ...b,
+            ...(dropBHead ? { p50: null, p90: null } : {}),
+            ...(dropBP99 ? { p99: null } : {}),
+          };
+        } else {
+          updated[sizeKey] = b;
+        }
+      }
+      if (bySizeChanged) nextBySize = updated;
+    }
+
+    if (!dropTtftHead && !dropTtftP99 && !dropTps && !dropEstTtftHead && !dropEstTtftP99 && !dropEstTps && !bySizeChanged) return route;
+
+    let nextEst = s.est;
+    if (dropEstTtftHead || dropEstTtftP99 || dropEstTps) {
+      const e = s.est!;
+      const ttftP50Ms = dropEstTtftHead ? null : e.ttftP50Ms;
+      const ttftP90Ms = dropEstTtftHead ? null : e.ttftP90Ms;
+      const ttftP99Ms = dropEstTtftP99 ? null : e.ttftP99Ms;
+      const tps = dropEstTps ? null : e.tps;
+      if (ttftP50Ms === null && ttftP90Ms === null && ttftP99Ms === null && tps === null) {
+        nextEst = undefined;
+      } else {
+        // When clearing a published head while keeping another figure, drop ttftState so the estimate remains valid stateless.
+        const keepState = !dropEstTtftHead && e.ttftState !== undefined;
+        nextEst = { n: e.n, rev: e.rev, ...(keepState ? { ttftState: e.ttftState } : {}), ttftP50Ms, ttftP90Ms, ttftP99Ms, tps };
+      }
+    }
+
+    const base = nextEst === undefined && s.est !== undefined ? (({ est: _est, ...rest }) => rest)(s) : s;
+    const summary: ScoringSummary = {
+      ...base,
+      ...(dropTtftHead ? { ttftP50: null, ttftP90: null } : {}),
+      ...(dropTtftP99 ? { ttftP99: null } : {}),
+      ...(dropTps ? { measuredTps: null } : {}),
+      ...(nextEst !== undefined && nextEst !== s.est ? { est: nextEst } : {}),
+      ...(bySizeChanged ? { ttftBySize: nextBySize } : {}),
+    };
+    return { ...route, summary };
+  };
+
+  return { routes: routes.map(expireRoute), population: population.map(expireRoute) };
 }
 
 /**
@@ -299,6 +742,7 @@ export function recordFromJson(value: unknown): LongRecord | null {
     buckets.push([bucket, weight]);
   }
   const est = value.est === undefined ? null : estimationFromJson(value.est);
+  const ttftBySize = value.ttftBySize === undefined ? null : ttftBySizeFromJson(value.ttftBySize);
   return {
     v: 1,
     params: value.params,
@@ -308,7 +752,68 @@ export function recordFromJson(value: unknown): LongRecord | null {
     ttftCount: value.ttftCount,
     tpsCount: value.tpsCount,
     ...(est === null ? {} : { est }),
+    ...(ttftBySize === null ? {} : { ttftBySize }),
   };
+}
+
+function ttftBySizeFromJson(value: unknown): TtftBySizeRecord | null {
+  if (!isObject(value)) return null;
+  const out: Partial<Record<TtftSizeBucket, TtftBucketRecord>> = {};
+  let any = false;
+  for (const key of TTFT_SIZE_BUCKETS) {
+    const raw = value[key];
+    if (raw === undefined) continue;
+    if (!isObject(raw) || !Array.isArray(raw.buckets) || !isTime(raw.at) || !isCount(raw.count)) return null;
+    const buckets: (readonly [number, number])[] = [];
+    for (const entry of raw.buckets as unknown[]) {
+      if (!Array.isArray(entry) || entry.length !== 2) return null;
+      const [bucket, weight] = entry as unknown[];
+      if (typeof bucket !== "number" || !Number.isInteger(bucket) || bucket < ZERO_BUCKET || bucket > INT32_MAX) return null;
+      if (typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0) return null;
+      const last = buckets[buckets.length - 1];
+      if (last !== undefined && bucket <= last[0]) return null;
+      buckets.push([bucket, weight]);
+    }
+    out[key] = { buckets, at: raw.at, count: raw.count };
+    any = true;
+  }
+  return any ? out : null;
+}
+
+/** Validates and copies a summary's `ttftBySize` member by member; returns `{}` when absent or invalid. */
+export function ttftBySizeSummaryValid(value: unknown): value is TtftBySizeSummary {
+  if (!isObject(value)) return false;
+  const ms = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v) && v >= 0);
+  for (const key of Object.keys(value)) {
+    if (!(TTFT_SIZE_BUCKETS as readonly string[]).includes(key)) return false;
+    const raw = value[key];
+    if (!isObject(raw)) return false;
+    if (!ms(raw.p50) || !ms(raw.p90) || !ms(raw.p99) || !isCount(raw.count)) return false;
+    if (raw.at !== undefined && !isCount(raw.at)) return false;
+    if (raw.warming !== undefined && raw.warming !== true) return false;
+  }
+  return true;
+}
+
+/** Copies a valid `ttftBySize` summary cleanly, returning `{}` when absent or invalid. */
+export function ttftBySizeSummaryCopy(value: unknown): { readonly ttftBySize?: TtftBySizeSummary } {
+  if (!ttftBySizeSummaryValid(value)) return {};
+  const out: Partial<Record<TtftSizeBucket, TtftBucketSummary>> = {};
+  let any = false;
+  for (const key of TTFT_SIZE_BUCKETS) {
+    const b = value[key];
+    if (b === undefined) continue;
+    out[key] = Object.freeze({
+      p50: b.p50,
+      p90: b.p90,
+      p99: b.p99,
+      count: b.count,
+      ...(b.at === undefined ? {} : { at: b.at }),
+      ...(b.warming === true ? { warming: true as const } : {}),
+    });
+    any = true;
+  }
+  return any ? { ttftBySize: Object.freeze(out) } : {};
 }
 
 /** A published figure: null, or a finite number above 0. */

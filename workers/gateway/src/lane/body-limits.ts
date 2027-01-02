@@ -1,4 +1,6 @@
 import { ApiError, CLIENT_RETRY_AFTER_MAX_SECONDS } from "@gray/errors";
+import { BodyScanTrapError, type BodyScanTrapStage, type FusedBodyScan } from "@gray/json";
+import { WasmBodyScanner, hasBodyScanner } from "@gray/json/body-scan";
 import { requestLimit } from "@gray/limits";
 import type { Protocol } from "@gray/protocol";
 import type { BodyLimits } from "../body.ts";
@@ -549,9 +551,16 @@ export interface LaneJsonReservation {
   readonly reserve: (needed: number, transient?: number) => boolean;
   /**
    * Passed to `readBody` as `limits.weigh`: holds what the body read so far counts as once parsed, and refuses it with 413
-   * when it is above one body's bound, 429 when the pool or the workspace's part of it has no room.
+   * when it is above one body's bound, 429 when the pool or the workspace's part of it has no room, or 500 fail-closed
+   * when the fused WASM body scanner traps or is unavailable on the lane.
    */
   readonly weigh: (chunk: Uint8Array) => ApiError | null;
+  /**
+   * Present when the fused single-pass WASM body scanner is active for this reservation: finalizes the streaming scan
+   * over the held `bytes` and returns `FusedBodyScan` (`valueCount`, `mayHoldHandles`, `scanKeys` facts, top-level
+   * layout). Throws `BodyScanTrapError` fail-closed if WASM was missing, trapped, or violated its ABI contract.
+   */
+  readonly finishScan?: (bytes: Uint8Array) => FusedBodyScan;
   /** Shrinks or updates reservation to the exact retained byte count once `readBody` finishes. */
   readonly settle: (finalBytes: number) => boolean;
   /** Immediately releases any reserved JSON body bytes for this request. */
@@ -567,10 +576,36 @@ export function laneJsonBodyReservation(
   bounds: LaneJsonPoolBounds,
   owner?: string,
   onReject?: (reason: JsonBodyRefusal) => void,
+  options?: {
+    readonly requireWasm?: boolean;
+    readonly heldMax?: number;
+    readonly layoutMaxBytes?: number;
+    readonly onTrap?: (stage: BodyScanTrapStage) => void;
+  },
 ): LaneJsonReservation {
   let reserved = 0;
   const ownerLimit = owner === undefined ? undefined : bounds.ownerMaxBytes;
-  const count = new JsonValueCount();
+  const useWasm = options?.requireWasm === true || (bounds.parsed !== undefined && hasBodyScanner());
+  let wasmScanner: WasmBodyScanner | null = null;
+  let wasmFailed: BodyScanTrapError | null = null;
+  let trapNotified = false;
+  const notifyTrap = (stage: BodyScanTrapStage): void => {
+    if (trapNotified) return;
+    trapNotified = true;
+    options?.onTrap?.(stage);
+  };
+  if (useWasm) {
+    try {
+      wasmScanner = new WasmBodyScanner({
+        ...(options?.heldMax === undefined ? {} : { heldMax: options.heldMax }),
+        ...(options?.layoutMaxBytes === undefined ? {} : { layoutMaxBytes: options.layoutMaxBytes }),
+      });
+    } catch (error) {
+      wasmFailed = error instanceof BodyScanTrapError ? error : new BodyScanTrapError("json-body-scan init failed", "init");
+      notifyTrap(wasmFailed.stage);
+    }
+  }
+  const jsCount = useWasm ? null : new JsonValueCount();
   const hold = (bytes: number, transient = 0): boolean => {
     const refusal = onReject === undefined ? null : share.jsonBodyRefusal(bytes, bounds.pooledBytes, owner, ownerLimit, { transient, reserve: bounds.reserve });
     if (share.holdJsonBody(bytes, bounds.pooledBytes, owner, ownerLimit, { transient, reserve: bounds.reserve })) return true;
@@ -579,8 +614,45 @@ export function laneJsonBodyReservation(
   };
   return {
     weigh(chunk: Uint8Array): ApiError | null {
-      return bounds.parsed === undefined ? null : holdJsonParsed(share, count.push(chunk) * JSON_VALUE_PARSED_BYTES, owner, bounds.parsed, onReject);
+      if (useWasm) {
+        if (wasmFailed !== null || wasmScanner === null) return new ApiError(500, "internal_error");
+        let count: number;
+        try {
+          count = wasmScanner.push(chunk);
+        } catch (error) {
+          wasmFailed = error instanceof BodyScanTrapError ? error : new BodyScanTrapError("json-body-scan push failed", "push");
+          wasmScanner.release();
+          wasmScanner = null;
+          notifyTrap(wasmFailed.stage);
+          return new ApiError(500, "internal_error");
+        }
+        return bounds.parsed === undefined ? null : holdJsonParsed(share, count * JSON_VALUE_PARSED_BYTES, owner, bounds.parsed, onReject);
+      }
+      return bounds.parsed === undefined ? null : holdJsonParsed(share, jsCount!.push(chunk) * JSON_VALUE_PARSED_BYTES, owner, bounds.parsed, onReject);
     },
+    ...(useWasm
+      ? {
+          finishScan(bytes: Uint8Array): FusedBodyScan {
+            if (wasmFailed !== null) throw wasmFailed;
+            const scanner = wasmScanner;
+            if (scanner === null) {
+              const err = new BodyScanTrapError("json-body-scan scanner is unavailable", "finish");
+              notifyTrap(err.stage);
+              throw err;
+            }
+            wasmScanner = null;
+            try {
+              return scanner.finish(bytes);
+            } catch (error) {
+              wasmFailed = error instanceof BodyScanTrapError ? error : new BodyScanTrapError("json-body-scan finish failed", "finish");
+              notifyTrap(wasmFailed.stage);
+              throw wasmFailed;
+            } finally {
+              scanner.release();
+            }
+          },
+        }
+      : {}),
     reserve(needed: number, transient = 0): boolean {
       const target = Math.max(reserved, needed);
       if (!hold(target, transient)) return false;
@@ -594,6 +666,10 @@ export function laneJsonBodyReservation(
     },
     release(): void {
       reserved = 0;
+      if (wasmScanner !== null) {
+        wasmScanner.release();
+        wasmScanner = null;
+      }
       share.releaseJsonBody();
     },
   };
@@ -641,6 +717,9 @@ export function intakeBodyBudget(
     readonly workerLargeBodyMaxConcurrent?: number;
     readonly onLargeBodyRejected?: (reason: LargeBodyRefusal) => void;
     readonly onJsonBodyRejected?: (reason: JsonBodyRefusal) => void;
+    /** Maximum cumulative body bytes for which top-level layout spans are retained (`0` disables layout collection). */
+    readonly layoutMaxBytes?: number;
+    readonly onBodyScanTrapped?: (stage: BodyScanTrapStage) => void;
     readonly wait?: LargeBodyWait;
     /** LANE_JSON_AS_ARRIVED_BYTES; tests of the shares with a small pool set it to 0. */
     readonly unsharedBytes?: number;
@@ -654,7 +733,11 @@ export function intakeBodyBudget(
     lane === null
       ? (input.workerLargeBodyMaxConcurrent ?? CF_LARGE_BODY_MAX_CONCURRENT)
       : (lane.timing.largeBodyMaxConcurrent ?? (stack ? STACK_LARGE_BODY_MAX_CONCURRENT : LANE_LARGE_BODY_MAX_CONCURRENT));
-  const json = laneJsonBodyReservation(share, bounds, input.owner, input.onJsonBodyRejected);
+  const json = laneJsonBodyReservation(share, bounds, input.owner, input.onJsonBodyRejected, {
+    requireWasm: lane !== null,
+    ...(input.layoutMaxBytes === undefined ? {} : { layoutMaxBytes: input.layoutMaxBytes }),
+    ...(input.onBodyScanTrapped === undefined ? {} : { onTrap: input.onBodyScanTrapped }),
+  });
   const gate = largeBodyGate(share, maxLarge, input.onLargeBodyRejected, input.owner);
   const { wait } = input;
   const largeBytes = largeShareOf(bounds.pooledBytes, unshared);
