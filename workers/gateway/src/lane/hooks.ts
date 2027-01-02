@@ -1,7 +1,8 @@
+import { emitStructuredLog } from "@gray/config/wide-log";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { continuationReferences } from "@gray/continuation";
 import { get, isObject, parsePlain, readSerdeBytes, toJsonString, type Json, type JsonObject } from "@gray/json";
-import { ApiError } from "@gray/errors";
+import { ApiError, CLOUDFLARE_EDGE_BLOCK_CODE_PATTERN } from "@gray/errors";
 import {
   confidentialRouting,
   ROUTING_DISPATCH_PERMIT_REASONS,
@@ -14,7 +15,6 @@ import {
   applyDeclaredChanges,
   checkOfficialUpstream,
   isRelayPolicyReasonCode,
-  sha256Hex,
   textSha256Hex,
   type AppendedText,
   type AppliedRecord,
@@ -29,15 +29,19 @@ import {
   requestModifiedEvent,
   type ReceiptBuilder,
 } from "@gray/attest";
-import { passedClientHeaders } from "@gray/lane-wire";
+import { BRIDGE_METHODS, LANE_RESPONSE_MODEL, LANE_RESPONSE_MODEL_UNLISTED, passedClientHeaders } from "@gray/lane-wire";
 import { openAiFamily, PROTOCOLS, withDefaultAccept, type BodyLayout, type Protocol } from "@gray/protocol";
-import { readTopLevelRewriteView } from "../parse.ts";
+import { REWRITE_CONTROL_KEYS, readTopLevelRewriteView } from "../parse.ts";
+import { deriveLaneWorkspaceRef } from "./affinity.ts";
+import { bodySha256Hex } from "./body-sha256.ts";
+import { FIDES_CACHE_SALT_MEMBER, fidesForward, type FidesScopeInput } from "./fides-forward.ts";
 import { isAllowedRefusalParam } from "../refusal-log.ts";
 import { CLIENT_NOT_ACCEPTED, ROUTE_INELIGIBLE } from "../routes.ts";
 import type { RequestRecord } from "../sinks.ts";
-import type { RouteRecord } from "../snapshot.ts";
+import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
 import type { LaneAttestedUpstreams, LaneContinuationExpanded, LaneEgress, LanePolicyOutcome, LaneReceiptDraft, LaneReceiptUpstream, LaneTiming, RewritePlan } from "./types.ts";
 import { planOps, rewritePolicyOf } from "./plan.ts";
+import { HEAVY_STEPS } from "./heavy-turns.ts";
 import { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS } from "./lane-codes.ts";
 
 export { LANE_CONNECTOR_CODES, LANE_SAFE_SKIP_REASONS };
@@ -72,11 +76,14 @@ export const EGRESS_OWN_HEADER = "x-gray-peer-sent";
  */
 export const ATTESTED_LEAF_HEADER = "x-gray-attested-leaf";
 
+export { CACHE_SCOPE_ECHO_MISMATCH, CACHE_SCOPE_HEADER, CACHE_SCOPE_SHA256_HEADER } from "./cache-scope.ts";
+
 /**
- * Returns `response` with egress and C8s internal attestation headers removed (any header whose
- * lowercased name with `_` normalized to `-` equals `x-gray-attested-leaf`, starts with
- * `x-gray-attested-`, or starts with `x-c8s-`). Preserves `x-gray-peer-sent` (`EGRESS_OWN_HEADER`)
- * so `egressOwnAnswer` classification remains intact on non-2xx responses.
+ * Returns `response` with egress, C8s attestation, and cache-scope internal headers removed (any
+ * header whose lowercased name with `_` normalized to `-` equals `x-gray-attested-leaf`, starts
+ * with `x-gray-attested-`, equals `x-gray-cache-scope`, starts with `x-gray-cache-scope-`, or
+ * starts with `x-c8s-`). Preserves `x-gray-peer-sent` (`EGRESS_OWN_HEADER`) so `egressOwnAnswer`
+ * classification remains intact on non-2xx responses.
  */
 export function stripAttestedResponseHeaders(response: Response): Response {
   const toDelete: string[] = [];
@@ -85,6 +92,8 @@ export function stripAttestedResponseHeaders(response: Response): Response {
     if (
       normalized === ATTESTED_LEAF_HEADER ||
       normalized.startsWith("x-gray-attested-") ||
+      normalized === "x-gray-cache-scope" ||
+      normalized.startsWith("x-gray-cache-scope-") ||
       normalized.startsWith("x-c8s-")
     ) {
       toDelete.push(name);
@@ -132,6 +141,10 @@ const EGRESS_BEFORE_VENDOR = [
   "attested_connect_failed",
   "attested_tls_failed",
   "attested_pin_mismatch",
+  // A fides gateway that refused the provider key, limited it, or opened no tunnel: no byte reached a machine.
+  "fides_key_refused",
+  "fides_key_limited",
+  "fides_tunnel_refused",
 ] as const;
 
 /**
@@ -487,8 +500,19 @@ export type Forwarded =
       readonly events: readonly Readonly<Record<string, unknown>>[];
       readonly applied: readonly AppliedRecord[];
       readonly continuationExpanded?: LaneContinuationExpanded;
+      /** A `fides-cvm/v1` attempt's egress path, from `fidesForward`: the only path such an attempt is sent to. */
+      readonly fidesPath?: string;
     }
   | { readonly ok: false; readonly error: ApiError };
+
+/** A `fides-cvm/v1` attempt's target: its pin id (the egress route id) and what its cache scope is derived from. */
+export interface FidesTarget {
+  readonly routeId: string;
+  readonly scope: FidesScopeInput;
+}
+
+/** The view's keys for a fides attempt: the control members and the salt, which `fidesForward` must see to replace. */
+const FIDES_VIEW_KEYS: ReadonlySet<string> = new Set([...REWRITE_CONTROL_KEYS, FIDES_CACHE_SALT_MEMBER]);
 
 export function forwardedBody(
   received: Uint8Array,
@@ -496,6 +520,7 @@ export function forwardedBody(
   plan: RewritePlan,
   appends: readonly AppendedText[],
   layout?: BodyLayout | null,
+  fides?: FidesTarget,
 ): Forwarded {
   if (protocol !== "anthropic_messages" && protocol !== "open_ai_chat" && protocol !== "open_ai_responses") {
     return { ok: false, error: new ApiError(400, "invalid_protocol_request").withMessage("This endpoint serves the Anthropic Messages, Chat Completions, and Responses APIs.") };
@@ -506,16 +531,26 @@ export function forwardedBody(
   // so Tier B bodies up to 32 MiB never materialize a multi-tens-of-MiB V8 object tree.
   const view = readTopLevelRewriteView(received, {
     ...(layout === undefined ? {} : { layout }),
+    ...(fides === undefined ? {} : { keys: FIDES_VIEW_KEYS }),
     checkInputString: plan.codex && protocol === "open_ai_responses",
   });
   if (!view.ok) {
     return { ok: false, error: view.reason === "duplicate_key" ? laneDuplicateKey() : new ApiError(400, "invalid_json") };
   }
-  const ops = planOps(plan, protocol, view.value);
-  if (!ops.ok) {
-    return { ok: false, error: ops.reason === "duplicate_key" ? laneDuplicateKey() : new ApiError(400, "invalid_stream_options") };
+  const planned = planOps(plan, protocol, view.value);
+  if (!planned.ok) {
+    return { ok: false, error: planned.reason === "duplicate_key" ? laneDuplicateKey() : new ApiError(400, "invalid_stream_options") };
   }
-  const applied = applyDeclaredChanges(received, protocol as LaneProtocol, { grayOps: ops.ops, appends, policy: rewritePolicyOf(ops.ops) });
+  let ops = planned.ops;
+  let fidesPath: string | undefined;
+  if (fides !== undefined) {
+    // The salt op goes in last, on the body that is sent, before it is hashed; the path is the one it names.
+    const forward = fidesForward({ protocol, routeId: fides.routeId, body: view.value, ops, scope: fides.scope });
+    if (!forward.ok) return { ok: false, error: fidesRefused(forward.reason) };
+    ops = forward.ops;
+    fidesPath = forward.path;
+  }
+  const applied = applyDeclaredChanges(received, protocol as LaneProtocol, { grayOps: ops, appends, policy: rewritePolicyOf(ops) });
   if (!applied.ok) {
     if (applied.code === "duplicate_key") return { ok: false, error: laneDuplicateKey() };
     if (applied.code === "position_protocol" || applied.code === "invalid_text" || applied.code === "append_shape") {
@@ -524,7 +559,21 @@ export function forwardedBody(
     }
     return { ok: false, error: new ApiError(400, "invalid_json").withMessage("The request body could not be prepared for forwarding. Check that the body is valid JSON.") };
   }
-  return { ok: true, bytes: applied.forwarded, events: applied.events.map((event) => event as unknown as Readonly<Record<string, unknown>>), applied: applied.applied };
+  return {
+    ok: true,
+    bytes: applied.forwarded,
+    events: applied.events.map((event) => event as unknown as Readonly<Record<string, unknown>>),
+    applied: applied.applied,
+    ...(fidesPath === undefined ? {} : { fidesPath }),
+  };
+}
+
+/** `fidesForward`'s refusal as the attempt's answer: another API is the client's; the rest are Gray's, and fixed. */
+export function fidesRefused(reason: string): ApiError {
+  if (reason === "not_chat") {
+    return new ApiError(400, "wrong_api_for_model").withMessage("Attested upstream routes require the model's native API and cannot be reached through protocol translation.");
+  }
+  return new ApiError(503, "attested_upstream_unavailable").withMessage("The attested upstream could not be prepared for this request. Try again.");
 }
 
 /** The `request.modified` events of an op list, as the receipt builder takes them (one per op, in order). */
@@ -584,6 +633,8 @@ export function addReceiptEvents(builder: ReceiptBuilder, input: { readonly rece
         modelId: input.draft.upstreamModel,
         required: input.draft.upstream.required,
         sessionId: input.draft.upstream.sessionId,
+        ...(input.draft.upstream.cacheScopeSha256 === undefined ? {} : { cacheScopeSha256: input.draft.upstream.cacheScopeSha256 }),
+        ...(input.draft.upstream.sentAtSec === undefined ? {} : { sentAt: BigInt(input.draft.upstream.sentAtSec) }),
       });
     } else {
       builder.addUpstreamVerificationFailed(upstreamFailure(input.draft));
@@ -726,7 +777,7 @@ export function laneUsage(usage: Readonly<Record<string, number>> | null): { rea
 }
 
 /** How `laneSafeRecord` handles each field of `RequestRecord`. */
-export type LaneRecordFieldPolicy = "keep" | "null" | "empty_array" | "confidential_routing" | "lane_error_code" | "lane_retry";
+export type LaneRecordFieldPolicy = "keep" | "null" | "empty_array" | "confidential_routing" | "lane_error_code" | "lane_retry" | "known_model";
 
 /**
  * Compile-time exhaustive policy for every field of `RequestRecord` (`sinks.ts`): adding a new
@@ -794,6 +845,9 @@ export const LANE_RECORD_POLICY = Object.freeze({
   toolCalls: "keep",
   toolNames: "empty_array",
   reasoningTokens: "keep",
+  responseReasoning: "keep",
+  // Written by the relay's software, which could put a customer's words there: only a name Gray knows leaves.
+  responseModel: "known_model",
   isolateInFlight: "keep",
   heldBytes: "keep",
   trustMode: "keep",
@@ -863,14 +917,28 @@ function redactLaneRetry(value: unknown): unknown {
   };
 }
 
+/** The model names of a snapshot: the ids customers ask for and the names its routes send upstream. */
+export type KnownModels = Pick<GatewaySnapshot, "models" | "routes">;
+
+/** A name and the date many vendors add to it: `-20261120`, `-2026-11-20`. */
+const DATED_MODEL = /^(.+)-20[0-9]{2}(-?)(?:0[1-9]|1[0-2])\2(?:0[1-9]|[12][0-9]|3[01])$/;
+
+/** `name` when `snapshot` knows it, with or without a date, else `unlisted`: no text of the answer's own leaves the lane. */
+export function laneKnownModel(name: unknown, snapshot: KnownModels | null): string {
+  if (typeof name !== "string" || snapshot === null || !LANE_RESPONSE_MODEL.test(name)) return LANE_RESPONSE_MODEL_UNLISTED;
+  const known = (id: string): boolean => Object.hasOwn(snapshot.models, id) || snapshot.routes.some((route) => route.upstreamModel === id || route.model === id);
+  const base = DATED_MODEL.exec(name)?.[1];
+  return known(name) || (base !== undefined && known(base)) ? name : LANE_RESPONSE_MODEL_UNLISTED;
+}
+
 /**
  * `value` sanitized by `LANE_RECORD_POLICY`: `"null"` fields become `null`, `"empty_array"` fields
  * become `[]` when array-valued (`null` otherwise), `"confidential_routing"` becomes the confidential
  * entry's projection, `"lane_error_code"` and `"lane_retry"` redact `client_not_accepted` to generic
- * `route_ineligible` (M13), `"keep"` fields are preserved, and any key not listed in `LANE_RECORD_POLICY`
- * is dropped fail-closed.
+ * `route_ineligible` (M13), `"known_model"` is a name `snapshot` knows or `unlisted`, `"keep"` fields are preserved, and any
+ * key not listed in `LANE_RECORD_POLICY` is dropped fail-closed.
  */
-export function laneSafeRecord<T extends object>(value: T): T {
+export function laneSafeRecord<T extends object>(value: T, snapshot: KnownModels | null = null): T {
   const out: Record<string, unknown> = {};
   for (const [name, fieldValue] of Object.entries(value as Record<string, unknown>)) {
     if (!Object.hasOwn(LANE_RECORD_POLICY, name)) continue;
@@ -880,6 +948,7 @@ export function laneSafeRecord<T extends object>(value: T): T {
     else if (policy === "confidential_routing") out[name] = fieldValue === null || fieldValue === undefined ? fieldValue : confidentialRouting(fieldValue as RequestRoutingRecord);
     else if (policy === "lane_error_code") out[name] = redactLaneClientCode(fieldValue);
     else if (policy === "lane_retry") out[name] = redactLaneRetry(fieldValue);
+    else if (policy === "known_model") out[name] = fieldValue === null || fieldValue === undefined ? fieldValue : laneKnownModel(fieldValue, snapshot);
     else out[name] = fieldValue;
   }
   return out as T;
@@ -896,6 +965,15 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "stage",
   "endpoint",
   "endpoint_id",
+  "upstream_id",
+  "limit",
+  "used",
+  "max",
+  "percent",
+  "mrtd",
+  "rtmr1",
+  "rtmr2",
+  "source",
   "relay",
   "code",
   "error",
@@ -914,8 +992,30 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "acquire_ms",
   "pick_ms",
   "threshold_ms",
+  // A large body's wait for its place at the entry (large-body-line.ts): how long, and how it ended.
+  "waited_ms",
+  "wait_end",
+  // A step that kept the isolate busy, or waited long for its turn (inference/heavy-step.ts): which, and how long it took.
+  "heavy_step",
+  "busy_ms",
+  // A slow call to the bridge (bridge-budgets.ts `warnSlowBridgeCall`): which, and where its time went.
+  "bridge_op",
+  "took_ms",
+  "own_ms",
+  "bridge_ms",
+  "bridge_work_ms",
   "charged_microusd",
   "clamped_microusd",
+  // An answer above its narrowed hold whose raise did not come (`settle_raise_failed`): what was not collected.
+  "uncollected_microusd",
+  // How a prompt's input was bounded: percentages and a size class (`billed_prefix_shadow`), and the two counts of an
+  // input that passed its bound (`billed_prefix_overrun`).
+  "prefix_found",
+  "prefix_hold_percent",
+  "billed_of_bound_percent",
+  "body_tokens_log2",
+  "prefix_tokens",
+  "billed_input_tokens",
   "input_microusd",
   "output_microusd",
   "cache_write_unsplit",
@@ -937,6 +1037,19 @@ export const LANE_LOG_ALLOWED = Object.freeze([
   "refusal_param",
   "missing_capabilities",
   "combination",
+  // A c8s attested upstream's refused log (`attested_upstream_refresh_failed`): the verifier's own words about the
+  // upstream's log (sequence numbers, hashes, cluster ids; never a request's), only on that event, checked below, and
+  // how often the same refusal came and how long the registry now waits.
+  "verifier_detail",
+  "times",
+  "pause_ms",
+  // A fides session's kept piece found gone (`fides_evidence_piece_lapsed`): how many days old the session is, so a
+  // piece lapsing in its last day reads apart from lost storage.
+  "age_days",
+  // A direct upstream blocked at Cloudflare's edge (`upstream_edge_blocked`): strict numeric/fixed Cloudflare block
+  // tag (`10xx`, `"challenge"`, `"html"`) and SHA-256 anonymized workspace ref (never raw workspace id or body text).
+  "cf_code",
+  "workspace_ref",
 ] as const);
 
 /**
@@ -963,10 +1076,20 @@ export const LANE_LOG_DROPPED = Object.freeze([
 ] as const);
 
 const LANE_LOG_ALLOWED_SET: ReadonlySet<string> = new Set(LANE_LOG_ALLOWED);
+/** `verifier_detail`: printable ASCII, at most 200 characters, the log writer's own bound (attested-upstream.ts `ATTESTED_REFRESH_DETAIL_MAX`). */
+const LANE_LOG_VERIFIER_DETAIL_PATTERN = /^[\x20-\x7e]{1,200}$/;
 /** The containers @gray/media sniffs a reference clip as (`sniffVideo`, `sniffAudio`). */
 const LANE_LOG_CONTAINERS: ReadonlySet<string> = new Set(["mp4", "mov", "webm", "mp3", "wav", "m4a", "ogg", "flac"]);
 /** A reference clip's request field: a field name, and an array index for an array field (`reference_videos[1]`). */
 const LANE_LOG_CLIP_PATTERN = /^[A-Za-z0-9_.-]{1,40}(\[[0-9]{1,3}\])?$/;
+/** The limits of an attested upstream's log and journal (`attested_upstream_limit_near`). */
+const LANE_LOG_LIMITS: ReadonlySet<string> = new Set(["log_pages", "log_entries", "measured_policies"]);
+/** One TDX register of a published machine image: 48 bytes in hex. */
+const LANE_LOG_MEASUREMENT_PATTERN = /^[0-9a-f]{96}$/;
+/** Anonymized workspace reference (`workspaceRefOf`): `wsr_` + 16 lower-hex SHA-256 prefix (never a raw workspace id or >=32-hex secret). */
+const LANE_LOG_WORKSPACE_REF_PATTERN = /^wsr_[0-9a-f]{16}$/;
+const LANE_LOG_OPAQUE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const LANE_LOG_KEY_SOURCES: ReadonlySet<string> = new Set(["app", "boot"]);
 const LANE_LOG_PROTOCOLS: ReadonlySet<string> = new Set(PROTOCOLS);
 /** Exact closed set of capability labels emitted by `resolution.ts` and `@gray/media` in 400 `unsupported_capability`. */
 export const LANE_LOG_MISSING_CAPABILITIES = Object.freeze([
@@ -982,6 +1105,8 @@ export const LANE_LOG_MISSING_CAPABILITIES = Object.freeze([
 ] as const);
 const LANE_LOG_MISSING_CAPABILITIES_SET: ReadonlySet<string> = new Set(LANE_LOG_MISSING_CAPABILITIES);
 const LANE_LOG_MISSING_CAPABILITIES_MAX = 10;
+/** The fields that hold a whole number of zero or more, and nothing else. */
+const LANE_LOG_COUNTS: ReadonlySet<string> = new Set(["used", "max", "percent", "waited_ms", "busy_ms", "took_ms", "own_ms", "bridge_ms", "bridge_work_ms"]);
 const LANE_LOG_DROPPED_SET: ReadonlySet<string> = new Set(LANE_LOG_DROPPED);
 const LANE_LOG_DISPATCH_STEPS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_SKIP_STEPS);
 const LANE_LOG_DISPATCH_PERMIT_REASONS: ReadonlySet<string> = new Set(ROUTING_DISPATCH_PERMIT_REASONS);
@@ -1008,12 +1133,30 @@ export function laneSafeLog<T extends object>(event: T): T {
     }
     if (name === "step") {
       if (typeof value !== "string" || !LANE_LOG_DISPATCH_STEPS.has(value)) continue;
+    } else if (name === "upstream_id") {
+      if (typeof value !== "string" || !LANE_LOG_OPAQUE_ID_PATTERN.test(value)) continue;
+    } else if (name === "limit") {
+      if (typeof value !== "string" || !LANE_LOG_LIMITS.has(value)) continue;
+    } else if (name === "wait_end") {
+      if (value !== "placed" && value !== "timed_out" && value !== "client_left") continue;
+    } else if (name === "heavy_step") {
+      if (typeof value !== "string" || !HEAVY_STEPS.has(value)) continue;
+    } else if (name === "bridge_op") {
+      if (typeof value !== "string" || !Object.hasOwn(BRIDGE_METHODS, value)) continue;
+    } else if (LANE_LOG_COUNTS.has(name)) {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) continue;
+    } else if (name === "mrtd" || name === "rtmr1" || name === "rtmr2") {
+      if (typeof value !== "string" || !LANE_LOG_MEASUREMENT_PATTERN.test(value)) continue;
+    } else if (name === "source") {
+      if (typeof value !== "string" || !LANE_LOG_KEY_SOURCES.has(value)) continue;
     } else if (name === "permit_reason") {
       if (typeof value !== "string" || !LANE_LOG_DISPATCH_PERMIT_REASONS.has(value)) continue;
     } else if (name === "borrowing") {
       if (typeof value !== "boolean") continue;
     } else if (name === "endpoint_shard") {
       if (typeof value !== "string" || !ROUTING_DISPATCH_SHARD_PATTERN.test(value)) continue;
+    } else if (name === "verifier_detail") {
+      if (typeof value !== "string" || !LANE_LOG_VERIFIER_DETAIL_PATTERN.test(value) || (event as { event?: unknown }).event !== "attested_upstream_refresh_failed") continue;
     } else if (name === "media_kind") {
       if (value !== "video" && value !== "audio") continue;
     } else if (name === "container") {
@@ -1034,10 +1177,88 @@ export function laneSafeLog<T extends object>(event: T): T {
       if (typeof value !== "boolean") continue;
     } else if (name === "retry_after_s") {
       if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) continue;
+    } else if (name === "cf_code") {
+      if (typeof value !== "string" || !CLOUDFLARE_EDGE_BLOCK_CODE_PATTERN.test(value)) continue;
+    } else if (name === "workspace_ref") {
+      if (typeof value !== "string" || !LANE_LOG_WORKSPACE_REF_PATTERN.test(value)) continue;
     }
     out[name] = name === "code" || name === "reason" || name === "error" ? redactLaneClientCode(value) : value;
   }
   return out as T;
+}
+
+const laneLogUtf8 = new TextEncoder();
+
+/**
+ * Anonymized workspace reference for private non-lane operational logs (`wsr_` + 16 lower-hex prefix of
+ * `sha256("workspace:<id>")`). Used only when `lane === null` (non-lane Cloudflare gateway logs are private);
+ * confidential-lane entries use {@link deriveLaneWorkspaceRef} (keyed with `K_boot` and rotated daily by UTC date).
+ */
+export function workspaceRefOf(workspaceId: string): string {
+  return `wsr_${bytesToLowerHex(sha256(laneLogUtf8.encode(`workspace:${workspaceId}`))).slice(0, 16)}`;
+}
+
+/** UTC calendar date (`YYYY-MM-DD`) used to rotate confidential-lane `workspace_ref` values daily. */
+export function utcDateOf(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+/** Inputs to {@link upstreamEdgeBlockedLog} and {@link emitUpstreamEdgeBlockedLog}. */
+export interface UpstreamEdgeBlockedLogInput {
+  readonly requestId: string;
+  readonly endpointId: string;
+  readonly cfCode: string;
+  readonly workspaceId: string | null;
+  readonly attempt: number;
+  /**
+   * Present when running on a confidential lane entry (`run.lane !== null`): derives `workspace_ref` via
+   * keyed `deriveLaneWorkspaceRef(affinityKey, workspaceId, utcDateOf(nowMs))` ONLY when `affinityKeySource === "app"`
+   * (shared app KMS key across entries) so public entry container logs (`public_logs: true`) never carry an
+   * offline-computable customer identifier and two entries never emit inconsistent per-boot random refs. If
+   * `affinityKey` is unavailable, invalid, or on its per-boot random fallback (`"boot"`), `workspace_ref` is
+   * omitted fail-closed rather than falling back to unkeyed SHA-256. Omitted or null on non-lane gateway runs
+   * (private logs), which use unkeyed {@link workspaceRefOf}.
+   */
+  readonly lane?: {
+    readonly affinityKey?: Uint8Array | null;
+    readonly affinityKeySource?: "app" | "boot";
+    readonly nowMs: number;
+  } | null;
+}
+
+/**
+ * Builds the `laneSafeLog`-filtered structured warn payload emitted when an upstream attempt hits a Cloudflare
+ * edge/WAF/BIC 403 block (`outcome.edgeBlocked`). Emits only `endpoint_id`, strict fixed/numeric `cf_code`,
+ * anonymized `workspace_ref` (keyed + daily-rotated on confidential entry when app-keyed; omitted on random-key
+ * fallback or unavailable key), `status`, `attempt`, and `request_id` — zero response body text and zero raw workspace id.
+ */
+export function upstreamEdgeBlockedLog(input: UpstreamEdgeBlockedLogInput): Record<string, unknown> {
+  let workspaceRef: string | undefined;
+  if (input.workspaceId !== null) {
+    if (input.lane !== undefined && input.lane !== null) {
+      const key = input.lane.affinityKey;
+      if (input.lane.affinityKeySource === "app" && key instanceof Uint8Array && key.length === 32) {
+        workspaceRef = deriveLaneWorkspaceRef(key, input.workspaceId, utcDateOf(input.lane.nowMs));
+      }
+    } else {
+      workspaceRef = workspaceRefOf(input.workspaceId);
+    }
+  }
+  return laneSafeLog({
+    level: "warn",
+    event: "upstream_edge_blocked",
+    request_id: input.requestId,
+    endpoint_id: input.endpointId,
+    cf_code: input.cfCode,
+    ...(workspaceRef === undefined ? {} : { workspace_ref: workspaceRef }),
+    status: 403,
+    attempt: input.attempt,
+  });
+}
+
+/** Emits one `laneSafeLog`-filtered `upstream_edge_blocked` warning line via the shared structured logger. */
+export function emitUpstreamEdgeBlockedLog(input: UpstreamEdgeBlockedLogInput): void {
+  emitStructuredLog(laneSafeLog(upstreamEdgeBlockedLog(input)), { stream: "warn" });
 }
 
 /**
@@ -1211,7 +1432,7 @@ function createResponseHash(): ResponseHash {
 
 /** `sha256:` plus lowercase hex of `bytes` (the receipt's `body_hash` field). */
 export function bodyHashOf(bytes: Uint8Array): string {
-  return `sha256:${sha256Hex(bytes)}`;
+  return `sha256:${bodySha256Hex(bytes)}`;
 }
 
 /**

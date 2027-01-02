@@ -2,14 +2,15 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { ReceiptBuilder } from "@gray/attest";
 import { ApiError } from "@gray/errors";
-import { type JsonObject, isObject, readSerdeBytes } from "@gray/json";
+import { BodyScanTrapError, type FusedBodyScan, type JsonObject, isObject, readSerdeBytes } from "@gray/json";
 import { GRAY_LANE_REWRITES_V2, apiChangeSegments, apiRewriteRuleFor, applyApiChanges, formBodyBoundary, formBoundaryOf, isRewriteApi, type GrayApiOp, type RewriteApi } from "@gray/lane";
 import { passedClientHeaders } from "@gray/lane-wire";
 import { type FormPart, formBoundary, isVideoReferenceMediaFormField, partText } from "@gray/media";
 import { OPENAI_LINKING_FIELDS, withDefaultAccept, type Protocol } from "@gray/protocol";
 import { ENTRY_MEDIA_PROTOCOLS } from "@gray/snapshot";
 import { type BodyLimits, parseInboundCodings, readBody } from "../body.ts";
-import { ENTRY_FORM_OWNER_SHARE, bodyIdleMs, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, slowBodyLimits, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
+import { ENTRY_FORM_OWNER_SHARE, type JsonBodyRefusal, bodyIdleMs, entryFormOwnerMaxBytes, laneJsonBodyReservation, laneJsonPoolBounds, slowBodyLimits, VM_BODY_LIMIT_SOURCE, gatewayMemoryCapacityError } from "./body-limits.ts";
+import { logBodyScanTrapped } from "./bridge-budgets.ts";
 import { readForm } from "../form.ts";
 import type { AnswerShare } from "../retained.ts";
 import { EGRESS_HEADER, addReceiptEvents, laneDuplicateKey } from "./hooks.ts";
@@ -77,8 +78,12 @@ export interface EntryBodyLimits {
   readonly owner?: string;
   /** Explicit per-workspace form memory cap; defaults to `entryFormOwnerMaxBytes(pooledBytes, formBytes)`. */
   readonly ownerMaxBytes?: number;
-  /** Optional override for the isolate's concurrent JSON request-body pool cap; defaults to `LANE_JSON_HELD_MAX_BYTES` (128 MiB). */
+  /** Optional override for the isolate's concurrent JSON request-body pool cap; defaults to `LANE_JSON_HELD_MAX_BYTES`. */
   readonly jsonPooledBytes?: number;
+  /** The same for their parsed size; defaults to `LANE_JSON_PARSED_HELD_MAX_BYTES`. */
+  readonly jsonParsedPooledBytes?: number;
+  /** Hears a JSON body refused for memory, with the limit that refused it (`warnJsonBodyRejected`). */
+  readonly onJsonBodyRejected?: (reason: JsonBodyRefusal) => void;
   /** Optional timers for deterministic upload timeout testing. */
   readonly timers?: BodyLimits["timers"];
 }
@@ -113,8 +118,12 @@ export const ENTRY_FORM_CHUNK_BYTES = 64 * 1024;
 export async function readEntryBody(request: Request, protocol: Protocol, form: boolean, limits: EntryBodyLimits, share: AnswerShare, held: (bytes: number) => void): Promise<EntryBody | ApiError> {
   const idleMs = Math.min(limits.idleMs ?? bodyIdleMs(limits.waitMs), limits.waitMs);
   if (!form) {
-    const jsonBounds = laneJsonPoolBounds(false, limits.jsonPooledBytes);
-    const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner);
+    const jsonBounds = laneJsonPoolBounds(false, limits.jsonPooledBytes, limits.jsonParsedPooledBytes);
+    const jsonReserve = laneJsonBodyReservation(share, jsonBounds, limits.owner, limits.onJsonBodyRejected, {
+      requireWasm: true,
+      layoutMaxBytes: 0,
+      onTrap: (stage) => logBodyScanTrapped(stage),
+    });
     // The cap is the lane's (`jsonBytes`), so a 413 names it as the text APIs' lane does (inference.ts `receive`).
     const read = await readBody(
       request,
@@ -127,6 +136,7 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
         idleMs,
         limitSource: VM_BODY_LIMIT_SOURCE,
         reserve: jsonReserve.reserve,
+        weigh: jsonReserve.weigh,
         slow: slowBodyLimits(share, "json", jsonBounds.pooledBytes, limits.owner),
         ...(limits.timers === undefined ? {} : { timers: limits.timers }),
       },
@@ -157,12 +167,24 @@ export async function readEntryBody(request: Request, protocol: Protocol, form: 
       return gatewayMemoryCapacityError();
     }
     held(bytes.length);
+    let preScan: FusedBodyScan | undefined;
+    if (jsonReserve.finishScan !== undefined) {
+      try {
+        preScan = jsonReserve.finishScan(bytes);
+      } catch (error) {
+        jsonReserve.release();
+        held(0);
+        if (error instanceof BodyScanTrapError) return new ApiError(500, "internal_error");
+        throw error;
+      }
+    }
     let document: ReturnType<typeof readSerdeBytes>;
     try {
-      document = readSerdeBytes(bytes);
-    } catch {
+      document = readSerdeBytes(bytes, preScan);
+    } catch (error) {
       jsonReserve.release();
       held(0);
+      if (error instanceof BodyScanTrapError) return new ApiError(500, "internal_error");
       return new ApiError(400, "invalid_json");
     }
     if (!isObject(document.value)) {
@@ -395,8 +417,8 @@ function piecesStream(pieces: readonly Uint8Array[], chunkBytes: number): Readab
 type DigestStreamOf = new (algorithm: string) => WritableStream<Uint8Array> & { readonly digest: Promise<ArrayBuffer> };
 
 /**
- * `sha256:` of `pieces` in order, read where they lie, by the runtime's own SHA-256 and not the JavaScript one the
- * small bodies use (hooks.ts `bodyHashOf`): the entry's process runs its JavaScript on one thread, and a form's two
+ * `sha256:` of `pieces` in order, read where they lie, by the runtime's own SHA-256 and not one in
+ * JavaScript (as body-sha256.ts for a body in one piece): the entry's process runs its JavaScript on one thread, and a form's two
  * hashes are the most that thread does for it. Measured on the build box (2026-11-21 UTC, Node 24, one 24 MiB form):
  * 83 ms a hash in JavaScript, 14 ms natively; with ten such forms arriving together the JavaScript
  * hashes held the thread about two seconds and two of the ten failed their billing admission, whose attempt has
@@ -534,4 +556,12 @@ export function applyGeminiCountModelRewrite(
   op: { readonly op: "set_member" | "insert_member"; readonly path: "/generateContentRequest/model"; readonly value: string },
 ) {
   return applyApiChanges(received, "gemini", { kind: "json" }, { ops: [op] });
+}
+
+/**
+ * Whether a repeat of a client's Idempotency-Key gets what its first request made: a video create answers with the job the
+ * key made (apis/video.ts `replayEntryVideo`). Every other API that takes the key, generation included, replays no answer.
+ */
+export function keyReturnsResult(protocol: Protocol): boolean {
+  return protocol === "open_ai_videos";
 }

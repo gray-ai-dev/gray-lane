@@ -14,6 +14,7 @@ import {
   STACK_LOGIN_CODES,
   STACK_LOGIN_LATER_KEYS,
   STACK_VENDOR_ERRORS,
+  STACK_AUTH_REFUSALS,
   STACK_RENEWAL_RESULTS,
   STACK_CONFIRM_RESULTS,
   STACK_LOGIN_STATES,
@@ -240,6 +241,7 @@ const egressLoginSchema = z
     lost_answers: uintSchema.max(4_294_967_295n).optional(),
     renewals: z.array(z.object({ result: z.enum(STACK_RENEWAL_RESULTS), status: uintSchema.min(100n).max(599n).nullable(), hour_ms: uintSchema }).strict()).min(1).max(2).optional(),
     confirm_test: z.object({ result: z.enum(STACK_CONFIRM_RESULTS), status: uintSchema.min(100n).max(599n).nullable(), hour_ms: uintSchema }).strict().optional(),
+    auth_refusal: z.enum(STACK_AUTH_REFUSALS).optional(),
   })
   .strict();
 
@@ -264,6 +266,7 @@ const egressHealthSchema = z
         exclude_beta_observed: uintSchema.optional(),
         exclude_beta_refused: uintSchema.optional(),
         login_placeholder_observed: uintSchema.optional(),
+        ticket_redials: uintSchema.optional(),
       })
       .strict(),
     accounts: z.array(
@@ -510,7 +513,7 @@ function reportHasObserveCounters(report: StackReport): boolean {
 /** `counters` without the observe counters (absent: not counted), for a bridge older than them. */
 function withoutObserveCounters(counters: StackReport["counters"]): StackReport["counters"] {
   if (counters === null) return null;
-  const { high_risk_beta_observed: _h, exclude_beta_observed: _e, login_placeholder_observed: _l, ...rest } = counters;
+  const { high_risk_beta_observed: _h, exclude_beta_observed: _e, login_placeholder_observed: _l, ticket_redials: _t, ...rest } = counters;
   return rest;
 }
 
@@ -573,7 +576,7 @@ function reportHasNewLoginTelemetry(report: StackReport): boolean {
 }
 
 function downgradeLogin(login: StackReportLogin): StackReportLogin {
-  const { has_refresh_token: _r, vendor_error: _v, lost_answers: _l, renewals: _n, confirm_test: _c, ...rest } = login;
+  const { has_refresh_token: _r, vendor_error: _v, lost_answers: _l, renewals: _n, confirm_test: _c, auth_refusal: _a, ...rest } = login;
   if (rest.last !== null && rest.last.code !== null && !LEGACY_STACK_LOGIN_CODES.has(rest.last.code)) {
     return { ...rest, last: { ...rest.last, code: "egress_error" } };
   }

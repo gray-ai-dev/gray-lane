@@ -3,7 +3,7 @@ import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { get, isObject, parseSerde, parseStrict, toJsonString, type Json } from "@gray/json";
 import type { PeerReleaseList, QuoteVerifier } from "@gray/lane-verify";
-import { verifyPeerAttestation } from "@gray/lane-verify/peer";
+import { readReleaseListText, verifyPeerAttestation } from "@gray/lane-verify/peer";
 import {
   EGRESS_PEER_UNSENT_CODES,
   peerFailedReceiptCode,
@@ -21,6 +21,7 @@ import {
   PEER_HEADER,
   PEER_OVERLOADED_CODE,
   PEER_READS_HEADER,
+  STACK_CAPABILITY_ACCEPTED_CLIENTS,
   PEER_REQUEST_ID_HEADER,
   readPeerEnvelope,
   signPeerDebugEnvelope,
@@ -34,11 +35,13 @@ import {
   type PeerFrame,
   type PeerHeadDto,
   type PeerProtocol,
+  type PeerRefusalCode,
 } from "@gray/lane-wire";
 import { SseDecoder, SseFrames } from "@gray/protocol";
 import type { StackTrace } from "@gray/request-index";
 import type { StreamTimers } from "../client.ts";
 import type { GatewaySnapshot, RouteRecord } from "../snapshot.ts";
+import { bodySha256Hex } from "./body-sha256.ts";
 import { LARGE_BODY_RETRY_AFTER_SECONDS, PEER_CAPACITY_CODES, PEER_DEFAULT_MAX_BODY_BYTES, PEER_SESSION_FULL_CODE, parsePeerMaxBodyBytes } from "./body-limits.ts";
 import { peerUsageOf } from "./backend.ts";
 import { LIST_REREAD_MS, onlyListMiss, verifyWithReread } from "./peer.ts";
@@ -255,6 +258,8 @@ export interface PeerSummary {
   readonly down: number;
   /** The refused and down peers by their closed code, for lane-watch's `lane_peer_refused`. */
   readonly codes: Readonly<Record<string, number>>;
+  /** The earliest `not_after` (Unix seconds) of the keysets its pinned peers attested, for lane-watch's `lane_keys_expiring`; null without one. */
+  readonly keyset_not_after: number | null;
 }
 
 /**
@@ -292,13 +297,14 @@ const SESSION_CODES = new Set(["peer_session_missing", "peer_session_refused"]);
 /**
  * The reads an entry names on a hop: every word of PEER_END_READS this entry parses, except `fill_output`, which is the
  * request's own (`PeerCallInput.fillOutput`, lane/fill-output-gate.ts) and never named on the follow-up, and those of
- * PEER_END_READS_ADVERTISED, which this entry names to no VM yet.
+ * PEER_END_READS_ADVERTISED, named only to a peer whose hello advertised what they belong to (`Peer.acceptsClients`).
  */
 const EVERY_VM_READS = PEER_END_READS.filter((word) => !(PEER_END_READS_ADVERTISED as readonly string[]).includes(word));
 const READS_WITHOUT_FILL = EVERY_VM_READS.filter((word) => word !== "fill_output").join(",");
 const READS_WITH_FILL = EVERY_VM_READS.join(",");
-function requestReads(fillOutput: boolean): string {
-  return fillOutput ? READS_WITH_FILL : READS_WITHOUT_FILL;
+function requestReads(fillOutput: boolean, acceptsClients = false): string {
+  const reads = fillOutput ? READS_WITH_FILL : READS_WITHOUT_FILL;
+  return acceptsClients ? `${reads},${PEER_END_READS_ADVERTISED.join(",")}` : reads;
 }
 
 /** The registry of one entry boot (section 4.3). */
@@ -342,6 +348,33 @@ export class PeerRegistry implements LanePeerRegistry {
     peer.workAbort = null;
     if (controller !== null && !controller.signal.aborted) {
       controller.abort(reason);
+    }
+  }
+
+  /**
+   * Whether the signed stack list names the release `composeHash`, a current one or one it keeps as superseded (31 days,
+   * longer than a stored receipt). A release the held list does not name may have been published since it was read, so the
+   * list is read again once (`reread`). Null when no list can be had now.
+   */
+  async namesStackRelease(composeHash: string): Promise<boolean | null> {
+    const { verifier, clock } = this.#deps;
+    const names = async (list: PeerReleaseList): Promise<boolean | null> => {
+      const read = await readReleaseListText(list.text, {
+        now: BigInt(Math.floor(clock() / 1000)),
+        publicKey: list.publicKey,
+        requireSignature: true,
+        ...(list.freshness === undefined ? {} : { freshness: list.freshness }),
+      });
+      return read.ok ? read.list.composeHashes.includes(composeHash) || (read.list.superseded ?? []).some((entry) => entry.compose_hash === composeHash) : null;
+    };
+    try {
+      const held = await verifier.list();
+      const named = await names(held);
+      if (named !== false) return named;
+      const fresh = (await verifier.reread?.(held)) ?? null;
+      return fresh === null ? false : await names(fresh);
+    } catch {
+      return null;
     }
   }
 
@@ -483,13 +516,16 @@ export class PeerRegistry implements LanePeerRegistry {
     let pinned = 0;
     let refused = 0;
     let down = 0;
+    let keysetNotAfter = Infinity;
     for (const peer of this.#peers.values()) {
-      if (peer.usable(now)) pinned += 1;
-      else if (peer.status === "refused") refused += 1;
+      if (peer.usable(now)) {
+        pinned += 1;
+        keysetNotAfter = Math.min(keysetNotAfter, peer.pin?.keysetNotAfter ?? Infinity);
+      } else if (peer.status === "refused") refused += 1;
       else if (peer.status === "down") down += 1;
       if ((peer.status === "refused" || peer.status === "down") && peer.code !== null) codes[peer.code] = (codes[peer.code] ?? 0) + 1;
     }
-    return { peers: this.#peers.size, pinned, unverified: this.#peers.size - pinned - refused - down, refused, down, codes };
+    return { peers: this.#peers.size, pinned, unverified: this.#peers.size - pinned - refused - down, refused, down, codes, keyset_not_after: keysetNotAfter === Infinity ? null : keysetNotAfter };
   }
 
   /**
@@ -893,6 +929,7 @@ export class PeerRegistry implements LanePeerRegistry {
       digest: v.keysetDigest.slice("sha256:".length),
       spkiSha256: spki,
       notAfterMs,
+      keysetNotAfter: Number(v.keyset.not_after),
       composeHash: v.composeHash,
       osImageHash: v.osImageHash,
       relayImage: facts.phase === "sealed" ? facts.image.image : "",
@@ -907,6 +944,7 @@ export class PeerRegistry implements LanePeerRegistry {
       peer.helloUntil = 0;
       peer.sealed = null;
       peer.maxBodyBytes = PEER_DEFAULT_MAX_BODY_BYTES;
+      peer.acceptsClients = false;
     }
     peer.probedAt = clock();
     // A channel peer's sessions are promoted (their attach signatures checked under this keyset's receipt key) before
@@ -957,11 +995,12 @@ export class PeerRegistry implements LanePeerRegistry {
       if (answer.status !== 200) return this.#helloFailed(peer, answer, jobId);
       const answerText = await answer.text();
       if (!this.#isCurrentJob(peer, jobId) || peer.pin !== pin) return false;
-      const accepted = parseSerde(answerText) as { readonly not_after_ms?: unknown; readonly max_body_bytes?: unknown };
+      const accepted = parseSerde(answerText) as { readonly not_after_ms?: unknown; readonly max_body_bytes?: unknown; readonly [STACK_CAPABILITY_ACCEPTED_CLIENTS]?: unknown };
       const until = typeof accepted.not_after_ms === "bigint" ? Number(accepted.not_after_ms) : typeof accepted.not_after_ms === "number" ? accepted.not_after_ms : null;
       if (until === null || !Number.isSafeInteger(until)) return this.#helloFailed(peer, null, jobId);
       peer.helloUntil = Math.min(until, pin.notAfterMs);
       peer.maxBodyBytes = parsePeerMaxBodyBytes(accepted.max_body_bytes) ?? PEER_DEFAULT_MAX_BODY_BYTES;
+      peer.acceptsClients = accepted[STACK_CAPABILITY_ACCEPTED_CLIENTS] === true;
       if (peer.status === "pinned" || peer.status === "down") {
         peer.status = "pinned";
         peer.code = null;
@@ -1497,6 +1536,7 @@ export class PeerCall implements LanePeerCall {
       ...(input.conversation === undefined ? {} : { conversation: input.conversation }),
       ...(input.relayChanges === undefined ? {} : { relay_changes: input.relayChanges }),
       ...(input.countTokens === true ? { count_tokens: true as const } : {}),
+      ...(input.clientClass === undefined || !peer.acceptsClients ? {} : { client_class: input.clientClass }),
     };
     const header = await signPeerEnvelope("request", envelope, input.signer);
     this.#header = header;
@@ -1515,7 +1555,7 @@ export class PeerCall implements LanePeerCall {
           "content-type": "application/json",
           "content-length": String(requestBody.byteLength),
           [PEER_HEADER]: header,
-          [PEER_READS_HEADER]: requestReads(input.fillOutput === true),
+          [PEER_READS_HEADER]: requestReads(input.fillOutput === true, peer.acceptsClients),
           ...(input.requestId === undefined ? {} : { [PEER_REQUEST_ID_HEADER]: input.requestId }),
         },
         body: requestBody,
@@ -1543,7 +1583,7 @@ export class PeerCall implements LanePeerCall {
       // The stack VM's lane answered before any frame: a refusal of checks 1 to 6, a 503 capacity refusal
       // (`peer_overloaded`), or any other answer of a lane that registered nothing (its 404 without backend mode,
       // its boot's 503). No vendor was dialed (S25).
-      let code: PeerFailedCode = "peer_invalid";
+      let code: PeerFailedCode | PeerRefusalCode = "peer_invalid";
       const raw = await readBoundedBytes(response, PEER_CONTROL_MAX_BYTES).catch(() => null);
       if (raw !== null) {
         if (response.status === 503) {
@@ -1639,7 +1679,7 @@ export class PeerCall implements LanePeerCall {
       n: BigInt(input.n),
       receipt_id: input.receiptId,
       route: input.route,
-      received_sha256: sha256BareHex(body),
+      received_sha256: bodySha256Hex(body),
       issued_ms: BigInt(Math.floor(input.clock())),
       budget_ms: budget,
       nonce: bytesToLowerHex(crypto.getRandomValues(new Uint8Array(16))),
@@ -1695,6 +1735,24 @@ export class PeerCall implements LanePeerCall {
   }
 
   /**
+   * Non-destructive read-only `GET /v1/peer/attempts/<rid>` within `untilMs`: checks whether the stack VM has dialed
+   * a vendor while the hop stays open, without mutating `followed`, `#lateTrace`, or `#lateReceipt`.
+   */
+  async peekState(untilMs: number, signal?: AbortSignal): Promise<PeerAttemptState | null> {
+    const input = this.#input;
+    const pin = this.pin;
+    if (pin === null) return null;
+    const answer = await peerFollowUp(
+      { pin, entry: input.entry, rid: input.rid, n: input.n, receiptId: input.receiptId, route: input.route },
+      { signer: input.signer, egress: input.egress, clock: input.clock, timers: input.timers },
+      untilMs,
+      input.budgetMs,
+      signal,
+    );
+    return answer === null ? null : answer.state;
+  }
+
+  /**
    * `GET /v1/peer/attempts/<rid>` on a new request within `untilMs` (section 4.5's late facts): whether the stack VM
    * registered or dialed this attempt, and its inner receipt once it is done. Null when no answer came.
    */
@@ -1739,8 +1797,8 @@ interface FollowUpDeps {
  * attempts domain line with the empty body's digest, within `untilMs`. Null when no answer came (egress's own failure:
  * the pin is gone after a reboot, say), or the answer is not the wire.
  */
-async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs: number, budgetMs: number): Promise<PeerAttemptsReply | null> {
-  if (untilMs <= deps.clock()) return null;
+async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs: number, budgetMs: number, signal?: AbortSignal): Promise<PeerAttemptsReply | null> {
+  if (untilMs <= deps.clock() || signal?.aborted) return null;
   const envelope: PeerEnvelopeDto = {
     aud: target.pin.keysetDigest,
     entry: target.entry,
@@ -1754,6 +1812,8 @@ async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs:
     nonce: bytesToLowerHex(crypto.getRandomValues(new Uint8Array(16))),
   };
   const controller = new AbortController();
+  const onAbort = (): void => controller.abort(signal?.reason ?? "peer_follow_up_cancelled");
+  signal?.addEventListener("abort", onAbort, { once: true });
   const timer = deps.timers.setTimeout(() => controller.abort("peer_follow_up_timeout"), Math.max(0, untilMs - deps.clock()));
   try {
     const header = await signPeerEnvelope("attempts", envelope, deps.signer);
@@ -1772,6 +1832,7 @@ async function peerFollowUp(target: FollowUpTarget, deps: FollowUpDeps, untilMs:
     return null;
   } finally {
     deps.timers.clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 

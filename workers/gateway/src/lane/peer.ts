@@ -1,7 +1,7 @@
 import { bytesToLowerHex, isValidNonce, lowerHexBytes, sha256BareHex, verifyReportBinding } from "@gray/attest";
 import type { Json } from "@gray/json";
 import type { PeerReleaseList, QuoteVerifier } from "@gray/lane-verify";
-import { verifyPeerAttestation } from "@gray/lane-verify/peer";
+import { readReleaseListText, verifyPeerAttestation } from "@gray/lane-verify/peer";
 import { collateralQuoteVerifier, collateralWithChain, quoteCollateralKey, type Collateral } from "@gray/lane-verify/dcap-offline";
 import {
   checkPeerDebugEnvelope,
@@ -19,6 +19,7 @@ import {
   type ReleaseListsAnswer,
   type StackTraceDto,
 } from "@gray/lane-wire";
+import { bodySha256Hex } from "./body-sha256.ts";
 
 /**
  * A stack VM's side of the peer hop (docs/confidential-lane-stack-routing.md sections 4.3, 4.5, 4.6): which entries it
@@ -40,7 +41,7 @@ import {
  *
  * The release lists and the collateral the hello needs come from the bridge's background reads and are kept here: a
  * list for LISTS_REFRESH_MS (then the hello that finds it stale waits for the read, at most BRIDGE_READ_HOLD_MS, and the
- * stale copy answers past that; read again at once, at most every LIST_REREAD_MS, for a hello whose release it does not
+ * stale copy answers past that, or when what was read does not verify and the copy still counts; read again at once, at most every LIST_REREAD_MS, for a hello whose release it does not
  * name or whose OS image measurements alone fail), collateral until its own `nextUpdate`. Only a hello waits for them;
  * no inference request does (L5).
  */
@@ -321,8 +322,11 @@ export interface PeerVerifier {
   defaultList(): Promise<PeerReleaseList>;
   /** The list read again now, or null when the held copy was read within LIST_REREAD_MS; throws when it cannot be had. */
   reread?(verified?: PeerReleaseList): Promise<PeerReleaseList | null>;
-  /** A quote verifier whose collateral is the bridge's; `unavailable` says whether a fetch failed during the check. */
-  quoteVerifier(): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean };
+  /**
+   * A quote verifier whose collateral is the bridge's; `unavailable` says whether a fetch failed during the check, and
+   * `onCollateral`, when given, is told the collateral each quote is checked with.
+   */
+  quoteVerifier(onCollateral?: (collateral: Collateral) => void): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean };
 }
 
 /** What a hello's report verified to: the entry's keyset digest, its receipt key and how long it may stay. */
@@ -553,7 +557,7 @@ export class PeerState {
 
   /** Check 5: the body's SHA-256 is the envelope's `received_sha256`. */
   bodyMatches(envelope: PeerEnvelopeDto, body: Uint8Array): boolean {
-    return sha256BareHex(body) === envelope.received_sha256;
+    return bodySha256Hex(body) === envelope.received_sha256;
   }
 
   /**
@@ -643,7 +647,11 @@ export class BridgePeerVerifier implements PeerVerifier {
   readonly #now: () => number;
   readonly #which: "default" | "stack";
   readonly #timers: ListTimers;
-  #list: { readonly list: PeerReleaseList; readonly at: number } | null = null;
+  /**
+   * The list held, when it was read (`at`), when it is read again (`refreshAt`), its `issued_at` in seconds, and until when
+   * it counts as a signed and current one (`until`, 0 for one that did not verify when it was read).
+   */
+  #list: { readonly list: PeerReleaseList; readonly at: number; readonly refreshAt: number; readonly issuedAt: number; readonly until: number } | null = null;
   /** The read out now and the clock until which later callers share it (BRIDGE_READ_HOLD_MS). */
   #listRead: { read: Promise<PeerReleaseList>; readonly until: number } | null = null;
   readonly #collateral = new Map<string, { readonly collateral: Collateral; readonly until: number }>();
@@ -677,7 +685,7 @@ export class BridgePeerVerifier implements PeerVerifier {
    */
   async list(): Promise<PeerReleaseList> {
     const held = this.#list;
-    if (held !== null && this.#now() - held.at < LISTS_REFRESH_MS) return held.list;
+    if (held !== null && this.#now() < held.refreshAt) return held.list;
     const read = this.#readList();
     if (held === null) return read;
     return this.#within(read, held.list);
@@ -714,14 +722,18 @@ export class BridgePeerVerifier implements PeerVerifier {
   /** Reads the default list in the background (the boot's warm and each refresh), so a hello finds it. */
   refresh(): Promise<void> {
     const held = this.#list;
-    if (held !== null && this.#now() - held.at < LISTS_REFRESH_MS) return Promise.resolve();
+    if (held !== null && this.#now() < held.refreshAt) return Promise.resolve();
     return this.#readList().then(
       () => undefined,
       () => undefined,
     );
   }
 
-  /** One read at a time, shared until BRIDGE_READ_HOLD_MS after it started; past that the next caller reads again. */
+  /**
+   * One read at a time, shared until BRIDGE_READ_HOLD_MS after it started; past that the next caller reads again. What was
+   * read takes the held list's place when it verifies under the release key, is current and is no older, or when the held one
+   * no longer counts itself; one that does not verify is read again after LIST_REREAD_MS. A verification still checks the list it is given.
+   */
   #readList(): Promise<PeerReleaseList> {
     const now = this.#now();
     const running = this.#listRead;
@@ -737,7 +749,21 @@ export class BridgePeerVerifier implements PeerVerifier {
           publicKey: this.#keys.release,
           freshness: { text: answer.freshness === null ? null : decoder.decode(answer.freshness), publicKey: this.#keys.freshness },
         };
-        this.#list = { list, at: this.#now() };
+        const read = await readReleaseListText(list.text, {
+          now: BigInt(Math.floor(this.#now() / 1000)),
+          publicKey: list.publicKey,
+          requireSignature: true,
+          ...(list.freshness === undefined ? {} : { freshness: list.freshness }),
+        });
+        const at = this.#now();
+        const held = this.#list;
+        if (held !== null && held.until > at && (!read.ok || Number(read.issuedAt) < held.issuedAt)) {
+          // The held list verified, still counts, and this one is not a later one: it stays, and the next read comes sooner.
+          // Its end stays too.
+          this.#list = { ...held, at, refreshAt: at + LIST_REREAD_MS };
+          return held.list;
+        }
+        this.#list = { list, at, refreshAt: at + (read.ok ? LISTS_REFRESH_MS : LIST_REREAD_MS), issuedAt: read.ok ? Number(read.issuedAt) : 0, until: read.ok ? Number(read.currentUntil) * 1000 : 0 };
         return list;
       } finally {
         if (this.#listRead === entry) this.#listRead = null;
@@ -746,14 +772,16 @@ export class BridgePeerVerifier implements PeerVerifier {
     return entry.read;
   }
 
-  quoteVerifier(): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean } {
+  quoteVerifier(onCollateral?: (collateral: Collateral) => void): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean } {
     let unavailable = false;
     const verifier = collateralQuoteVerifier({
       collateral: async (quote) => {
         const key = quoteCollateralKey(quote);
         if (key === null) throw new Error("the quote carries no PCK chain to look its collateral up by");
         try {
-          return collateralWithChain(await this.#collateralOf(key.fmspc, key.ca), key.chain);
+          const collateral = collateralWithChain(await this.#collateralOf(key.fmspc, key.ca), key.chain);
+          onCollateral?.(collateral);
+          return collateral;
         } catch (error) {
           unavailable = true;
           throw error;

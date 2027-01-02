@@ -156,6 +156,9 @@ type wireAccount struct {
 	ProxyID          *string             `json:"proxy_id"`
 	MaxConcurrency   *uint64             `json:"max_concurrency"`
 	Windows          []wireAccountWindow `json:"windows"`
+	// Models are the account's upstream models, by which egress knows who else could take a call. Compared only, so
+	// any text is taken.
+	Models []string `json:"models"`
 	// AcceptedClients are the clients the account takes, null or absent for every one, and RouteAcceptedClients the
 	// routes with another limit (stack_clients.go).
 	AcceptedClients      *[]string         `json:"accepted_clients"`
@@ -246,7 +249,7 @@ func parseAccount(row wireAccount) (stackAccount, bool) {
 	if len(*row.CredentialSHA256) != 64 || !isLowerHex(*row.CredentialSHA256) {
 		return stackAccount{}, false
 	}
-	account := stackAccount{id: *row.AccountID, vendor: *row.Vendor}
+	account := stackAccount{id: *row.AccountID, vendor: *row.Vendor, models: row.Models}
 	if !account.parseClientLimits(row) {
 		return stackAccount{}, false
 	}

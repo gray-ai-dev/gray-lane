@@ -570,6 +570,12 @@ export function peerLayout(env, stack) {
   const routingCongestionMode = env.ROUTING_CONGESTION_MODE ?? "";
   if (stack !== null && routingCongestionMode !== "") fail("ROUTING_CONGESTION_MODE is an entry's setting, never set in the relay-stack layout");
   if (!["", "off", "redraw_only", "all"].includes(routingCongestionMode)) fail("ROUTING_CONGESTION_MODE is off, redraw_only, or all");
+  const videoV25Wire = env.LANE_VIDEO_V25_WIRE ?? "";
+  if (stack !== null && videoV25Wire !== "") fail("LANE_VIDEO_V25_WIRE is an entry's setting, never set in the relay-stack layout");
+  if (!["", "off", "on", "input_terms"].includes(videoV25Wire)) fail("LANE_VIDEO_V25_WIRE is off, on or input_terms");
+  const fidesUpstreams = env.LANE_FIDES_UPSTREAMS ?? "";
+  if (stack !== null && fidesUpstreams !== "") fail("LANE_FIDES_UPSTREAMS is an entry's setting, never set in the relay-stack layout");
+  if (!["", "off", "on", "served"].includes(fidesUpstreams)) fail("LANE_FIDES_UPSTREAMS is off, on or served");
   if (stack !== null && tunables.length > 0) fail(`${tunables.join(", ")} ${tunables.length === 1 ? "is an entry's setting" : "are an entry's settings"}, never set in the relay-stack layout`);
   if (release !== "" || freshness !== "") {
     if (!RELEASE_KEY.test(release) || !RELEASE_KEY.test(freshness)) fail(`${RELEASE_KEY_NAMES.join(" and ")} are both set, each 64 lower-case hex (the environment's release and freshness public keys)`);
@@ -581,7 +587,7 @@ export function peerLayout(env, stack) {
   }
   if (flag === "true" && release === "") fail(`LANE_PEERS is true without ${RELEASE_KEY_NAMES.join(" and ")}: an entry verifies the stack list with them`);
   for (const name of tunables) if (!/^[1-9][0-9]*$/.test(env[name])) fail(`${name} is a whole number of milliseconds`);
-  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && privatePools === "" && routingCongestionMode === "" && tunables.length === 0) return null;
+  if (flag === "" && release === "" && tunnelTicketPublicKey === "" && privatePools === "" && routingCongestionMode === "" && videoV25Wire === "" && fidesUpstreams === "" && tunables.length === 0) return null;
   return {
     peers: flag,
     releasePublicKey: release,
@@ -589,6 +595,8 @@ export function peerLayout(env, stack) {
     ...(tunnelTicketPublicKey === "" ? {} : { tunnelTicketPublicKey }),
     ...(privatePools === "" ? {} : { privatePools }),
     ...(routingCongestionMode === "" ? {} : { routingCongestionMode }),
+    ...(videoV25Wire === "" ? {} : { videoV25Wire }),
+    ...(fidesUpstreams === "" ? {} : { fidesUpstreams }),
     tunables: Object.fromEntries(tunables.map((name) => [name, env[name]])),
   };
 }
@@ -612,6 +620,8 @@ export function peerFragments(peers) {
   if (typeof peers.tunnelTicketPublicKey === "string" && peers.tunnelTicketPublicKey !== "") lines.push(text("LANE_TUNNEL_TICKET_PUBLIC_KEY", peers.tunnelTicketPublicKey));
   if (typeof peers.privatePools === "string" && peers.privatePools !== "") lines.push(text("LANE_PRIVATE_POOLS", peers.privatePools));
   if (typeof peers.routingCongestionMode === "string" && peers.routingCongestionMode !== "") lines.push(text("ROUTING_CONGESTION_MODE", peers.routingCongestionMode));
+  if (typeof peers.videoV25Wire === "string" && peers.videoV25Wire !== "") lines.push(text("LANE_VIDEO_V25_WIRE", peers.videoV25Wire));
+  if (typeof peers.fidesUpstreams === "string" && peers.fidesUpstreams !== "") lines.push(text("LANE_FIDES_UPSTREAMS", peers.fidesUpstreams));
   for (const [name, value] of Object.entries(peers.tunables)) lines.push(text(name, value));
   return { PEER_BINDINGS: lines.join("\n") };
 }
@@ -686,6 +696,33 @@ export function apiForwardFragments(api) {
   return { API_BINDINGS: lines.join("\n"), API_SERVICES: `${services.join("\n")}\n\n` };
 }
 
+/** How many entries one machine holds at most. */
+export const ENTRY_SETS_MAX = 3;
+
+/**
+ * Which of a machine's entries this is, or null on a machine with one. All three settings are literals of the measured
+ * compose, the same in each of the machine's entries but for the offset: LANE_ENTRY_SETS, how many entries a machine
+ * holds; LANE_REPLICA_STRIDE, how many machines there are; LANE_REPLICA_OFFSET, this entry's place times the stride. The
+ * machine's own number (LANE_REPLICA, from the encrypted env) is at most the stride, so no two entries of any two machines
+ * are the same replica. `index` is this entry's.
+ */
+export function entrySet(env, stack) {
+  const sets = env.LANE_ENTRY_SETS ?? "";
+  const stride = env.LANE_REPLICA_STRIDE ?? "";
+  const offset = env.LANE_REPLICA_OFFSET ?? "";
+  if (sets === "" && stride === "" && offset === "") return null;
+  if (stack !== null) fail("LANE_ENTRY_SETS, LANE_REPLICA_STRIDE and LANE_REPLICA_OFFSET are an entry's settings, never set in the relay-stack layout");
+  if (sets === "" || stride === "" || offset === "") fail("LANE_ENTRY_SETS, LANE_REPLICA_STRIDE and LANE_REPLICA_OFFSET are set together or not at all");
+  if (!/^[1-9]$/.test(sets) || Number(sets) < 2 || Number(sets) > ENTRY_SETS_MAX) fail(`LANE_ENTRY_SETS is the entries of one machine, 2 to ${ENTRY_SETS_MAX}`);
+  if (!/^[1-9]$/.test(stride)) fail("LANE_REPLICA_STRIDE is the number of machines, 1 to 9");
+  if (!/^(0|[1-9][0-9]?)$/.test(offset) || Number(offset) % Number(stride) !== 0 || Number(offset) >= Number(sets) * Number(stride)) {
+    fail("LANE_REPLICA_OFFSET is this entry's place on its machine (from 0) times LANE_REPLICA_STRIDE");
+  }
+  const machine = env.LANE_REPLICA ?? "";
+  if (!/^[1-9]$/.test(machine) || Number(machine) > Number(stride)) fail("LANE_REPLICA is this machine's number, from 1 to LANE_REPLICA_STRIDE, on a machine with several entries");
+  return { sets: Number(sets), index: Number(machine) + Number(offset) };
+}
+
 /**
  * docs/design/entry-replicas.md ER2, EI3, EI4: this boot's replica name, or null for a single entry. The pattern
  * (TLS_REPLICA_DOMAIN_PATTERN) is a literal of the measured compose and holds `{n}` exactly once; the index
@@ -694,10 +731,14 @@ export function apiForwardFragments(api) {
  * (TLS_DOMAIN) it stands beside, and renders a DNS name that is not the shared name. The relay-stack layout carries
  * neither: a stack VM is never an entry and has no public name. app-compose.mjs's gate holds the measured compose to
  * the same pattern rules; this is the boot's own check.
+ *
+ * On a machine with several entries the instance's index is the machine's, and each entry adds its own measured offset
+ * (`entrySet`): machine 1 of two with two entries holds replicas 1 and 3, machine 2 holds 2 and 4.
  */
 export function replicaLayout(env, stack) {
   const pattern = env.TLS_REPLICA_DOMAIN_PATTERN ?? "";
-  const index = env.LANE_REPLICA ?? "";
+  const set = entrySet(env, stack);
+  const index = set === null ? (env.LANE_REPLICA ?? "") : String(set.index);
   if (stack !== null && (pattern !== "" || index !== "")) {
     fail("TLS_REPLICA_DOMAIN_PATTERN and LANE_REPLICA are an entry's settings, never set in the relay-stack layout: a stack VM has no public name (relay-outbound-only §3.9)");
   }
@@ -710,7 +751,7 @@ export function replicaLayout(env, stack) {
   const domain = pattern.replace(REPLICA_PLACEHOLDER, index);
   if (!DNS_NAME.test(domain)) fail("TLS_REPLICA_DOMAIN_PATTERN does not render a lower-case DNS name for this replica's index");
   if (domain === shared) fail("TLS_REPLICA_DOMAIN_PATTERN renders TLS_DOMAIN for this replica's index: a replica's name is a name of its own");
-  return { index, domain };
+  return set === null ? { index, domain } : { index, domain, sets: set.sets };
 }
 
 /**
@@ -728,6 +769,9 @@ export function replicaFragments(replica, stopSocket = null) {
     "          # docs/design/entry-replicas.md ER9 as revised: the index the replica reads its role by (entry.role) and",
     "          # /healthz names; not measured, as the name it renders is not.",
     `          ( name = "LANE_REPLICA", text = "${replica.index}" ),`,
+    ...(replica.sets === undefined
+      ? []
+      : ["          # How many entries share this machine (LANE_ENTRY_SETS): what one machine may do in all is divided by it.", `          ( name = "LANE_ENTRY_SETS", text = "${replica.sets}" ),`]),
     "          # ER9 as revised: this process's stop socket, which the Worker calls once its role says stopping.",
     '          ( name = "ENTRY_STOP", service = "entry-stop" ),',
   ];
@@ -1572,6 +1616,8 @@ export const ACME_NAMES_MAX = 32;
 export const ACME_DNS01_CALL_MS = 30_000;
 export const ACME_DNS01_PROPAGATION_WAIT_MS = 120_000;
 export const ACME_CA_ORDER_OVERHEAD_MS = 90_000;
+/** On a machine with several entries: how long gray-acme waits, at each CA, for another entry's run to be done with the account (acme/account_lock.go `accountLockWait`). */
+export const ACME_ACCOUNT_WAIT_MS = 120_000;
 export const ACME_DEFAULT_CA_COUNT = 2;
 export const ACME_RUN_GRACE_MS = 30_000;
 export const ACME_KILL_GRACE_MS = 5_000;
@@ -1587,15 +1633,16 @@ export function acmeCaCount(env) {
 
 /**
  * Outer deadline for one gray-acme run, strictly greater than the sum of inner per-name DNS-01 present/cleanup calls,
- * propagation wait, and per-CA validation overhead across all configured CAs.
+ * propagation wait, and per-CA validation overhead across all configured CAs; with `shared`, the machine's other entries
+ * use the same account, and the wait for it at each CA is in it too.
  */
-export function acmeRunTimeoutMs(nameCount, caCount = ACME_DEFAULT_CA_COUNT, dns01 = true) {
+export function acmeRunTimeoutMs(nameCount, caCount = ACME_DEFAULT_CA_COUNT, dns01 = true, shared = false) {
   const names = Math.max(1, Math.trunc(nameCount));
   const cas = Math.max(1, Math.trunc(caCount));
   const perCaInnerMs = dns01
     ? ACME_DNS01_PROPAGATION_WAIT_MS + (2 * names * ACME_DNS01_CALL_MS) + ACME_CA_ORDER_OVERHEAD_MS
     : ACME_CA_ORDER_OVERHEAD_MS + 60_000;
-  return cas * perCaInnerMs + ACME_RUN_GRACE_MS;
+  return cas * (perCaInnerMs + (shared ? ACME_ACCOUNT_WAIT_MS : 0)) + ACME_RUN_GRACE_MS;
 }
 /** A bridge error code as the wire spells it (`@gray/lane-wire` error codes: lower-case words and underscores). */
 const BRIDGE_ERROR_CODE = /^[a-z0-9_]{1,64}$/;
@@ -2155,14 +2202,15 @@ export const CLIENT_FRONT_WORKERD = "127.0.0.1:8443";
 /**
  * The client front (gray-peerlink's `front` role, deploy/tee/peerlink/front.go): null while LANE_CLIENT_FRONT is absent or
  * `off`, and workerd then listens for clients itself, as before. `on`: the front takes `listenAddress`, and workerd
- * listens behind it, so a client that closes its connection normally aborts its request at once. An entry's setting
- * alone: a stack VM's requests arrive through its own peerlink.
+ * listens behind it, so a client that closes its connection normally aborts its request at once. `observe`: the front
+ * stands there too, passes everything on unchanged, and counts the clients `on` would cut off though they still wait for
+ * their answer. An entry's setting alone: a stack VM's requests arrive through its own peerlink.
  */
 export function clientFrontLayout(env, stack, listenAddress) {
   const flag = env.LANE_CLIENT_FRONT ?? "";
-  if (!["", "on", "off"].includes(flag)) fail("LANE_CLIENT_FRONT is on or off");
+  if (!["", "on", "off", "observe"].includes(flag)) fail("LANE_CLIENT_FRONT is on, off or observe");
   if (stack !== null && flag !== "") fail("LANE_CLIENT_FRONT is an entry's setting, never set in the relay-stack layout");
-  return flag === "on" ? { listen: listenAddress, to: CLIENT_FRONT_WORKERD } : null;
+  return flag === "on" || flag === "observe" ? { listen: listenAddress, to: CLIENT_FRONT_WORKERD, observe: flag === "observe" } : null;
 }
 
 /**
@@ -2200,6 +2248,111 @@ export function superviseClientFront({ start, now = defaultMonoNow, sleep = defa
   };
 }
 
+/** How often an entry says what its workerd and its machine used of the processor. */
+export const CPU_REPORT_MS = 60_000;
+/** Linux counts processor time in ticks of a hundredth of a second (USER_HZ), on every architecture the image runs on. */
+const TICK_MS = 10;
+
+/** utime and stime of a /proc/<pid>/stat or /proc/<pid>/task/<tid>/stat line, in ms. The name before them may hold spaces and parentheses. */
+function ticksOf(stat) {
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  return (Number(fields[11]) + Number(fields[12])) * TICK_MS;
+}
+
+/**
+ * What process `pid` and the machine have used of the processor since each began, in ms: the process, each of its threads, the
+ * machine's cores together, and how many they are (/proc/stat is the machine's own in a container). Null where /proc has
+ * no answer: the process is gone, or this is no Linux.
+ */
+export function cpuReading(pid, { readText = (path) => readFileSync(path, "utf8"), list = readdirSync } = {}) {
+  try {
+    const threads = new Map();
+    for (const tid of list(`/proc/${pid}/task`)) {
+      try {
+        threads.set(tid, ticksOf(readText(`/proc/${pid}/task/${tid}/stat`)));
+      } catch {
+        // It ended since the list was read.
+      }
+    }
+    const lines = readText("/proc/stat").split("\n");
+    // user nice system idle iowait irq softirq steal: all but idle and iowait.
+    const [user, nice, system, , , irq, softirq, steal] = lines[0].trim().split(/\s+/).slice(1).map(Number);
+    return {
+      pid,
+      workerdMs: ticksOf(readText(`/proc/${pid}/stat`)),
+      threads,
+      machineMs: (user + nice + system + irq + softirq + steal) * TICK_MS,
+      cores: lines.filter((line) => /^cpu\d/.test(line)).length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The line of two readings `ms` apart, or null where they cannot be compared (one is missing, or workerd was started again
+ * between them). Shares are percents of one core: the Worker runs on one thread, so `busiest_thread_pct` near 100 is an
+ * entry that is full, whatever the machine's other cores do.
+ */
+export function cpuLine(before, after, ms) {
+  if (before === null || after === null || before.pid !== after.pid || !(ms > 0)) return null;
+  const pct = (used) => Math.round((100 * used) / ms);
+  let busiest = 0;
+  for (const [tid, used] of after.threads) busiest = Math.max(busiest, used - (before.threads.get(tid) ?? 0));
+  return {
+    level: "info",
+    event: "lane_cpu",
+    seconds: Math.round(ms / 1_000),
+    workerd_pct: pct(after.workerdMs - before.workerdMs),
+    busiest_thread_pct: pct(busiest),
+    machine_pct: pct(after.machineMs - before.machineMs),
+    cores: after.cores,
+  };
+}
+
+/** Logs `cpuLine` every CPU_REPORT_MS for the process `pid()` names, null while none runs. Returns what stops it; it keeps no process alive. */
+export function reportCpu({ pid, log = console.log, now = defaultMonoNow, read = cpuReading, every = setInterval }) {
+  const take = () => {
+    const running = pid();
+    return { at: now(), reading: running === null ? null : read(running) };
+  };
+  let last = take();
+  const timer = every(() => {
+    const next = take();
+    const line = cpuLine(last.reading, next.reading, next.at - last.at);
+    last = next;
+    if (line !== null) log(JSON.stringify(line));
+  }, CPU_REPORT_MS);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+/** The least total memory of a machine whose entry may have the wide limits of large bodies: `tdx.large` has 8 GiB, `tdx.medium` 4. */
+export const WIDE_BODIES_MEMORY_BYTES = 7 * 1024 ** 3;
+
+/** The machine's total memory in bytes, as /proc/meminfo has it (a container sees the machine's own), or why it was not read. */
+export function machineMemory(readMeminfo = () => readFileSync("/proc/meminfo", "utf8")) {
+  try {
+    const kb = /^MemTotal:\s+(\d+) kB$/m.exec(readMeminfo())?.[1];
+    return kb === undefined ? "/proc/meminfo names no MemTotal" : Number(kb) * 1024;
+  } catch (thrown) {
+    return `/proc/meminfo was not read (${thrown?.code ?? thrown})`;
+  }
+}
+
+/**
+ * Why a machine of `memory` (`machineMemory`) must not start with the compose's limits of large bodies, or null: those above
+ * the defaults (4 bodies above 4 MiB, 128 MiB of JSON; workers/gateway/src/lane/body-limits.ts) need
+ * WIDE_BODIES_MEMORY_BYTES.
+ */
+export function wideBodiesProblem(env, memory) {
+  const above = [["LANE_LARGE_BODY_MAX_CONCURRENT", 4], ["LANE_JSON_HELD_MAX_BYTES", 128 * 1024 ** 2], ["LANE_JSON_PARSED_HELD_MAX_BYTES", 160 * 1024 ** 2]]
+    .filter(([name, most]) => (env[name] ?? "") !== "" && !(Number(env[name]) <= most))
+    .map(([name]) => `${name} ${env[name]}`);
+  if (above.length === 0 || memory >= WIDE_BODIES_MEMORY_BYTES) return null;
+  return `${above.join(", ")}: limits of large bodies above the defaults need a machine with ${WIDE_BODIES_MEMORY_BYTES} bytes of memory (tdx.large); ${typeof memory === "number" ? `this one has ${memory}` : memory}`;
+}
+
 /**
  * Render workerd's boot config and start workerd. Exported so the deploy-tee tests run the real
  * entrypoint in-process (D95): the CLI wrapper below supplies the process defaults and owns the
@@ -2226,7 +2379,12 @@ export async function main({
   vaultDir = VAULT_DIR,
   acmeTimeoutMs = undefined,
   acmeKillGraceMs = ACME_KILL_GRACE_MS,
+  readMeminfo = undefined,
 } = {}) {
+  const memory = machineMemory(readMeminfo);
+  log(`lane: machine memory: ${typeof memory === "number" ? `${memory} bytes` : memory}`);
+  const tooSmall = wideBodiesProblem(env, memory);
+  if (tooSmall !== null) fail(tooSmall);
   const templatePath = env.LANE_TEMPLATE ?? "/srv/lane/config.capnp";
   // D63: the rendered config carries the bridge seed, so it lives on the lane-only /run/lane tmpfs,
   // never on the /run/gray volume the egress sidecar also mounts.
@@ -2267,6 +2425,9 @@ export async function main({
   const api = apiForwardLayout(env, stack);
   const peers = peerLayout(env, stack);
   const peerlink = peerlinkLayout(env, stack);
+  for (const name of ["LANE_LARGE_BODY_MAX_CONCURRENT", "LANE_JSON_HELD_MAX_BYTES", "LANE_JSON_PARSED_HELD_MAX_BYTES"]) {
+    if (stack !== null && (env[name] ?? "") !== "") fail(`${name} is an entry's setting, never set in the relay-stack layout`);
+  }
   const kmsLease = kmsLeaseLayout(env, stack);
   // P2c-2: the lease's tunables are read before anything runs, so a bad value stops the boot here (kmsLeaseSettings).
   let kmsLeaseTuning = null;
@@ -2337,6 +2498,7 @@ export async function main({
     TEE_TYPE: fromEnvironment(env, "TEE_TYPE", "tdx"),
     KEYSET_SUBJECT: `dstack:app-id:${appId}`,
     KEYSET_NOT_AFTER: keysetNotAfter,
+    LANE_BOOTED_AT_MS: String(Math.floor(wallNow())),
     TLS_DOMAIN: fromEnvironment(env, "TLS_DOMAIN", ""),
     GUEST_AGENT_URL: fromEnvironment(env, "GUEST_AGENT_URL", "http://guest-agent"),
     GUEST_AGENT_TIMEOUT_MS: fromEnvironment(env, "GUEST_AGENT_TIMEOUT_MS", "5000"),
@@ -2360,6 +2522,12 @@ export async function main({
     // Optional tier-B raw body cap: defaults to BODY_PARSE_MAX_BYTES when unset so existing composes
     // without BODY_RAW_MAX_BYTES keep their exact effective cap and @gray/config cross-check invariant.
     BODY_RAW_MAX_BYTES: fromEnvironment(env, "BODY_RAW_MAX_BYTES", bodyParseMaxBytes),
+    // The entry's compose literals (app-compose.mjs --lane-large-bodies): the bodies above 4 MiB it holds at once, and its
+    // pools of held JSON. No default here: an empty binding is unset to the lane, which then keeps its own and refuses at
+    // boot a value outside its bounds, or three that do not fit together.
+    LANE_LARGE_BODY_MAX_CONCURRENT: env.LANE_LARGE_BODY_MAX_CONCURRENT ?? "",
+    LANE_JSON_HELD_MAX_BYTES: env.LANE_JSON_HELD_MAX_BYTES ?? "",
+    LANE_JSON_PARSED_HELD_MAX_BYTES: env.LANE_JSON_PARSED_HELD_MAX_BYTES ?? "",
     LANE_POLICY_STEP_MS: fromEnvironment(env, "LANE_POLICY_STEP_MS", "1500"),
     // D128: the compose literals (D128': the build box's measurement). No default here: an empty
     // binding is unset to `@gray/config`, which then takes each row's own default and refuses a value
@@ -2463,7 +2631,7 @@ export async function main({
         log(`lane: multi-SAN entry: ordering ${dnsNames.join(", ")} by dns-01 through the bridge (unix:${socketPath})`);
       }
     }
-    const timeoutMs = acmeTimeoutMs ?? acmeRunTimeoutMs(dnsNames.length, caCount, dns01 !== null);
+    const timeoutMs = acmeTimeoutMs ?? acmeRunTimeoutMs(dnsNames.length, caCount, dns01 !== null, replica?.sets !== undefined);
     try {
       return await runAcme(spawnAcme, acme, acmeEnvironment(env, listenAddress, dns01), error, { timeoutMs, killGraceMs: acmeKillGraceMs });
     } catch (thrown) {
@@ -2654,7 +2822,7 @@ export async function main({
       ? null
       : superviseClientFront({
           // The process that faces the internet gets nothing of the lane's environment (its bridge key, the ACME account).
-          start: () => spawnFront(env.LANE_PEERLINK ?? "/usr/local/bin/gray-peerlink", ["-role", "front", "-listen", clientFront.listen, "-to", clientFront.to], { stdio: ["ignore", "inherit", "inherit"], env: {} }),
+          start: () => spawnFront(env.LANE_PEERLINK ?? "/usr/local/bin/gray-peerlink", ["-role", "front", "-listen", clientFront.listen, "-to", clientFront.to, ...(clientFront.observe ? ["-observe"] : [])], { stdio: ["ignore", "inherit", "inherit"], env: {} }),
           now,
           sleep,
           error,
@@ -2757,6 +2925,7 @@ if (isMainModule()) {
     // ER9 as revised: the Worker's POST /stop stops workerd for good.
     const stopper = replicaStop === null ? null : entryStopper({ workerd: () => (state.running ? state.child : null) });
     if (stopper !== null) replicaStop.endpoint.attach(() => stopper.stop());
+    if (replicaStop !== null) reportCpu({ pid: () => (state.running ? (state.child?.pid ?? null) : null) });
     const code = await superviseWorkerd({
       first,
       restart: () => track(restart()),

@@ -21,6 +21,7 @@ import {
   hasTranslationV6Features,
   hasTranslationV7Features,
   hasTranslationV8Features,
+  hasTranslationV9Features,
 } from "./decode.ts";
 import { type EncodeOptions, encodeRequest } from "./encode.ts";
 import { type NamespacedToolName, flattenNamespacedTool } from "./ir.ts";
@@ -33,7 +34,7 @@ export { carrierOrigin } from "./carrier.ts";
 
 export { applyOutputCap, usesAnthropicAdaptiveThinking } from "./encode.ts";
 export { flattenNamespacedTool, type NamespacedToolName };
-export { hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features, hasTranslationV6Features, hasTranslationV7Features, hasTranslationV8Features };
+export { hasGeminiModelFunctionResponse, hasResponsesV4Features, hasTranslationV5Features, hasTranslationV6Features, hasTranslationV7Features, hasTranslationV8Features, hasTranslationV9Features };
 export { Refusal, TRANSLATION_CODES, type TranslationCode } from "./refusal.ts";
 export type { ResponseContext } from "./response.ts";
 export { StreamTranslator, TRANSLATOR_CALL_BYTES, TRANSLATOR_OP_BYTES, errorFrame } from "./stream.ts";
@@ -203,6 +204,15 @@ const WITHOUT_V8: DecodeOptions = Object.freeze({
 });
 
 /**
+ * What `gray-lane-translation-v9` added, off: a frozen translation passes this so that the live default never reaches it
+ * (Anthropic Messages `thinking.display: "updates"` and top-level `safeguards`).
+ */
+const WITHOUT_V9: DecodeOptions = Object.freeze({
+  acceptAnthropicThinkingDisplayUpdates: false,
+  acceptAnthropicSafeguards: false,
+});
+
+/**
  * `gray-lane-translation-v2`'s `translateRequest`, frozen before Responses top-level
  * `client_metadata` was accepted in `gray-lane-translation-v3`.
  */
@@ -215,6 +225,7 @@ export function translateRequestV2(from: Protocol, to: Protocol, body: Json, pat
     ...WITHOUT_V6,
     ...WITHOUT_V7,
     ...WITHOUT_V8,
+    ...WITHOUT_V9,
   });
 }
 
@@ -232,6 +243,7 @@ export function translateRequestV3(from: Protocol, to: Protocol, body: Json, pat
     ...WITHOUT_V6,
     ...WITHOUT_V7,
     ...WITHOUT_V8,
+    ...WITHOUT_V9,
   });
 }
 
@@ -249,6 +261,7 @@ export function translateRequestV4(from: Protocol, to: Protocol, body: Json, pat
     ...WITHOUT_V6,
     ...WITHOUT_V7,
     ...WITHOUT_V8,
+    ...WITHOUT_V9,
   });
 }
 
@@ -264,6 +277,7 @@ export function translateRequestV5(from: Protocol, to: Protocol, body: Json, pat
     ...WITHOUT_V6,
     ...WITHOUT_V7,
     ...WITHOUT_V8,
+    ...WITHOUT_V9,
   });
 }
 
@@ -279,6 +293,7 @@ export function translateRequestV6(from: Protocol, to: Protocol, body: Json, pat
     acceptResponsesCodexTools: true,
     ...WITHOUT_V7,
     ...WITHOUT_V8,
+    ...WITHOUT_V9,
   });
 }
 
@@ -293,6 +308,20 @@ export function translateRequestV7(from: Protocol, to: Protocol, body: Json, pat
     acceptGeminiModelFunctionResponse: true,
     acceptResponsesCodexTools: true,
     ...WITHOUT_V8,
+    ...WITHOUT_V9,
+  });
+}
+
+/**
+ * `gray-lane-translation-v8`'s `translateRequest`, frozen before `gray-lane-translation-v9` added Anthropic
+ * Messages `thinking.display: "updates"` and top-level `safeguards`.
+ */
+export function translateRequestV8(from: Protocol, to: Protocol, body: Json, pathModel: string | undefined, stream: boolean): TranslatedRequest {
+  return runTranslateRequest(from, to, body, pathModel, stream, {
+    acceptClientMetadata: true,
+    acceptGeminiModelFunctionResponse: true,
+    acceptResponsesCodexTools: true,
+    ...WITHOUT_V9,
   });
 }
 
@@ -301,6 +330,16 @@ export function checkRequest(from: Protocol, body: Json, pathModel: string | und
   if (!isGeneration(from)) throw new Refusal(TRANSLATION_CODES.FEATURE, "protocol");
   const request = decodeRequest(from, body, pathModel);
   if (hasTranslationV8Features(from, body)) refuseWithoutUserTurn(request);
+}
+
+/**
+ * Whether a request `checkRequest` accepts holds an image by link, in a message, a tool's result or an instruction. The
+ * decoded form carries every image the decoders accept, and they refuse files and audio, so no other link is fetched.
+ */
+export function holdsRemoteImage(from: Protocol, body: Json, pathModel: string | undefined): boolean {
+  return decodeRequest(from, body, pathModel).turns.some((turn) =>
+    turn.parts.some((part) => (part.kind === "image" && part.image.kind === "url") || (part.kind === "result" && part.result.content.some((c) => c.kind === "image" && c.image.kind === "url"))),
+  );
 }
 
 /** Translates a complete upstream response body into the client protocol. */

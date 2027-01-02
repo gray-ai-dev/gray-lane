@@ -7,6 +7,7 @@ import { accountRefused, ApiError, retryAfterSeconds, upstreamUnavailable, type 
 import { Dispatcher, noRouteError, recoveryLeftMs, type AttemptEnd } from "../dispatcher.ts";
 import { withPriceOverflowGuidance } from "../routes.ts";
 import { warnSlowBridgePreWork } from "../lane/bridge-budgets.ts";
+import { emitUpstreamEdgeBlockedLog } from "../lane/hooks.ts";
 import type { Attempt, ApiRunCore } from "./state.ts";
 import { permitKey } from "./pure.ts";
 import { errorResponse, told, leftDetail, noteFollowed } from "./io.ts";
@@ -46,6 +47,19 @@ export function failAttempt(run: ApiRunCore, d: Dispatcher, attempt: Attempt, ou
   if (attempt.next !== "none") run.retryEvents.push({ kind: "retry_outcome", next: attempt.next, outcome: d.refused ? "refused" : "failed" });
   if (d.refused) run.retryEvents.push({ kind: "refusal", cls: outcome.class });
   if (previous !== null && d.held !== previous) dropHeld(run, previous);
+  if (outcome.edgeBlocked === true && outcome.edgeBlockCode !== undefined) {
+    emitUpstreamEdgeBlockedLog({
+      requestId: run.requestId,
+      endpointId: attempt.route.record.endpointId,
+      cfCode: outcome.edgeBlockCode,
+      workspaceId: run.key?.workspaceId ?? null,
+      attempt: attempt.index,
+      lane:
+        run.lane == null
+          ? null
+          : { affinityKey: run.lane.state?.affinityKey, affinityKeySource: run.lane.state?.affinityKeySource, nowMs: run.deps.clock() },
+    });
+  }
   // What the failure shows of the route's mapping (traffic-evidence.ts `attemptFailed`); a refusal held counts once another operator served the request.
   if (d.refused) run.heldEvidence.set(permitKey(attempt.permit), attempt.evidence);
   if (run.traffic.attemptFailed(attempt.evidence, { refused: d.refused, noImageAgain: end.noImageAgain === true, counted: end.outcome.kind !== "not_counted", blamesRoute: end.blamesRoute === true }, outcome.class, code, run.deps.clock())) attempt.providerFailure = true;

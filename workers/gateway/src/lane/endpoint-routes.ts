@@ -97,15 +97,12 @@ export interface EndpointRouteSyncRow {
  * held; which requests attempt a reserved endpoint is decided by routing alone (routes.ts `nativeRoutesForPool`).
  */
 export function endpointRowsOfSnapshot(snapshot: Snapshot): EndpointRouteSyncRow[] {
-  const reserved = (snapshot.poolRoutes ?? []).filter((r) => typeof r.reservedFor === "string" && r.reservedFor !== "");
-  return [...snapshotRoutes(snapshot), ...reserved]
-    .filter((r) => r.config.auth !== "lane_relay" && routeInMode(r, "lane"))
-    .map((r) => ({
-      endpointId: r.endpointId,
-      generation: r.credentialGeneration,
-      baseUrl: r.config.base_url,
-      ...(r.config.attested_upstream === true ? { attestedUpstream: true as const } : {}),
-    }));
+  return laneEndpointRoutesOf(snapshot).map((r) => ({
+    endpointId: r.endpointId,
+    generation: r.credentialGeneration,
+    baseUrl: r.config.base_url,
+    ...(r.config.attested_upstream === true ? { attestedUpstream: true as const } : {}),
+  }));
 }
 
 /**
@@ -121,6 +118,43 @@ export function endpointRowsOfView(view: GatewaySnapshot): EndpointRouteSyncRow[
       baseUrl: r.baseUrl,
       ...(r.attestedUpstream === true ? { attestedUpstream: true as const } : {}),
     }));
+}
+
+/** An endpoint and the upstream models its routes map to: what the fides registry verifies a machine for. */
+export interface EndpointModelsRow {
+  readonly endpointId: string;
+  readonly baseUrl: string;
+  readonly models: readonly string[];
+}
+
+function byEndpoint(routes: readonly { readonly endpointId: string; readonly baseUrl: string; readonly model: string }[]): EndpointModelsRow[] {
+  const rows = new Map<string, { baseUrl: string; models: string[] }>();
+  for (const r of routes) {
+    const row = rows.get(r.endpointId) ?? { baseUrl: r.baseUrl, models: [] };
+    if (row.baseUrl === r.baseUrl) row.models.push(r.model);
+    rows.set(r.endpointId, row);
+  }
+  return [...rows].map(([endpointId, row]) => ({ endpointId, baseUrl: row.baseUrl, models: row.models }));
+}
+
+/** `endpointRowsOfSnapshot`'s routes, by endpoint, with their upstream models. */
+export function endpointModelsOfSnapshot(snapshot: Snapshot): EndpointModelsRow[] {
+  return byEndpoint(laneEndpointRoutesOf(snapshot).map((r) => ({ endpointId: r.endpointId, baseUrl: r.config.base_url, model: r.mapping.upstream_model })));
+}
+
+/** A raw snapshot's endpoint routes the lane view admits: public ones and those reserved for a group. */
+function laneEndpointRoutesOf(snapshot: Snapshot) {
+  const reserved = (snapshot.poolRoutes ?? []).filter((r) => typeof r.reservedFor === "string" && r.reservedFor !== "");
+  return [...snapshotRoutes(snapshot), ...reserved].filter((r) => r.config.auth !== "lane_relay" && routeInMode(r, "lane"));
+}
+
+/** `endpointRowsOfView`'s routes, by endpoint, with their upstream models. */
+export function endpointModelsOfView(view: GatewaySnapshot): EndpointModelsRow[] {
+  return byEndpoint(
+    [...view.routes, ...(view.poolRoutes ?? [])]
+      .filter((r) => r.auth !== "lane_relay")
+      .map((r) => ({ endpointId: r.endpointId, baseUrl: r.baseUrl, model: r.upstreamModel })),
+  );
 }
 
 export interface EntryEndpointRoutesDeps {

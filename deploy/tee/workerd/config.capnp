@@ -92,6 +92,8 @@ __REPLICA_SERVICES__    # Nothing is reachable through this service: `allow` def
           ( name = "TEE_TYPE", text = "__TEE_TYPE__" ),
           ( name = "KEYSET_SUBJECT", text = "__KEYSET_SUBJECT__" ),
           ( name = "KEYSET_NOT_AFTER", text = "__KEYSET_NOT_AFTER__" ),
+          # When the container rendered this, before it ordered its certificate: workerd started again keeps both.
+          ( name = "LANE_BOOTED_AT_MS", text = "__LANE_BOOTED_AT_MS__" ),
           ( name = "TLS_SPKI_SHA256", text = "__TLS_SPKI_SHA256__" ),
           ( name = "TLS_DOMAIN", text = "__TLS_DOMAIN__" ),__REPLICA_BINDINGS__
 __EXTRA_TLS_BINDINGS__          ( name = "GUEST_AGENT_URL", text = "__GUEST_AGENT_URL__" ),
@@ -109,6 +111,9 @@ __EXTRA_TLS_BINDINGS__          ( name = "GUEST_AGENT_URL", text = "__GUEST_AGEN
           ( name = "CONSOLE_ORIGIN", text = "__CONSOLE_ORIGIN__" ),__API_BINDINGS__
           ( name = "BODY_PARSE_MAX_BYTES", text = "__BODY_PARSE_MAX_BYTES__" ),
           ( name = "BODY_RAW_MAX_BYTES", text = "__BODY_RAW_MAX_BYTES__" ),
+          ( name = "LANE_LARGE_BODY_MAX_CONCURRENT", text = "__LANE_LARGE_BODY_MAX_CONCURRENT__" ),
+          ( name = "LANE_JSON_HELD_MAX_BYTES", text = "__LANE_JSON_HELD_MAX_BYTES__" ),
+          ( name = "LANE_JSON_PARSED_HELD_MAX_BYTES", text = "__LANE_JSON_PARSED_HELD_MAX_BYTES__" ),
           ( name = "LANE_POLICY_STEP_MS", text = "__LANE_POLICY_STEP_MS__" ),
           ( name = "UPSTREAM_ATTEMPT_SECONDS", text = "__UPSTREAM_ATTEMPT_SECONDS__" ),
           ( name = "LANE_POLICY_FUEL_PER_MS", text = "__LANE_POLICY_FUEL_PER_MS__" ),

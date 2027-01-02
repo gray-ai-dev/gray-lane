@@ -53,6 +53,58 @@
  */
 import { createScanner, visit } from "jsonc-parser";
 
+/** Lifecycle stage at which the fused WASM JSON body scanner trapped. */
+export type BodyScanTrapStage = "init" | "push" | "finish";
+
+/** Thrown fail-closed when the WASM body scanner is missing, traps, or violates its ABI contract. */
+export class BodyScanTrapError extends Error {
+  override readonly name = "BodyScanTrapError";
+  readonly stage: BodyScanTrapStage;
+
+  constructor(message: string, stage: BodyScanTrapStage = "finish") {
+    super(message);
+    this.stage = stage;
+  }
+}
+
+/** One top-level object member located by the fused WASM scan (matches `@gray/protocol` `MemberSpan`). */
+export interface FusedMemberSpan {
+  readonly key: string;
+  readonly keyStart: number;
+  readonly valueStart: number;
+  readonly valueEnd: number;
+}
+
+/** Top-level object braces and members (matches `@gray/protocol` `BodyLayout`). */
+export interface FusedBodyLayout {
+  readonly open: number;
+  readonly close: number;
+  readonly members: readonly FusedMemberSpan[];
+}
+
+export type FusedScanErrorCode = "none" | "invalid_json" | "invalid_utf8" | "max_depth";
+
+/** Complete result of one fused single-pass JSON body scan. */
+export interface FusedBodyScan {
+  readonly byteLength: number;
+  readonly valueCount: number;
+  readonly mayHoldHandles: boolean;
+  readonly ok: boolean;
+  readonly errorCode: FusedScanErrorCode;
+  readonly hasLoneSurrogate: boolean;
+  /**
+   * True when any number token in the document has a decimal point, exponent, `-0`, or >= 16 digits
+   * (outside the exact safe-integer range where `JSON.parse` + `BigInt(n)` equals `serdeNumber`).
+   */
+  readonly hasSpecialNumber: boolean;
+  readonly separators: number;
+  readonly escapedKey: boolean;
+  readonly rootIsObject: boolean;
+  readonly tooManyMembers: boolean;
+  readonly heldMax: number;
+  readonly layout: FusedBodyLayout | null;
+}
+
 /** A JSON value: integers in u64/i64 range are `bigint`, other numbers are floats (`number`). */
 export type Json = null | boolean | bigint | number | string | JsonArray | JsonObject;
 export type JsonArray = Json[];
@@ -245,6 +297,16 @@ function serdeReviver(_key: string, value: unknown, context?: ReviverContext): u
   return value;
 }
 
+/** Reviver when the fused WASM pre-scan already verified zero lone surrogates in all strings and keys. */
+function serdeReviverNumbersOnly(_key: string, value: unknown, context?: ReviverContext): unknown {
+  if (typeof value === "number") {
+    const source = context?.source;
+    if (source === undefined) throw new JsonError("number source text is unavailable");
+    return serdeNumber(source);
+  }
+  return value;
+}
+
 /** A document as serde_json's `Value` holds it, and whether two equal keys of one object collapsed. */
 export interface SerdeDocument {
   readonly value: Json;
@@ -252,17 +314,45 @@ export interface SerdeDocument {
   readonly duplicateKeys: boolean;
 }
 
+function checkPreScan(bytes: Uint8Array, preScan: FusedBodyScan): void {
+  if (preScan.byteLength !== bytes.byteLength) {
+    throw new BodyScanTrapError("json-body-scan byteLength mismatch", "finish");
+  }
+  if (!preScan.ok) {
+    if (preScan.errorCode === "invalid_utf8") throw new JsonError("invalid UTF-8");
+    if (preScan.errorCode === "max_depth") throw new JsonError("recursion limit exceeded");
+    throw new JsonError("invalid JSON");
+  }
+  if (preScan.hasLoneSurrogate) {
+    throw new JsonError("lone surrogate in a string escape");
+  }
+}
+
 /**
  * The document serde_json reads from `text`. With `duplicates: "refuse"` a duplicate key at any
  * depth is an error (`from_str_strict`); with `"last"` the last of several equal keys wins
  * (`from_str`), and every replaced value is still checked as serde_json reads it.
+ * When `preScan` is supplied from a fused single-pass WASM scan, `scanKeys(text)` is skipped.
  */
-function read(text: string, duplicates: "refuse" | "last"): SerdeDocument {
+function read(
+  text: string,
+  duplicates: "refuse" | "last",
+  preScan?: FusedBodyScan,
+): SerdeDocument {
   // Meaningful once JSON.parse has accepted the text, which it does before the reviver runs.
-  const scan = scanKeys(text);
+  const scan = preScan ?? scanKeys(text);
+  // When the fused WASM pre-scan proved zero floats/exponents/-0/>=15-digit integers, zero lone
+  // surrogates, and no escaped object keys, plain `JSON.parse(text)` (V8's reviver-free C++ fast
+  // path) produces exact safe JS integers that `shape` promotes to `bigint` in place, failing closed
+  // with `BodyScanTrapError` if any non-safe-integer or `-0` ever appears.
+  const fastPlainParse = preScan !== undefined && !preScan.hasSpecialNumber && !preScan.escapedKey && !preScan.hasLoneSurrogate;
+  const reviver = preScan !== undefined && !preScan.hasLoneSurrogate ? serdeReviverNumbersOnly : serdeReviver;
   let value: Json;
   try {
-    value = JSON.parse(text, serdeReviver as (key: string, value: unknown) => unknown) as Json;
+    value = JSON.parse(
+      text,
+      fastPlainParse ? undefined : (reviver as (key: string, value: unknown) => unknown),
+    ) as Json;
   } catch (error) {
     // The reviver's refusal can come from a key V8 read wrong (V8 then hands the member's value over
     // without its source text): the tokens decide, and refuse what serde_json refuses.
@@ -270,9 +360,18 @@ function read(text: string, duplicates: "refuse" | "last"): SerdeDocument {
     if (error instanceof JsonError) throw error;
     throw new JsonError(error instanceof Error ? error.message : "invalid JSON");
   }
-  const kept = shape(value, scan.escapedKey);
+  if (fastPlainParse && typeof value === "number") {
+    if (!Number.isSafeInteger(value) || Object.is(value, -0)) {
+      throw new BodyScanTrapError("json-body-scan reported no special numbers on a non-safe-integer root", "finish");
+    }
+    value = BigInt(value);
+  }
+  const kept = shape(value, scan.escapedKey, fastPlainParse, preScan !== undefined && !preScan.hasLoneSurrogate);
   // V8 may have read an escaped key wrong: the tokens say what the text holds.
   if (kept === MAY_BE_MISREAD) return fromTokens(text, duplicates) as SerdeDocument;
+  if (preScan !== undefined && kept > scan.separators) {
+    throw new BodyScanTrapError("json-body-scan separator count below kept key count", "finish");
+  }
   const duplicateKeys = kept !== scan.separators;
   if (duplicateKeys) {
     if (duplicates === "refuse") throw new JsonError("duplicate JSON object key");
@@ -301,7 +400,11 @@ export function parseStrict(text: string): Json {
 }
 
 /** `from_slice_strict`: invalid UTF-8 is an error, as in serde_json. */
-export function parseStrictBytes(bytes: Uint8Array): Json {
+export function parseStrictBytes(bytes: Uint8Array, preScan?: FusedBodyScan): Json {
+  if (preScan !== undefined) {
+    checkPreScan(bytes, preScan);
+    return read(decode(bytes), "refuse", preScan).value;
+  }
   return parseStrict(decode(bytes));
 }
 
@@ -311,12 +414,20 @@ export function parseSerde(text: string): Json {
 }
 
 /** `serde_json::from_slice::<Value>` (and `from_slice_metered`): invalid UTF-8 is an error. */
-export function parseSerdeBytes(bytes: Uint8Array): Json {
+export function parseSerdeBytes(bytes: Uint8Array, preScan?: FusedBodyScan): Json {
+  if (preScan !== undefined) {
+    checkPreScan(bytes, preScan);
+    return read(decode(bytes), "last", preScan).value;
+  }
   return parseSerde(decode(bytes));
 }
 
 /** `parseSerdeBytes`, saying whether two equal keys collapsed into the last. */
-export function readSerdeBytes(bytes: Uint8Array): SerdeDocument {
+export function readSerdeBytes(bytes: Uint8Array, preScan?: FusedBodyScan): SerdeDocument {
+  if (preScan !== undefined) {
+    checkPreScan(bytes, preScan);
+    return read(decode(bytes), "last", preScan);
+  }
   return read(decode(bytes), "last");
 }
 
@@ -392,7 +503,7 @@ const MAY_BE_MISREAD = -1;
  * key, and the answer is MAY_BE_MISREAD. Iterative, so a document only the depth check refuses cannot
  * exhaust the stack first.
  */
-function shape(root: Json, escapedKey: boolean): number {
+function shape(root: Json, escapedKey: boolean, promoteSafeInts = false, keysWellFormed = false): number {
   let keys = 0;
   const stack: Array<[Json, number]> = [[root, 0]];
   while (stack.length > 0) {
@@ -400,13 +511,32 @@ function shape(root: Json, escapedKey: boolean): number {
     if (typeof value !== "object" || value === null) continue;
     if (depth + 1 > SERDE_MAX_DEPTH) throw new JsonError("recursion limit exceeded");
     if (Array.isArray(value)) {
-      for (const item of value) stack.push([item, depth + 1]);
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i] as Json;
+        if (promoteSafeInts && typeof item === "number") {
+          if (!Number.isSafeInteger(item) || Object.is(item, -0)) {
+            throw new BodyScanTrapError("json-body-scan reported no special numbers on a non-safe-integer array item", "finish");
+          }
+          value[i] = BigInt(item);
+        } else if (typeof item === "object" && item !== null) {
+          stack.push([item, depth + 1]);
+        }
+      }
     } else {
       for (const key of Object.keys(value)) {
         if (escapedKey && key.includes("\\")) return MAY_BE_MISREAD;
-        if (!key.isWellFormed()) throw new JsonError("lone surrogate in a key escape");
+        if (!keysWellFormed && !key.isWellFormed()) throw new JsonError("lone surrogate in a key escape");
         keys += 1;
-        stack.push([value[key] as Json, depth + 1]);
+        const child = value[key] as Json;
+        if (promoteSafeInts && typeof child === "number") {
+          if (!Number.isSafeInteger(child) || Object.is(child, -0)) {
+            throw new BodyScanTrapError("json-body-scan reported no special numbers on a non-safe-integer member", "finish");
+          }
+          if (key === "__proto__") setMember(value, key, BigInt(child));
+          else value[key] = BigInt(child);
+        } else if (typeof child === "object" && child !== null) {
+          stack.push([child, depth + 1]);
+        }
       }
     }
   }
@@ -417,9 +547,9 @@ function shape(root: Json, escapedKey: boolean): number {
  * Two facts of a text JSON.parse accepted, from one pass: its key separators, every `:` outside a
  * string (in valid JSON each one separates exactly one key from its value, so fewer kept keys means a
  * duplicate), and whether a key is written with a backslash escape (the string before a separator
- * holds a backslash).
+ * holds a backslash). Exported for differential reference testing against the WASM body scanner.
  */
-function scanKeys(text: string): { separators: number; escapedKey: boolean } {
+export function scanKeys(text: string): { separators: number; escapedKey: boolean } {
   let separators = 0;
   let escapedKey = false;
   let inString = false;

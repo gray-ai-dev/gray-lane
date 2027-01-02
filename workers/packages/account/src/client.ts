@@ -1,7 +1,7 @@
 import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { RPC_SURFACES, durableObjectOverloaded, durableObjectReset, type CallsOnly } from "@gray/config/gateway";
 import { sameShard, shardIndex, type Region, type ShardAddress } from "./address.ts";
-import type { AdmitInput, AdmitResult, CountInput, CountResult, ReleaseInput, ReleaseResult, SettleInput, SettleResult } from "./protocol.ts";
+import type { AdmitInput, AdmitResult, CountInput, CountResult, RaiseInput, RaiseResult, ReleaseInput, ReleaseResult, SettleInput, SettleResult } from "./protocol.ts";
 
 /**
  * The gateway's side of the shards (docs/cloudflare-native.md 2.4, steps 3 and 7). It picks a
@@ -30,6 +30,14 @@ export interface ShardRpc {
 // The shard calls a caller makes are on the account shard's surface (@gray/config RPC_SURFACES).
 const shardCallsListed: CallsOnly<typeof RPC_SURFACES.accountShard, ShardRpc> = true;
 void shardCallsListed;
+
+/** The shard call that raises an open hold's bound (protocol.ts `RaiseInput`), apart from `ShardRpc`: only a caller that raises holds needs it. */
+export interface ShardRaiseRpc {
+  raise(input: RaiseInput): Promise<RaiseResult>;
+}
+
+const raiseCallListed: CallsOnly<typeof RPC_SURFACES.accountShard, ShardRaiseRpc> = true;
+void raiseCallListed;
 
 /** A stub for the shard at `address`, fresh for each call: a stub breaks when its object restarts. */
 export type ShardLocator = (address: ShardAddress) => ShardRpc;
@@ -414,4 +422,42 @@ export function releaseWithRetry(locate: ShardLocator, input: ReleaseInput, timi
     { ok: false, code: "unavailable", message: "the shard did not answer within the budget" },
     { ok: false, code: "unavailable", message: "the account shard reported overloaded", overloaded: true },
   );
+}
+
+/** A raise nobody answered: the shard may have raised the hold or not. Its tokens so far stay good for their own bounds. */
+export interface RaiseUnanswered {
+  readonly ok: false;
+  readonly code: "unanswered";
+  readonly message: string;
+  /** The shard was overloaded: whoever asks again waits first, as after a settlement it refused so. */
+  readonly overloaded?: true;
+}
+
+/** How often a raise is asked for: once more after no answer. */
+export const RAISE_TRIES = 2;
+
+/**
+ * Raises a hold at its token's shard, and asks once more when no answer came. The target is absolute, so a second call
+ * after a first that landed changes nothing and answers with the hold as it is. A shard's answer, `unavailable` included,
+ * is returned as it is: a refusal left the hold as it was. Without an answer to the last call the outcome is unknown
+ * (`unanswered`), and the caller must not send the request anywhere its current token does not cover.
+ *
+ * The caller's transport signs each call anew (the lane bridge's nonce is good for one call): nothing is re-sent here.
+ */
+export async function raiseWithRetry(locate: (address: ShardAddress) => ShardRaiseRpc, input: Omit<RaiseInput, "waitMs">, timing: RetryTiming): Promise<RaiseResult | RaiseUnanswered> {
+  const clock = timing.clock ?? Date.now;
+  const deadline = clock() + timing.budgetMs;
+  const unanswered: RaiseUnanswered = { ok: false, code: "unanswered", message: "the account shard did not answer the raise" };
+  for (let tries = 0; tries < RAISE_TRIES; tries++) {
+    const left = deadline - clock();
+    if (left <= 0) break;
+    const waitMs = Math.max(1, Math.min(timing.attemptMs, left));
+    try {
+      return await within(locate(input.token.shard).raise({ token: input.token, minBound: input.minBound, waitMs }), waitMs, timing.timers);
+    } catch (error) {
+      // An overloaded object is not asked again (P7).
+      if (durableObjectOverloaded(error)) return { ...unanswered, message: "the account shard reported overloaded", overloaded: true };
+    }
+  }
+  return unanswered;
 }

@@ -722,7 +722,49 @@ func (v *vm) serveStream(stream *yamux.Stream) {
 		_ = stream.Close()
 		return
 	}
-	pipe(stream, lane)
+	pipeLane(stream, lane)
+}
+
+// laneCloseGrace is how long the lane has to end its connection by itself once the entry has closed the stream: an
+// answer that is finished ends within it.
+const laneCloseGrace = 100 * time.Millisecond
+
+// pipeLane is pipe between an entry's stream and the lane, except in how a cancelled request ends. The entry cancels by
+// closing its stream (§3.7), and workerd aborts a request when its connection is reset, never on a FIN (measured
+// 2026-12-22, workerd 2026-12-08): the vendor's call went on until the lane's next 15 s keep-alive failed, or to its end.
+// So a lane that has not ended its connection laneCloseGrace after the entry closed is reset. One that ended it first, or
+// within that time, is closed as pipe closes it.
+func pipeLane(stream, lane net.Conn) {
+	left, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		_, _ = io.Copy(lane, stream)
+		close(left)
+	}()
+	go func() {
+		if _, err := io.Copy(stream, lane); err != nil {
+			// The entry is gone: what the lane still writes is read, so that it can finish.
+			_, _ = io.Copy(io.Discard, lane)
+		}
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-left:
+		_ = stream.Close()
+		grace := time.NewTimer(laneCloseGrace)
+		defer grace.Stop()
+		select {
+		case <-ended:
+		case <-grace.C:
+			if tcp, ok := lane.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+		}
+	}
+	_ = stream.Close()
+	_ = lane.Close()
+	<-left
+	<-ended
 }
 
 type wireEntryState struct {

@@ -8,6 +8,7 @@ import {
 } from "@gray/attest/price-guard";
 import { STOPS, type Stop } from "@gray/errors/stops";
 import { asBool, asF64, asStr, asU64, get, isArray, isObject, type Json, type JsonObject } from "@gray/json";
+import { PROTOCOLS, type Protocol } from "@gray/protocol";
 import type { ModeSource } from "./params.ts";
 import { AFFINITY_MODES, REQUESTED_SORTS, type AffinityMode, type Constraint, type MetricSource, type Preset, type RequestedSort, type SessionRedraw, type TtftPercentile } from "./utility-types.ts";
 
@@ -44,6 +45,12 @@ export interface RoutingPreferenceSummary {
   readonly max_price_set: boolean;
   readonly allow_fallbacks: boolean;
   readonly affinity_mode: AffinityMode;
+  /**
+   * True when the customer explicitly pinned or ordered routes (`only`, `order`, `model@<ref>`, key/workspace-level
+   * `only`, or `ignore` leaving a single supplier), excluding Gray's own model checks (2026-12-23 anti-griefing).
+   * Absent when false and in records written before this field.
+   */
+  readonly pinned?: boolean;
 }
 
 /**
@@ -247,6 +254,26 @@ export interface OpsRequestRouting {
    * pre-upgrade records. Operators only: never in customer views.
    */
   readonly retry_stop?: RoutingRetryStop;
+  /**
+   * Present when a dearer route was passed over because the request's hold could not be raised to cover it
+   * (docs/holds-raise.md section 6), whether or not another route then served: why, and the bound the last such route
+   * needed. Carried by both entries; never beside a `refusal`, which ranks no route. In the customer's view and the
+   * operator's: it names no balance, route or supplier. Never in a supplier's or a relay's.
+   */
+  readonly hold_raise?: RoutingHoldRaise;
+}
+
+/** Closed reasons a hold was not raised (@gray/lane-wire `LANE_ROUTING_HOLD_RAISE_REASONS`): the balance or the key's limit had no room, the shard refused for a reason of its own, or nobody answered. */
+export const ROUTING_HOLD_RAISE_REASONS = ["balance", "key_limit", "refused", "unconfirmed"] as const;
+export type RoutingHoldRaiseReason = (typeof ROUTING_HOLD_RAISE_REASONS)[number];
+
+/** The most a recorded bound may be: what one charge may be (@gray/holds `MAX_ENTRY_MICROUSD`, $100). */
+export const ROUTING_HOLD_RAISE_MAX_MICROUSD = 100_000_000;
+
+/** `OpsRequestRouting.hold_raise`: why the hold was not raised, and the bound the route passed over needed, 1 to `ROUTING_HOLD_RAISE_MAX_MICROUSD`. */
+export interface RoutingHoldRaise {
+  readonly reason: RoutingHoldRaiseReason;
+  readonly required_microusd: number;
 }
 
 /**
@@ -331,6 +358,12 @@ export interface RoutingSkippedCandidate {
   readonly reason: RoutingSkipReason;
   /** Underlying gateway skip or shard refusal label (e.g. `busy`, `unanswered`, `price_above_bound`, `resting`). */
   readonly detail: string;
+  /**
+   * Skipped route's exact protocol (`route.protocol`, Rule 3) on `resting`, `breaker_open`, and
+   * `breaker_recovering` skips so translated skips bucket onto the skipped route's exact `offerKey`.
+   * Absent on other skip details and records written before this field.
+   */
+  readonly protocol?: Protocol;
 }
 
 /** Closed post-choice dispatch step where a candidate was passed over without sending an attempt (`OpsRequestRouting.dispatch_skip`). */
@@ -389,6 +422,7 @@ export interface RequestRouting {
   readonly failover_price_multiple?: number;
   readonly price_guard_reason?: PriceOverflowDisclosureReason;
   readonly price_guard_multiple?: number;
+  readonly hold_raise?: RoutingHoldRaise;
 }
 
 // ---------------------------------------------------------------- reading a stored record back
@@ -598,12 +632,13 @@ const candidates: Read<RoutingCandidate[]> = (v) => {
 const MAX_SKIPPED = 32;
 
 const skippedCandidate: Read<RoutingSkippedCandidate> = (v) => {
-  const o = object(v, ["endpoint_id", "reason", "detail"]);
+  const o = object(v, ["endpoint_id", "reason", "detail"], ["protocol"]);
   const endpoint_id = text(at(o, "endpoint_id"));
   const reason = word(ROUTING_SKIP_REASONS)(at(o, "reason"));
   const detail = text(at(o, "detail"));
   if (endpoint_id.length === 0 || endpoint_id.length > 256 || detail.length === 0 || detail.length > 128) fail();
-  return { endpoint_id, reason, detail };
+  const protocol = Object.hasOwn(o, "protocol") ? word(PROTOCOLS)(at(o, "protocol")) : undefined;
+  return { endpoint_id, reason, detail, ...(protocol === undefined ? {} : { protocol }) };
 };
 
 const skippedCandidates: Read<RoutingSkippedCandidate[]> = (v) => {
@@ -647,6 +682,13 @@ const poolRefusal: Read<RoutingPoolRefusal> = (v) => {
   return { pool_id, reason: word(ROUTING_POOL_REFUSAL_REASONS)(at(o, "reason")) };
 };
 
+const holdRaise: Read<RoutingHoldRaise> = (v) => {
+  const o = object(v, ["reason", "required_microusd"]);
+  const required_microusd = count(at(o, "required_microusd"));
+  if (required_microusd < 1 || required_microusd > ROUTING_HOLD_RAISE_MAX_MICROUSD) fail();
+  return { reason: word(ROUTING_HOLD_RAISE_REASONS)(at(o, "reason")), required_microusd };
+};
+
 /** `explore`: the endpoint id, with both amounts (the main entry's) or neither (the confidential entry's); one alone is malformed. */
 const explore: Read<RoutingExplore> = (v) => {
   const o = object(v, ["pick_endpoint_id"], ["pick_cost_microusd", "cap_microusd"]);
@@ -663,7 +705,7 @@ const preferenceLen: Read<number> = (v) => {
 };
 
 const preferenceSummary: Read<RoutingPreferenceSummary> = (v) => {
-  const o = object(v, ["sources", "order_len", "only_len", "ignore_len", "sort", "max_price_set", "allow_fallbacks", "affinity_mode"]);
+  const o = object(v, ["sources", "order_len", "only_len", "ignore_len", "sort", "max_price_set", "allow_fallbacks", "affinity_mode"], ["pinned"]);
   const sources = list(word(LEVELS))(at(o, "sources"));
   if (sources.length > LEVELS.length || new Set(sources).size !== sources.length) fail();
   return {
@@ -675,6 +717,7 @@ const preferenceSummary: Read<RoutingPreferenceSummary> = (v) => {
     max_price_set: flag(at(o, "max_price_set")),
     allow_fallbacks: flag(at(o, "allow_fallbacks")),
     affinity_mode: word(AFFINITY_MODES)(at(o, "affinity_mode")),
+    ...(Object.hasOwn(o, "pinned") ? { pinned: flag(at(o, "pinned")) } : {}),
   };
 };
 
@@ -708,7 +751,7 @@ const RECORD = [
  * The record's members a later release added, which a record written before it lacks: `mode_source` absent reads as
  * null; `checks` absent stays absent (never null: the record has it only when the checks were not made).
  */
-const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "price_guard_reason", "price_guard_multiple", "explore", "preference_summary", "client_retrying", "retry_stop", "conversation_source"];
+const RECORD_LATER = ["mode_source", "checks", "skipped", "dispatch_skip", "pool_fallback", "pool_refusal", "failover_price_multiple", "price_guard_reason", "price_guard_multiple", "explore", "preference_summary", "client_retrying", "retry_stop", "conversation_source", "hold_raise"];
 
 /** The members after `v`, in the server's order (`OpsRequestRouting`). */
 function opsMembers(o: JsonObject): OpsRequestRouting {
@@ -716,6 +759,8 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
   const refusal = nullable((r) => ({ exclusion: exclusion(at(object(r, ["exclusion"]), "exclusion")) }))(at(o, "refusal"));
   const parsedDispatchSkip = Object.hasOwn(o, "dispatch_skip") ? dispatchSkip(at(o, "dispatch_skip")) : undefined;
   if (refusal !== null && parsedDispatchSkip !== undefined) fail();
+  const parsedHoldRaise = Object.hasOwn(o, "hold_raise") ? holdRaise(at(o, "hold_raise")) : undefined;
+  if (refusal !== null && parsedHoldRaise !== undefined) fail();
   const headReason = nullable(word(HEAD_REASONS))(at(o, "head_reason"));
   // Exploration's evidence belongs to an explored head alone.
   const parsedExplore = Object.hasOwn(o, "explore") ? explore(at(o, "explore")) : undefined;
@@ -758,6 +803,7 @@ function opsMembers(o: JsonObject): OpsRequestRouting {
     ...(Object.hasOwn(o, "client_retrying") ? { client_retrying: flag(at(o, "client_retrying")) } : {}),
     ...(Object.hasOwn(o, "retry_stop") ? { retry_stop: word(ROUTING_RETRY_STOPS)(at(o, "retry_stop")) } : {}),
     ...(Object.hasOwn(o, "conversation_source") ? { conversation_source: word(CONVERSATION_SOURCES)(at(o, "conversation_source")) } : {}),
+    ...(parsedHoldRaise === undefined ? {} : { hold_raise: parsedHoldRaise }),
   };
 }
 
@@ -802,6 +848,7 @@ export function customerRouting(record: RequestRoutingRecord): RequestRouting {
     ...(record.price_guard_reason === undefined || record.price_guard_multiple === undefined
       ? {}
       : { price_guard_reason: record.price_guard_reason, price_guard_multiple: record.price_guard_multiple }),
+    ...(record.hold_raise === undefined ? {} : { hold_raise: record.hold_raise }),
   };
 }
 

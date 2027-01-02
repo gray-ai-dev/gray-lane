@@ -1,8 +1,20 @@
-import { toJsonString, type Json } from "@gray/json";
+import { emitStructuredLog } from "@gray/config/wide-log";
+import { laneSafeLog } from "./hooks.ts";
+import { parsePlain, parseSerde, toJsonString, type Json } from "@gray/json";
+import {
+  FIDES_EVIDENCE_LIMITS,
+  FIDES_EVIDENCE_NOT_KEPT,
+  FIDES_EVIDENCE_NOT_SERVED,
+  parseFidesEvidenceRecord,
+  serializeFidesEvidenceBundle,
+} from "@gray/lane-verify/fides-evidence";
+import { EVIDENCE_GET_MAX_PIECES } from "@gray/lane-wire";
 import { hasQueryCredentials, keyHash } from "../auth.ts";
 import { QUERY_CREDENTIALS_UNSUPPORTED_MESSAGE } from "../customer-edge-auth.ts";
+import { machineRate, machineShare } from "./machine-share.ts";
 import { checkedInner } from "./peer-inner.ts";
 import type { StoredPeerAttempt } from "./peer-model.ts";
+import { keepsRule, PEER_RECEIPT_WITHHELD, peerReceiptVerdict } from "./peer-withheld.ts";
 import type { PersistedReceipts, RecalledPeer } from "./receipt-persist.ts";
 import type { BootAttestationRecord } from "./receipt-seal.ts";
 import { aciHeaders, aciJson, persistReceipts, receiptLookupUnavailable, receiptNotFound, receiptPending, receiptResponse, receiptUnauthorized } from "./receipts.ts";
@@ -19,6 +31,16 @@ import type { LaneReceiptStore, StoredReceipt } from "./types.ts";
  *   is the stack VM's inner receipt for the attempt: the one the hop's `end` carried, else fetched late from the stack
  *   VM (`GET /v1/peer/attempts/<rid>`, section 4.5), or null when the stack VM holds none (it made none, or the
  *   attempt never reached it). A number that repeats answers for its last attempt.
+ *
+ *   A record the entry withholds is `410 peer_receipt_withheld` (peer-withheld.ts).
+ *
+ * - `GET /v1/aci/receipts/{id}/upstream-evidence/{session id}`: for a receipt that cites a `fides-session/1`, what the
+ *   entry kept of that machine's verification, as one `fides-evidence-bundle/1` (lane-verify's
+ *   `verifyFidesSessionEvidence` checks it again). Only when this entry serves evidence (`evidence.serve`): otherwise
+ *   404 `fides_evidence_not_served`. A session the receipt does not cite is 404 `upstream_session_not_found`; one whose
+ *   record or any piece the bridge no longer keeps (about a month) is 404 `fides_evidence_not_kept`. It has its own
+ *   per-key limit (EVIDENCE_BURST_LIMIT, one more every EVIDENCE_REFILL_SECONDS): one answer reads up to 4 MiB in
+ *   calls of EVIDENCE_GET_MAX_PIECES pieces.
  *
  * - `GET /v1/aci/receipts/{id}/attestation`: the report of the entry boot that signed the receipt, under the nonce derived
  *   from its keyset, with the Intel collateral it checked its quote with (docs/design/persisted-receipts.md section 6).
@@ -42,6 +64,11 @@ import type { LaneReceiptStore, StoredReceipt } from "./types.ts";
 
 export const PEERS_SEGMENT = "/peers/";
 export const ATTESTATION_SEGMENT = "/attestation";
+export const UPSTREAM_EVIDENCE_SEGMENT = "/upstream-evidence/";
+/** Per-key burst and refill of the evidence route: each answer is many bridge reads. Entries of one machine divide them. */
+export const EVIDENCE_BURST_LIMIT = 4;
+export const EVIDENCE_REFILL_SECONDS = 15;
+const SESSION_ID_FORM = /^[0-9a-f]{64}$/;
 /** The one form of a receipt id this lane names (`rcpt_` and 32 hex): anything else is never looked up. */
 const RECEIPT_ID_FORM = /^rcpt_[0-9a-f]{32}$/;
 
@@ -161,10 +188,34 @@ export interface ReceiptRouteDeps {
    * fetch. `unavailable` when the entry cannot verify the key. Absent: unit tests without a snapshot.
    */
   readonly knownKey?: () => Promise<"known" | "unknown" | "unavailable">;
+  /**
+   * Whether the environment's signed stack list names a release by its compose hash (`PeerRegistry.namesStackRelease`);
+   * null when the list cannot be read now. Absent on an entry without stack peers, which reads as null.
+   */
+  readonly namesStackRelease?: (composeHash: string) => Promise<boolean | null>;
   /** The request's context: a late inner receipt's write to the persisted copy goes in its `waitUntil`. */
   readonly ctx?: Pick<ExecutionContext, "waitUntil">;
   /** Optional per-key burst limiter & missing-ID negative cache override (tests); defaults to one per `receipts` store. */
   readonly guard?: ReceiptRouteGuard;
+  /** The evidence route's own limiter (tests); defaults to one per `receipts` store. */
+  readonly evidenceGuard?: ReceiptRouteGuard;
+  /** What the entry kept of fides verifications (the bridge's `evidence.get`), and whether it serves it; absent: none. */
+  readonly evidence?: FidesEvidenceSource | null;
+}
+
+/** Whether a LANE_FIDES_UPSTREAMS value gives the kept evidence out: only `served` (`on` keeps it without serving it). */
+export function fidesEvidenceServed(setting: "off" | "on" | "served"): boolean {
+  return setting === "served";
+}
+
+/** The kept evidence of fides sessions, as the evidence route reads it. */
+export interface FidesEvidenceSource {
+  /** Whether this entry gives the evidence out (a setting apart from keeping it: on in staging, off in production). */
+  readonly serve: boolean;
+  /** A session's record text, or null when none is kept. Throws when the bridge cannot answer. */
+  record(sessionId: string): Promise<string | null>;
+  /** 1 to EVIDENCE_GET_MAX_PIECES pieces by digest; one not kept is absent. Throws when the bridge cannot answer. */
+  pieces(sha256s: readonly string[]): Promise<ReadonlyMap<string, Uint8Array>>;
 }
 
 /** `rest` is the path after `/v1/aci/receipts/`. */
@@ -197,9 +248,22 @@ export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, res
     if (known === "unknown") return receiptNotFound(deps.keysetDigest);
     if (known === "unavailable") return receiptLookupUnavailable(deps.keysetDigest);
   }
-  const split = rest.indexOf(PEERS_SEGMENT);
-  const attestation = split < 0 && rest.endsWith(ATTESTATION_SEGMENT);
-  const id = split >= 0 ? rest.slice(0, split) : attestation ? rest.slice(0, -ATTESTATION_SEGMENT.length) : rest;
+  const evidenceAt = rest.indexOf(UPSTREAM_EVIDENCE_SEGMENT);
+  if (evidenceAt >= 0) {
+    const taken = evidenceGuardFor(deps).take(owner, deps.clock());
+    if (!taken.allowed) {
+      return aciJson(
+        429,
+        { error: { type: "rate_limit_error", code: "key_rate_limit", message: "Too many upstream evidence requests for this API key." } },
+        deps.keysetDigest,
+        { "retry-after": String(taken.retryAfterSeconds) },
+      );
+    }
+  }
+  const split = evidenceAt >= 0 ? -1 : rest.indexOf(PEERS_SEGMENT);
+  const attestation = evidenceAt < 0 && split < 0 && rest.endsWith(ATTESTATION_SEGMENT);
+  const id = evidenceAt >= 0 ? rest.slice(0, evidenceAt) : split >= 0 ? rest.slice(0, split) : attestation ? rest.slice(0, -ATTESTATION_SEGMENT.length) : rest;
+  const evidenceSession = evidenceAt >= 0 ? rest.slice(evidenceAt + UPSTREAM_EVIDENCE_SEGMENT.length) : null;
   const entry = deps.receipts.get(id, owner);
   if (entry === null) {
     // An id this boot named for this key whose receipt is not stored yet is retryable, not unknown.
@@ -213,13 +277,15 @@ export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, res
       return receiptNotFound(deps.keysetDigest);
     }
     if (recalled.outcome === "unavailable") return receiptLookupUnavailable(deps.keysetDigest);
+    if (evidenceSession !== null) return evidenceAnswer(recalled.receipt, evidenceSession, deps);
     if (attestation) return attestationAnswer(id, recalled.boot, deps.keysetDigest);
     if (split < 0) return documentAnswer(recalled.receipt, deps.keysetDigest);
     const n = attemptNumber(rest.slice(split + PEERS_SEGMENT.length));
     const peer = n === null ? undefined : recalled.peers.get(n);
     if (peer === undefined) return peerError(404, "peer_attempt_not_found", "This receipt has no peer attempt with this number.", deps.keysetDigest);
-    return recalledPeerAnswer(peer, deps.keysetDigest);
+    return recalledPeerAnswer(peer, deps);
   }
+  if (evidenceSession !== null) return evidenceAnswer(entry.receipt.document, evidenceSession, deps);
   if (attestation) {
     const persisted = deps.persisted ?? null;
     if (persisted === null) return receiptNotFound(deps.keysetDigest);
@@ -234,13 +300,105 @@ export async function serveReceipt(request: Request, deps: ReceiptRouteDeps, res
   if (receipt === "unavailable") return peerError(502, "peer_receipt_unavailable", "The relay's VM did not answer for this attempt's receipt; ask again later.", deps.keysetDigest);
   if (receipt === "running") return peerError(502, "peer_receipt_unavailable", "The VM that served this attempt has not finished it yet; ask again shortly.", deps.keysetDigest, { "retry-after": "1" });
   if (receipt === "mismatch") return peerError(502, "peer_receipt_mismatch", "The relay's VM answered a receipt that is not this attempt's.", deps.keysetDigest);
-  return peerAnswer(peer, receipt, deps.keysetDigest);
+  return peerAnswer(peer, receipt, deps);
+}
+
+const evidenceGuards = new WeakMap<LaneReceiptStore, ReceiptRouteGuard>();
+
+function evidenceGuardFor(deps: ReceiptRouteDeps): ReceiptRouteGuard {
+  if (deps.evidenceGuard !== undefined) return deps.evidenceGuard;
+  let guard = evidenceGuards.get(deps.receipts);
+  if (guard === undefined) {
+    guard = new ReceiptRouteGuard(machineShare(EVIDENCE_BURST_LIMIT), machineRate(1 / EVIDENCE_REFILL_SECONDS));
+    evidenceGuards.set(deps.receipts, guard);
+  }
+  return guard;
+}
+
+/** The fides session ids a receipt document cites (its `upstream.verified` events' `session_id`). */
+export function citedSessions(document: Uint8Array): ReadonlySet<string> {
+  const out = new Set<string>();
+  let value: unknown;
+  try {
+    value = parseSerde(new TextDecoder().decode(document));
+  } catch {
+    return out;
+  }
+  const walk = (v: unknown): void => {
+    if (Array.isArray(v)) {
+      for (const x of v) walk(x);
+      return;
+    }
+    if (v === null || typeof v !== "object") return;
+    for (const [key, x] of Object.entries(v as Record<string, unknown>)) {
+      if (key === "session_id" && typeof x === "string" && SESSION_ID_FORM.test(x)) out.add(x);
+      else walk(x);
+    }
+  };
+  walk(value);
+  return out;
+}
+
+/** The evidence route's answer for one session the owner's receipt cites. */
+async function evidenceAnswer(document: Uint8Array, sessionId: string, deps: ReceiptRouteDeps): Promise<Response> {
+  const notFound = (code: string, message: string): Response => aciJson(404, { error: { type: "not_found", code, message } }, deps.keysetDigest);
+  if (!SESSION_ID_FORM.test(sessionId) || !citedSessions(document).has(sessionId)) {
+    return notFound("upstream_session_not_found", "This receipt cites no attested upstream session with this id.");
+  }
+  const evidence = deps.evidence ?? null;
+  if (evidence === null || !evidence.serve) {
+    return notFound(FIDES_EVIDENCE_NOT_SERVED, "This entry does not serve upstream verification evidence.");
+  }
+  const notKept = (): Response => notFound(FIDES_EVIDENCE_NOT_KEPT, "No verification evidence is kept for this session (fides evidence is kept for about a month).");
+  try {
+    const text = await evidence.record(sessionId);
+    if (text === null) return notKept();
+    let raw: unknown = null;
+    try {
+      raw = parsePlain(text);
+    } catch {
+      raw = null;
+    }
+    const record = parseFidesEvidenceRecord(raw);
+    if (record === null || record.session_id !== sessionId) return evidenceUnavailable(deps.keysetDigest);
+    const names = [...new Set([record.allowlist, record.evidence, record.tdx_collateral, ...record.rims.map((r) => r.sha256), ...record.ocsp.map((o) => o.sha256)])];
+    const pieces = new Map<string, Uint8Array>();
+    let bytes = 0;
+    for (let i = 0; i < names.length; i += EVIDENCE_GET_MAX_PIECES) {
+      const asked = names.slice(i, i + EVIDENCE_GET_MAX_PIECES);
+      const got = await evidence.pieces(asked);
+      for (const sha256 of asked) {
+        const piece = got.get(sha256);
+        // The record outlives a piece by at most a day at the end of its month: that is no longer kept, not a fault. On a
+        // younger session it is lost storage; the line's age tells the two apart.
+        if (piece === undefined) {
+          emitStructuredLog(laneSafeLog({ level: "warn", event: "fides_evidence_piece_lapsed", age_days: Math.floor((deps.clock() - record.nonce_sent_at_ms) / 86_400_000) }), {
+            stream: "warn",
+          });
+          return notKept();
+        }
+        bytes += piece.byteLength;
+        if (bytes > FIDES_EVIDENCE_LIMITS.MAX_BUNDLE_BYTES) return evidenceUnavailable(deps.keysetDigest);
+        pieces.set(sha256, piece);
+      }
+    }
+    const headers = new Headers(aciHeaders(deps.keysetDigest));
+    headers.set("content-type", "application/json; charset=utf-8");
+    headers.set("cache-control", "no-store");
+    return new Response(serializeFidesEvidenceBundle(record, pieces), { status: 200, headers });
+  } catch {
+    return receiptLookupUnavailable(deps.keysetDigest);
+  }
+}
+
+function evidenceUnavailable(keysetDigest: string): Response {
+  return aciJson(502, { error: { type: "api_error", code: "fides_evidence_unavailable", message: "The evidence kept for this session could not be read whole." } }, keysetDigest);
 }
 
 /** A stored copy's peer attempt: its inner receipt, null when the outer receipt named none, 502 when the copy lacks it. */
-function recalledPeerAnswer(peer: RecalledPeer, keysetDigest: string): Response {
-  if (peer.receipt !== null || peer.inner === null) return peerAnswer(peer, peer.receipt, keysetDigest);
-  return peerError(502, "peer_receipt_unavailable", "The stored copy of this receipt does not hold this attempt's inner receipt.", keysetDigest);
+async function recalledPeerAnswer(peer: RecalledPeer, deps: PeerAnswerDeps): Promise<Response> {
+  if (peer.receipt !== null || peer.inner === null) return peerAnswer(peer, peer.receipt, deps);
+  return peerError(502, "peer_receipt_unavailable", "The stored copy of this receipt does not hold this attempt's inner receipt.", deps.keysetDigest);
 }
 
 /** A receipt document's bytes, as signed (a stored copy's, which `receiptResponse` serves from memory). */
@@ -294,8 +452,18 @@ export async function late(entry: StoredReceipt, peer: StoredPeerAttempt, deps: 
   return bytes;
 }
 
-/** The 200 answer: the inner receipt as its JCS bytes, so its SHA-256 is the digest the outer receipt names. */
-function peerAnswer(peer: Pick<StoredPeerAttempt, "n" | "attestation">, receipt: Uint8Array | null, keysetDigest: string): Response {
+type PeerAnswerDeps = Pick<ReceiptRouteDeps, "keysetDigest" | "namesStackRelease">;
+
+/**
+ * The 200 answer: the inner receipt as its JCS bytes, so its SHA-256 is the digest the outer receipt names; or 410 for one
+ * the entry withholds (peer-withheld.ts), wherever its bytes came from.
+ */
+async function peerAnswer(peer: Pick<StoredPeerAttempt, "n" | "attestation">, receipt: Uint8Array | null, deps: PeerAnswerDeps): Promise<Response> {
+  const { keysetDigest } = deps;
+  const verdict = receipt === null ? "served" : peerReceiptVerdict(receipt);
+  const served = verdict === "by_release" ? await keepsRule(peer.attestation.report, deps.namesStackRelease ?? (async () => null)) : verdict === "served";
+  if (served === null) return peerError(503, "receipt_lookup_unavailable", "Gray could not serve this attempt's inner receipt just now. Ask again after Retry-After seconds.", keysetDigest, { "retry-after": "1" });
+  if (!served) return peerError(410, PEER_RECEIPT_WITHHELD, "Gray withholds this attempt's inner receipt. This receipt still names its digest, and asking again returns the same answer.", keysetDigest);
   const { report, nonce, tlsSpkiSha256, host, relayId } = peer.attestation;
   const attestation = toJsonString({ report, nonce, tls_spki_sha256: tlsSpkiSha256, host, relay_id: relayId } as unknown as Json);
   const body = `{"n":${peer.n},"attestation":${attestation},"receipt":${receipt === null ? "null" : new TextDecoder().decode(receipt)}}`;

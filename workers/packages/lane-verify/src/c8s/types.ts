@@ -42,11 +42,16 @@ export type C8sVerifyFailureCode = (typeof C8S_VERIFY_FAILURE_CODES)[number];
 export const C8S_LIMITS = Object.freeze({
   MAX_ATTEST_LB_BYTES: 512 * 1024,
   MAX_CA_EVIDENCE_BYTES: 1024 * 1024,
+  /** Pages of one read. A reader holds one page at a time (`extendPublishedChain`), so no total in bytes is needed. */
   MAX_LOG_PAGES: 64,
   MAX_LOG_PAGE_BYTES: 8 * 1024 * 1024,
-  MAX_LOG_TOTAL_BYTES: 8 * 1024 * 1024,
   MAX_LOG_ENTRY_BYTES: 2 * 1024 * 1024,
   MAX_LOG_ENTRIES: 4096,
+  /** What a front door (C8s v0.144.0) puts in one page: it starts another past either, and always sends one entry. */
+  SERVED_PAGE_ENTRIES: 32,
+  SERVED_PAGE_BYTES: 4 * 1024 * 1024,
+  /** Worker images one chain may pin at a time: a rolling upgrade needs two. */
+  MAX_NODE_IMAGES: 4,
   MAX_ALLOWLIST_BYTES: 2 * 1024 * 1024,
   MAX_ROUTES_BYTES: 4 * 1024 * 1024,
   MAX_TA_MANIFEST_BYTES: 256 * 1024,
@@ -139,6 +144,26 @@ export interface C8sTdxMeasurements {
   readonly rtmr3: string;
 }
 
+/** How much of a limit that ends verification is used. Such a use only grows: the log for good, a journal until its node boots. */
+export interface C8sLimitUse {
+  readonly limit: "log_pages" | "log_entries" | "measured_policies";
+  readonly used: number;
+  readonly max: number;
+}
+
+/** One worker image the chain pins in force. */
+export interface C8sNodeImageFact {
+  /** The operator's own name for it. */
+  readonly name: string;
+  readonly mrtd: string;
+  readonly rtmr1: string;
+  readonly rtmr2: string;
+  /** The signed C8s release it is the worker image of (known-images.ts), or null when nobody has compared it. */
+  readonly release: string | null;
+  /** Whether the front door's quote shows this image. Of the others no quote was seen: the operator's pin is all there is. */
+  readonly frontDoor: boolean;
+}
+
 /** Exact cryptographic facts proved by a passing C8s verification. */
 export interface VerifiedC8sSessionFacts {
   readonly verifierVersion: string;
@@ -163,6 +188,9 @@ export interface VerifiedC8sSessionFacts {
   readonly frontDoorWorkload: string;
   readonly allowlistVersion: string;
   readonly nodeImageMeasurements: C8sTdxMeasurements;
+  /** Every worker image pinned in force, at most `C8S_LIMITS.MAX_NODE_IMAGES`. */
+  readonly nodeImages: readonly C8sNodeImageFact[];
+  readonly limits: readonly C8sLimitUse[];
   readonly taMeasurements: C8sTdxMeasurements;
   readonly taIssuedAtSecs: number;
   readonly taTcbStatus: string;

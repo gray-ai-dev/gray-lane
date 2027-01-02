@@ -175,6 +175,13 @@ function inputMediaUsageOf(node: Node | undefined): VideoInputMediaUsage | undef
     ...(input_seconds === undefined ? {} : { input_seconds }),
   };
 }
+/**
+ * The seconds of reference video a provider reports: `input_video_seconds`, or, where no reference audio is priced beside
+ * it, its one count of input seconds. What a job settles by and what the listing check wants, one rule.
+ */
+export function reportedVideoSeconds(usage: VideoInputMediaUsage | undefined, audioPriced: boolean): number | undefined {
+  return usage?.input_video_seconds ?? (audioPriced ? undefined : usage?.input_seconds);
+}
 /** A span of the object's text to replace: `[start, end)` with `text`. */
 interface Edit {
   readonly start: number;

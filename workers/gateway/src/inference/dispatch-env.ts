@@ -11,6 +11,7 @@ import { accountBlockIsolate, blockGates } from "../account-blocks.ts";
 import { type StreamTimers, platformTimers } from "../client.ts";
 import { isolateSoftCapacity, resolveCongestionMode } from "../declines.ts";
 import { type BlockGates, type DispatchEnv, type DispatchPlan, Dispatcher, skipLabel } from "../dispatcher.ts";
+import { operatorLockOf } from "../parse.ts";
 import { type ShardChoice, acquirePermit, otherShard, releasePermit, releaseRetry, reserveRetry, settledWithin, shardFor } from "../endpoints.ts";
 import { settleHead } from "../plan-order.ts";
 import { planPreference } from "../preference.ts";
@@ -18,6 +19,7 @@ import { rankKey, shardRestView } from "../rests.ts";
 import { type Route, type UtilityAsk, afterDeclineAsk, estimateOf, failoverAsk, noteEstimates, orderedOf, rankDetailed, rankKeyOf, rankUtility, rankedWith, routeProbeLeases, unselectedOf, utilityRoutesOf, withinBound } from "../routes.ts";
 import { withoutNewProbes } from "../unfunded.ts";
 import { EARLY_PROBE_REASON, earlyProbeRoute } from "./early-probe.ts";
+import { coverRoute } from "./hold-cover.ts";
 import { MAX_CANDIDATES } from "../sinks.ts";
 import type { RouteRecord } from "../snapshot.ts";
 import { permitKey } from "./attempt-pure.ts";
@@ -190,6 +192,7 @@ export function dispatchPlan(run: DispatchEnvRun, o: Dispatch): DispatchPlan {
     otherOperators: preference.allowsOtherOperators(),
     order: preference.order,
     scope: o.scope,
+    searchOnly: o.searchOnly,
     clientRetrying: clientRetrying(run.request.headers.get("x-stainless-retry-count")),
     stream: run.facts.stream === true,
     issued: (route) => run.facts.issuedRoutes.has(route.record.endpointId),
@@ -197,8 +200,10 @@ export function dispatchPlan(run: DispatchEnvRun, o: Dispatch): DispatchPlan {
     blocks: modelBlockGates(run, o.canonical.model),
     steered: run.routing.steeredAway,
     accountPool: (route) => laneAccountPool(run, route),
-    lockOperatorOnDial: o.parsed.accountBoundState ? "always" : o.parsed.opaqueProviderState ? "unless_no_work" : null,
+    lockOperatorOnDial: operatorLockOf(o.parsed),
     continuationPinned: run.admitting.pinned,
+    // Off in production until the follow-up hardens signature specificity and repeated-stop circuit blame.
+    corroborateAmbiguousForbidden: run.deps.corroborateAmbiguousForbidden === true,
   };
 }
 
@@ -266,7 +271,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
   const breakerRefused = (route: Route, acquired: Extract<HeadPermit, { readonly ok: false }>): void => {
     // Every refusal of a first call's permit, by its own reason, for the soak's `route_refusal` points: the route, its
     // rank key and the routing group of the ranking that asked.
-    run.routing.routeRefusals.push({ endpointId: route.record.endpointId, rankKey: rankKeyOf(route.record, run.facts.stream === true, rankRegion(run, route.record)), group: run.routing.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
+    run.routing.routeRefusals.push({ endpointId: route.record.endpointId, protocol: route.record.protocol, rankKey: rankKeyOf(route.record, run.facts.stream === true, rankRegion(run, route.record)), group: run.routing.routingGroup, reason: acquired.reason, atMs: clock(), borrowing: acquired.borrowing });
     if (acquired.reason === "busy" && acquired.retryAfterMs !== null) run.admitting.rebuildingEnds = Math.min(run.admitting.rebuildingEnds ?? Number.POSITIVE_INFINITY, clock() + acquired.retryAfterMs);
     if (acquired.reason !== "breaker_recovering" && acquired.reason !== "breaker_open" && acquired.reason !== "resting" && acquired.reason !== "relay_decline_rest") return;
     const rawEnds = acquired.awaitedMs ?? acquired.retryAfterMs;
@@ -304,7 +309,12 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
       pendingPermitSkip = null;
       run.admitting.modelPasses += 1;
       if (d.tried.declinedAttempts > 0 || permit?.permit_reason === "resting") {
-        run.admitting.skippedRoutes.push({ endpointId: route.record.endpointId, reason: permit?.permit_reason ?? "circuit" });
+        const skipReason = permit?.permit_reason ?? "circuit";
+        run.admitting.skippedRoutes.push({
+          endpointId: route.record.endpointId,
+          reason: skipReason,
+          ...(skipReason === "resting" || skipReason === "breaker_open" || skipReason === "breaker_recovering" ? { protocol: route.record.protocol } : {}),
+        });
       }
       noteDispatchSkip(run, permit ?? { endpointId: route.record.endpointId, step: "permit", reason: "circuit", priority: 0 });
       abandonLease(run, route);
@@ -393,7 +403,11 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
           for (const r of remaining) {
             const resting = rests(rankKeyOf(r.record, stream, rankRegion(run, r.record)), rankedAt) !== undefined;
             const reason = resting ? "resting" : "circuit";
-            run.admitting.skippedRoutes.push({ endpointId: r.record.endpointId, reason });
+            run.admitting.skippedRoutes.push({
+              endpointId: r.record.endpointId,
+              reason,
+              ...(resting ? { protocol: r.record.protocol } : {}),
+            });
             noteDispatchSkip(run, {
               endpointId: r.record.endpointId,
               step: "permit",
@@ -487,7 +501,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         const prevT = run.facts.translation;
         const prevCap = run.facts.translationCap;
         pool.activateForAttempt(run, built.state);
-        const over = await overRequestLimit(run, o, built.state.prepared, route);
+        const over = await overRequestLimit(run, o, built.state.prepared, route, answerDeadline);
         if (over) {
           run.facts.translation = prevT;
           run.facts.translationCap = prevCap;
@@ -495,7 +509,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         }
         return null;
       }
-      return (await overRequestLimit(run, o, prepared, route)) ? "request_body_limit" : null;
+      return (await overRequestLimit(run, o, prepared, route, answerDeadline)) ? "request_body_limit" : null;
     },
     // The confidential lane's relay policy runs after the route is chosen and before its permit (design v2 §C.5,
     // B7). A relay without an accepted policy is passed over, exactly like one whose scheduler has no account (F2
@@ -552,6 +566,11 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
         if (earlyAsked) d.consumeEarlyProbe(route.record.endpointId, acquired.ok);
       }
       if (acquired.ok) {
+        // The permit first, then the hold: a route that is full or resting costs no raise.
+        if (!(await coverRoute(run, route, answerDeadline))) {
+          run.ctx.waitUntil(releasePermit(run.io.endpoints, run.deps.region, acquired.permit, unsentOutcome(acquired.permit), false));
+          return { ok: false, label: "hold_raise_refused" };
+        }
         const estimate = estimateOf(run.routing.estimates, route.record, run.facts.stream === true, run.rankRegionOf);
         return { ok: true, acquired: { route, permit: acquired.permit, group: run.routing.routingGroup, ranked: run.routing.ranked, ...(estimate === undefined ? {} : { estimate }) } };
       }
@@ -579,7 +598,7 @@ export function dispatchEnv(run: DispatchEnvRun, d: Dispatcher, o: Dispatch, pre
           priority: label === "circuit" ? 0 : 3,
         };
       }
-      return { ok: false, label, facts: { borrowing: acquired.borrowing, shard: acquired.shardChoice, why: acquired.reason, ...(acquired.elsewhere === true ? { elsewhere: true } : {}) }, ...(label === "circuit" ? { circuit: true as const } : {}) };
+      return { ok: false, label, facts: { borrowing: acquired.borrowing, shard: acquired.shardChoice, why: acquired.reason, retryAfterMs: acquired.retryAfterMs, ...(acquired.elsewhere === true ? { elsewhere: true } : {}) }, ...(label === "circuit" ? { circuit: true as const } : {}) };
     },
     // The route's circuit or a rest, as its shard says, of a route about to be passed over for another reason: its
     // permit asked for (the head's, asked beside admission, when it is the head) and given back unsent. A lane route

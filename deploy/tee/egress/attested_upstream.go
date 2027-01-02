@@ -52,6 +52,12 @@ const (
 	c8sExpectRouteHeader     = "X-C8s-Expect-Route"
 	c8sExpectAllowlistHeader = "X-C8s-Expect-Allowlist"
 
+	// Cache-scope isolation header explicitly validated and forwarded only on pinned /attested/<id>/<path>
+	// inference requests (never on /attested/attest/*). Response echo header passes from upstream to entry
+	// on inference responses and is stripped on /attested/attest/* responses.
+	cacheScopeHeader       = "X-Gray-Cache-Scope"
+	cacheScopeSha256Header = "X-Gray-Cache-Scope-Sha256"
+
 	// Fixed request-log route names: no id, host, path, query or digest reaches a log line.
 	attestedControlLogName = "/v1/attested/pins"
 	attestedAttestLogName  = "/attested/attest"
@@ -66,7 +72,7 @@ const (
 	attestedPinMaxTTL = time.Hour
 	// attestedMaxIdlePerPin bounds idle keep-alive connections per pinned upstream transport.
 	attestedMaxIdlePerPin = 8
-	// attestedAttestMaxResponseBytes matches C8S_LIMITS.MAX_LOG_BYTES (8 MiB) so an unverified attest
+	// attestedAttestMaxResponseBytes matches C8S_LIMITS.MAX_LOG_PAGE_BYTES (8 MiB, one page of the log) so an unverified attest
 	// endpoint cannot stream unbounded bytes into egress or the entry.
 	attestedAttestMaxResponseBytes = int64(8 << 20)
 	// attestedMaxConcurrentAttests caps simultaneous unpooled attest-mode fetches.
@@ -76,6 +82,7 @@ const (
 var (
 	errAttestedLeafMismatch = errors.New("attested upstream TLS leaf certificate does not match pinned SHA-256")
 	errAttestedNoLeaf       = errors.New("attested upstream presented no TLS leaf certificate")
+	errAttestedReplay       = errors.New("part of the attested request already went out: it is not sent again")
 	errAttestedPinExpired   = errors.New("attested upstream pin expired before TLS handshake completed")
 )
 
@@ -293,6 +300,8 @@ type attestedConn struct {
 	net.Conn
 	leaf    [sha256.Size]byte
 	written atomic.Int64
+	// stamp is the header that names leaf on the answer: attestedLeafHeader unless set (fides_tunnel.go).
+	stamp string
 }
 
 func (c *attestedConn) Write(p []byte) (int, error) {
@@ -302,6 +311,9 @@ func (c *attestedConn) Write(p []byte) (int, error) {
 }
 
 type attestedTrace struct {
+	// answered: the first byte of an answer came.
+	answered atomic.Bool
+
 	mu    sync.Mutex
 	conns []*attestedConn
 	bases []int64
@@ -309,6 +321,7 @@ type attestedTrace struct {
 
 func (t *attestedTrace) clientTrace() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
+		GotFirstResponseByte: func() { t.answered.Store(true) },
 		GotConn: func(info httptrace.GotConnInfo) {
 			conn, ok := info.Conn.(*attestedConn)
 			if !ok {
@@ -351,10 +364,56 @@ func writeAttestedRefusal(w http.ResponseWriter, code string, sent bool) {
 	writeRefusal(w, code)
 }
 
+// isValidCacheScopeToken returns true iff v is exactly 22 unpadded base64url ASCII characters ([A-Za-z0-9_-]{22}).
+func isValidCacheScopeToken(v string) bool {
+	if len(v) != 22 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// extractValidatedCacheScope validates any X-Gray-Cache-Scope caller header on pinned inference routes
+// before stripAttestedCallerHeaders runs. Absent returns ("", true). Rejects underscore-smuggled names,
+// repeated headers, or tokens failing [A-Za-z0-9_-]{22} fail-closed with ("", false).
+func extractValidatedCacheScope(header http.Header) (string, bool) {
+	var found string
+	seen := 0
+	for name, values := range header {
+		norm := strings.ReplaceAll(strings.ToLower(name), "_", "-")
+		if norm != "x-gray-cache-scope" {
+			continue
+		}
+		if strings.Contains(name, "_") {
+			return "", false
+		}
+		for _, v := range values {
+			seen++
+			if seen > 1 {
+				return "", false
+			}
+			found = v
+		}
+	}
+	if seen == 0 {
+		return "", true
+	}
+	if !isValidCacheScopeToken(found) {
+		return "", false
+	}
+	return found, true
+}
+
 // stripAttestedCallerHeaders deletes every caller-supplied header whose name, lowercased with '_'
 // normalized to '-', begins with "x-c8s-" or "x-gray-". This prevents header-smuggling via underscore
-// variants (such as X_c8s_expect_route) and guarantees no internal X-Gray-* header leaves the CVM toward
-// an external attested upstream.
+// variants (such as X_c8s_expect_route or X_gray_cache_scope_sha256) and guarantees no unvalidated
+// internal X-Gray-* header leaves the CVM toward an external attested upstream.
 func stripAttestedCallerHeaders(header http.Header) {
 	for name := range header {
 		norm := strings.ReplaceAll(strings.ToLower(name), "_", "-")
@@ -431,7 +490,15 @@ func (s *server) serveAttested(rec *responseRecorder, r *http.Request, entry *re
 	}
 
 	header := outboundHeader(r.Header)
+	scopeToken, scopeOK := extractValidatedCacheScope(header)
+	if !scopeOK {
+		refuse(errAttestedHeaderRefused)
+		return
+	}
 	stripAttestedCallerHeaders(header)
+	if scopeToken != "" {
+		header.Set(cacheScopeHeader, scopeToken)
+	}
 	header.Set(c8sExpectRouteHeader, "sha256:"+pin.routeDigest)
 	if pin.allowlistDigest != "" {
 		header.Set(c8sExpectAllowlistHeader, "sha256:"+pin.allowlistDigest)
@@ -526,40 +593,18 @@ func validBase64URLNonceQuery(query string) bool {
 	return true
 }
 
-// validC8sLogQuery accepts only optional non-negative decimal integer `after` and `limit` query parameters,
-// each appearing at most once, with no unknown keys or empty segments.
+// validC8sLogQuery accepts exactly `from=<seq>`, a decimal of at most 19 digits: the first entry a log page should hold.
 func validC8sLogQuery(query string) bool {
-	var seenAfter, seenLimit bool
-	parts := strings.Split(query, "&")
-	if len(parts) == 0 || len(parts) > 2 {
+	seq, ok := strings.CutPrefix(query, "from=")
+	if !ok || len(seq) == 0 || len(seq) > 19 {
 		return false
 	}
-	for _, part := range parts {
-		k, v, ok := strings.Cut(part, "=")
-		if !ok || len(v) == 0 || len(v) > 19 {
-			return false
-		}
-		for i := 0; i < len(v); i++ {
-			if v[i] < '0' || v[i] > '9' {
-				return false
-			}
-		}
-		switch k {
-		case "after":
-			if seenAfter {
-				return false
-			}
-			seenAfter = true
-		case "limit":
-			if seenLimit {
-				return false
-			}
-			seenLimit = true
-		default:
+	for i := 0; i < len(seq); i++ {
+		if seq[i] < '0' || seq[i] > '9' {
 			return false
 		}
 	}
-	return seenAfter || seenLimit
+	return true
 }
 
 func (s *server) forwardAttested(
@@ -601,6 +646,17 @@ func (s *server) forwardAttested(
 	} else if letGo != nil {
 		sent = newSentBody(body, letGo)
 		sent.attach(outReq)
+		// net/http sends again by itself, on another connection, when a pooled one ends early; with an Idempotency-Key
+		// header also after bytes went out. Only a request of which nothing went may do that: anything else is a new
+		// request, which the entry judges by a proof of its own. (After an answer began, only the client's look at a
+		// redirect asks for the body; CheckRedirect ends that.)
+		again := outReq.GetBody
+		outReq.GetBody = func() (io.ReadCloser, error) {
+			if trace.sent() && !trace.answered.Load() {
+				return nil, errAttestedReplay
+			}
+			return again()
+		}
 		body = nil
 	}
 
@@ -632,8 +688,16 @@ func (s *server) forwardAttested(
 		return
 	}
 
-	for _, name := range []string{egressHeader, ownAnswerHeader, attestedLeafHeader} {
+	for _, name := range []string{egressHeader, ownAnswerHeader, attestedLeafHeader, attestedSpkiHeader} {
 		resp.Header.Del(name)
+	}
+	if attestMode {
+		for name := range resp.Header {
+			norm := strings.ReplaceAll(strings.ToLower(name), "_", "-")
+			if norm == "x-gray-cache-scope" || strings.HasPrefix(norm, "x-gray-cache-scope-") {
+				resp.Header.Del(name)
+			}
+		}
 	}
 	stripHopByHop(resp.Header)
 
@@ -652,7 +716,11 @@ func (s *server) forwardAttested(
 
 	rec.relayed = true
 	copyHeader(rec.Header(), resp.Header)
-	rec.Header().Set(attestedLeafHeader, hex.EncodeToString(conn.leaf[:]))
+	stamp := attestedLeafHeader
+	if conn.stamp != "" {
+		stamp = conn.stamp
+	}
+	rec.Header().Set(stamp, hex.EncodeToString(conn.leaf[:]))
 	rec.WriteHeader(resp.StatusCode)
 
 	controller := http.NewResponseController(rec)

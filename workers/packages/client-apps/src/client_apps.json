@@ -455,6 +455,216 @@
       ]
     },
     {
+      "id": "pi",
+      "name": "pi",
+      "kind": "app",
+      "sources": [
+        "github.com/badlogic/pi-mono@32ce1851c852 packages/coding-agent/src/core/client-identity.ts:21-28 (client: pi-coding-agent, attribution: pi / https://pi.dev)",
+        "github.com/badlogic/pi-mono@32ce1851c852 packages/ai/src/utils/identity.ts:27, 43-54, 84-104, 172-177 (OpenRouter headers and first-party pi/<version> (...) pi-coding-agent User-Agent)",
+        "npm @earendil-works/pi-coding-agent@1.12.0 package/dist/utils/pi-user-agent.js:2-4",
+        "npm @mariozechner/pi-coding-agent@0.73.1 package/dist/core/sdk.js:27-47 (HTTP-Referer, X-OpenRouter-Title, and User-Agent: pi-coding-agent on Cloudflare)"
+      ]
+    },
+    {
+      "id": "swe-agent",
+      "name": "SWE-agent",
+      "kind": "app",
+      "sources": [
+        "github.com/SWE-agent/SWE-agent@3ea751c087f3 sweagent/agent/models.py:716-719 (User-Agent: swe-agent/<version>)",
+        "pypi mini-swe-agent@3.1.0 minisweagent/models/requesty_model.py:82-86 (HTTP-Referer, X-Title)"
+      ]
+    },
+    {
+      "id": "gptme",
+      "name": "gptme",
+      "kind": "app",
+      "sources": [
+        "github.com/gptme/gptme@c195f52104fa gptme/llm/constants.py:13-15 (pypi gptme@0.40.2; OpenRouter X-Title, HTTP-Referer)",
+        "pypi gptme@0.40.2 gptme/llm/llm_openai.py:1819-1840 (User-Agent: gptme/<version> on opencode-go)",
+        "pypi gptme@0.40.2 gptme/llm/llm_openai_subscription.py:747-752 (originator: gptme)"
+      ]
+    },
+    {
+      "id": "kode",
+      "name": "Kode",
+      "kind": "app",
+      "sources": [
+        "github.com/shareAI-lab/Kode-CLI@2b8a532ce9a7 packages/core/src/utils/http.ts:9 and packages/core/src/constants/product.ts:4 (kode/<version>)",
+        "npm @shareai-lab/kode@2.2.1 package/dist/llm-UOFQFV5R.js:100, 1784, 1859, 2102, 2407"
+      ]
+    },
+    {
+      "id": "letta-code",
+      "name": "Letta Code",
+      "kind": "app",
+      "sources": [
+        "github.com/letta-ai/letta-code@5cc95e7b97d3 src/backend/api/client.ts:128-129 and src/backend/api/http-headers.ts:10-11 (letta-code/<version>, X-Letta-Source)",
+        "github.com/letta-ai/letta-code@5cc95e7b97d3 src/backend/dev/pi-provider-registry.ts:179-182 (X-OpenRouter-Title, HTTP-Referer)",
+        "npm @letta-ai/letta-code@0.34.123 package/letta.js"
+      ]
+    },
+    {
+      "id": "agent-zero",
+      "name": "Agent Zero",
+      "kind": "app",
+      "sources": [
+        "github.com/agent0ai/agent-zero@a6e41ca5330a conf/model_providers.yaml:202-203, 310-311 (X-Title, HTTP-Referer)",
+        "github.com/agent0ai/agent-zero@a6e41ca5330a plugins/_oauth/helpers/codex.py:550, 600-607 (User-Agent: agent-zero/<version>)"
+      ]
+    },
+    {
+      "id": "nanobot",
+      "name": "nanobot",
+      "kind": "app",
+      "sources": [
+        "github.com/HKUDS/nanobot@6847c70b0e99 nanobot/providers/openai_compat_provider.py:86-88 (pypi nanobot-ai@0.5.1; X-OpenRouter-Title, HTTP-Referer)",
+        "github.com/HKUDS/nanobot@6847c70b0e99 nanobot/providers/github_copilot_provider.py:39, 63 (User-Agent: nanobot/<version>)"
+      ]
+    },
+    {
+      "id": "astrbot",
+      "name": "AstrBot",
+      "kind": "app",
+      "sources": [
+        "github.com/AstrBotDevs/AstrBot@fa267541361f astrbot/core/provider/headers.py:3, 16 (pypi astrbot@4.30.5; astrbot/<version>)",
+        "github.com/AstrBotDevs/AstrBot@fa267541361f astrbot/core/provider/sources/openrouter_source.py:20-23 (X-Title, X-OpenRouter-Title, HTTP-Referer)"
+      ]
+    },
+    {
+      "id": "shelley",
+      "name": "Shelley",
+      "kind": "app",
+      "sources": [
+        "github.com/boldsoftware/shelley@63cd69514a72 llm/llmhttp/llmhttp.go:37, 207-223 (User-Agent, Shelley-Request-Id, X-OpenRouter-Title, HTTP-Referer)",
+        "github.com/boldsoftware/shelley@63cd69514a72 version/version.go:100-106 (Shelley or Shelley/<commit>)"
+      ]
+    },
+    {
+      "id": "strix",
+      "name": "Strix",
+      "kind": "app",
+      "sources": [
+        "github.com/usestrix/strix@1435efc26a73 strix/config/models.py:1028-1034 (pypi strix-agent@1.8.1; HTTP-Referer, X-Title on LiteLLM requests)"
+      ]
+    },
+    {
+      "id": "snow-cli",
+      "name": "Snow CLI",
+      "kind": "app",
+      "sources": [
+        "github.com/MayDay-wpf/snow-cli@26d9f09f27fa source/utils/core/version.ts:48-60 and source/utils/core/proxyUtils.ts:324-365 (User-Agent: snow-cli/<version>)",
+        "github.com/MayDay-wpf/snow-cli@26d9f09f27fa source/api/chat.ts:799 (x-snow header on every LLM endpoint)"
+      ]
+    },
+    {
+      "id": "void",
+      "name": "Void",
+      "kind": "app",
+      "sources": [
+        "github.com/voideditor/void@d8f4aa818d53 apps/desktop/src/main/identity.ts:5-6 and apps/desktop/src/main/providers/connections.ts:36-46, 57-58, 73-77 (X-OpenRouter-Title, X-Title, HTTP-Referer, X-Client-Name)"
+      ]
+    },
+    {
+      "id": "plandex",
+      "name": "Plandex",
+      "kind": "app",
+      "sources": [
+        "github.com/plandex-ai/plandex@e2d772072efa app/server/model/client.go:534-537 (OpenRouter HTTP-Referer, X-Title)"
+      ]
+    },
+    {
+      "id": "pearai",
+      "name": "PearAI",
+      "kind": "app",
+      "sources": [
+        "github.com/trypear/pearai-submodule@51eceef62a90 core/llm/llms/OpenRouter.ts:13-19 (OpenRouter HTTP-Referer, X-Title)"
+      ]
+    },
+    {
+      "id": "augment",
+      "name": "Augment",
+      "kind": "app",
+      "sources": [
+        "npm @augmentcode/auggie@1.3.1 package/auggie-v2.mjs (User-Agent: augment.cli/<version>/<subtype>)"
+      ]
+    },
+    {
+      "id": "omo",
+      "name": "oh-my-openagent",
+      "kind": "app",
+      "sources": [
+        "github.com/code-yeongyu/oh-my-openagent@70505f9df590 packages/omo-native/bin/lib/engine-environment.js:110 and packages/omo-native/compiled-environment.ts:42 (User-Agent: omo/<version>)"
+      ]
+    },
+    {
+      "id": "cody",
+      "name": "Cody",
+      "kind": "app",
+      "sources": [
+        "github.com/sourcegraph/cody-public-snapshot@8e20ac6c1460 lib/shared/src/sourcegraph-api/client-name-version.ts:40-50 (User-Agent and X-Sourcegraph-API-Client-Name)",
+        "github.com/sourcegraph/cody-public-snapshot@8e20ac6c1460 agent/src/cli/command-models.ts:25-27 (cody-cli)"
+      ]
+    },
+    {
+      "id": "anythingllm",
+      "name": "AnythingLLM",
+      "kind": "app",
+      "sources": [
+        "github.com/Mintplex-Labs/anything-llm@14df84ade8d8 server/endpoints/utils.js:285-288 (User-Agent: AnythingLLM/<version>)",
+        "github.com/Mintplex-Labs/anything-llm@14df84ade8d8 server/utils/AiProviders/openRouter/index.js:60-61 (HTTP-Referer, X-Title)"
+      ]
+    },
+    {
+      "id": "librechat",
+      "name": "LibreChat",
+      "kind": "app",
+      "sources": [
+        "github.com/LibreChat-AI/LibreChat@94707095c46a packages/api/src/endpoints/openai/config.ts:277-285 (OpenRouter and Vercel AI Gateway HTTP-Referer, X-Title, X-OpenRouter-Title)"
+      ]
+    },
+    {
+      "id": "sillytavern",
+      "name": "SillyTavern",
+      "kind": "app",
+      "sources": [
+        "github.com/SillyTavern/SillyTavern@591f1ebe607e src/constants.js:370-388 and src/additional-headers.js:209-219, 284 (User-Agent: SillyTavern, X-Title, HTTP-Referer)"
+      ]
+    },
+    {
+      "id": "jan",
+      "name": "Jan",
+      "kind": "app",
+      "sources": [
+        "github.com/janhq/jan@49a84bdeaebd src-tauri/src/core/agent/request_headers.rs:66-73, 84 (User-Agent: Jan-Agent/<version>)",
+        "github.com/janhq/jan@49a84bdeaebd src-tauri/src/core/server/converters.rs:296-297 and src-tauri/src/core/cli/auth/providers.rs:167 (originator: jan, User-Agent: jan/<version>)"
+      ]
+    },
+    {
+      "id": "kelivo",
+      "name": "Kelivo",
+      "kind": "app",
+      "sources": [
+        "github.com/Chevey339/kelivo@2c9c19d3092f lib/core/services/api/provider_request_headers.dart:7-9, 105-111 (X-OpenRouter-Title, HTTP-Referer)",
+        "github.com/Chevey339/kelivo@2c9c19d3092f lib/core/services/auth/provider_oauth_adapter.dart:470-472, 594 (originator: kelivo, User-Agent: Kelivo)"
+      ]
+    },
+    {
+      "id": "rikkahub",
+      "name": "RikkaHub",
+      "kind": "app",
+      "sources": [
+        "github.com/rikkahub/rikkahub@87a1919018db ai/src/main/java/me/rerere/ai/util/Request.kt:44-48 (OpenRouter HTTP-Referer, X-Title)"
+      ]
+    },
+    {
+      "id": "aionui",
+      "name": "AionUi",
+      "kind": "app",
+      "sources": [
+        "github.com/iOfficeAI/AionUi@e108b6b56b1a packages/desktop/src/common/api/ClientFactory.ts:78-81, 129-132 (HTTP-Referer, X-Title)"
+      ]
+    },
+    {
       "id": "openai-python",
       "name": "OpenAI Python SDK",
       "kind": "library",
@@ -547,7 +757,8 @@
       "name": "pi agent library",
       "kind": "library",
       "sources": [
-        "npm @earendil-works/pi-ai@1.0.0 dist/utils/pi-user-agent.js (used by pi and by Cherry Studio's pi runtime)"
+        "npm @earendil-works/pi-ai@1.0.0 dist/utils/pi-user-agent.js (used by pi and by Cherry Studio's pi runtime)",
+        "github.com/badlogic/pi-mono@32ce1851c852 packages/ai/src/utils/identity.ts:43-54, 172-177 (npm @earendil-works/pi-ai@1.12.0 dist/utils/identity.js:43-54, 116-121: pi/<version> (...) stripped of client name for third-party providers)"
       ]
     },
     {
@@ -636,6 +847,109 @@
       "kind": "library",
       "sources": [
         "RFC 9110 §10.1.5; browser-based clients (NextChat, Open WebUI direct connections) send the browser's own"
+      ]
+    },
+    {
+      "id": "oh-my-cpa",
+      "name": "Oh-My-CPA",
+      "kind": "library",
+      "sources": [
+        "github.com/WizisCool/oh-my-cpa@64af697b06d6 internal/cpa/gateway/types.go:24, 43-50 and internal/cpa/gateway/client.go:191-195 (User-Agent: Oh-My-CPA/<version>)"
+      ]
+    },
+    {
+      "id": "langchain",
+      "name": "LangChain",
+      "kind": "library",
+      "sources": [
+        "pypi langchain-anthropic@1.9.3 langchain_anthropic/chat_models.py:125, 2032-2034 (langchain-anthropic/<version>)",
+        "pypi langchain-google-genai@4.6.1 langchain_google_genai/_common.py:684-695 and chat_models.py:5001, 5008 (langchain-google-genai/<version>-...)",
+        "pypi langchain-openai@1.8.11 langchain_openai/chat_models/azure.py:722-724 (langchain-partner-python-azure-openai)",
+        "npm @langchain/openai@1.9.1 package/dist/utils/azure.js:89-96 and package/dist/chat_models/base.js:344 (langchainjs-openai/<version>, langchainjs-azure-openai/<version>)"
+      ]
+    },
+    {
+      "id": "llamaindex",
+      "name": "LlamaIndex",
+      "kind": "library",
+      "sources": [
+        "pypi llama-index-llms-anthropic@0.13.2 llama_index/llms/anthropic/base.py:93-108, 272 (User-Agent: llama-index/<version>)"
+      ]
+    },
+    {
+      "id": "pydantic-ai",
+      "name": "Pydantic AI",
+      "kind": "library",
+      "sources": [
+        "pypi pydantic-ai-slim@2.84.0 pydantic_ai/models/__init__.py:4815, 4992-5007 and pydantic_ai/_http.py:136 (User-Agent: pydantic-ai/<version>)",
+        "pypi pydantic-ai-slim@2.84.0 pydantic_ai/models/google.py:639 and pydantic_ai/models/mistral.py:551 (appended after google-genai-sdk or mistral-client-python)"
+      ]
+    },
+    {
+      "id": "mastra",
+      "name": "Mastra",
+      "kind": "library",
+      "sources": [
+        "npm @mastra/core@1.91.0 package/dist/netlify-16e50194.cjs:12632, 65170, 65422 (src/llm/model/gateways/constants.ts: User-Agent: mastra/<version>)"
+      ]
+    },
+    {
+      "id": "crewai",
+      "name": "CrewAI",
+      "kind": "library",
+      "sources": [
+        "pypi crewai@1.15.54 crewai/llms/providers/openai_compatible/completion.py:48-54 (OpenRouter HTTP-Referer)"
+      ]
+    },
+    {
+      "id": "agno",
+      "name": "Agno",
+      "kind": "library",
+      "sources": [
+        "pypi agno@3.3.6 agno/models/aimlapi/constants.py:8-12 and agno/models/aimlapi/aimlapi.py:42-46 (HTTP-Referer, X-Title)"
+      ]
+    },
+    {
+      "id": "autogen",
+      "name": "AutoGen",
+      "kind": "library",
+      "sources": [
+        "pypi autogen-ext@0.7.5 autogen_ext/models/openai/_openai_client.py:103, 109, 122-125 (User-Agent: autogen-python/<version>)"
+      ]
+    },
+    {
+      "id": "dspy",
+      "name": "DSPy",
+      "kind": "library",
+      "sources": [
+        "pypi dspy@3.5.1 dspy/clients/engines/litellm_engine.py:178 (User-Agent: DSPy/<version>)"
+      ]
+    },
+    {
+      "id": "dify",
+      "name": "Dify",
+      "kind": "library",
+      "sources": [
+        "github.com/langgenius/dify-official-plugins@5ae7c6622a17 models/openrouter/models/llm/llm.py:59-61 (OpenRouter HTTP-Referer, X-Title)"
+      ]
+    },
+    {
+      "id": "n8n",
+      "name": "n8n",
+      "kind": "library",
+      "sources": [
+        "npm @n8n/n8n-nodes-langchain@3.7.5 package/dist/credentials/VercelAiGatewayApi.credentials.js:34-35, 45-46 (HTTP-Referer, X-Title)",
+        "npm @n8n/n8n-nodes-langchain@3.7.5 package/dist/utils/custom-model-endpoint/context-headers.js:8-18 (x-n8n-workflow-id)",
+        "npm @n8n/n8n-nodes-langchain@3.7.5 package/dist/nodes/vendors/AlibabaCloud/actions/image/generate.operation.js:301 and package/dist/utils/host-env-guard.js:15 (User-Agent: n8n)"
+      ]
+    },
+    {
+      "id": "portkey",
+      "name": "Portkey",
+      "kind": "library",
+      "sources": [
+        "github.com/Portkey-AI/gateway@669825cbe89e src/providers/openrouter/api.ts:9-10, src/providers/cerebras/api.ts:8, src/providers/bytez/api.ts:12 (User-Agent, X-Title, HTTP-Referer)",
+        "npm portkey-ai@3.1.0 package/src/baseClient.ts:252 and pypi portkey-ai@2.3.4 portkey_ai/api_resources/base_client.py:546, 1261 (x-portkey-package-version)"
       ]
     },
     {
@@ -821,6 +1135,78 @@
       "family_replacement": "openhanako"
     },
     {
+      "regex": "^(pi-coding-agent)(?:/(\\d+)\\.(\\d+)\\.(\\d+))?(?:\\s|$)",
+      "family_replacement": "pi"
+    },
+    {
+      "regex": "^(pi)/(\\d+)\\.(\\d+)\\.(\\d+) \\([^)]*\\) pi-coding-agent(?:\\s|$)",
+      "family_replacement": "pi"
+    },
+    {
+      "regex": "^(swe-agent)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "swe-agent"
+    },
+    {
+      "regex": "^(gptme)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "gptme"
+    },
+    {
+      "regex": "^(kode)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "kode"
+    },
+    {
+      "regex": "^(letta-code)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "letta-code"
+    },
+    {
+      "regex": "^(agent-zero)/(?:v?(\\d+)\\.(\\d+)(?:\\.(\\d+))?|unknown)(?:\\s|$)",
+      "family_replacement": "agent-zero"
+    },
+    {
+      "regex": "^(nanobot)/(\\d+)\\.(\\d+)(?:\\.(\\d+))?",
+      "family_replacement": "nanobot"
+    },
+    {
+      "regex": "^(astrbot)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "astrbot"
+    },
+    {
+      "regex": "^(Shelley)(?:/(?:(\\d+)\\.(\\d+)\\.(\\d+)|[0-9a-f]{7,40}))?$",
+      "family_replacement": "shelley"
+    },
+    {
+      "regex": "^(snow-cli)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "snow-cli"
+    },
+    {
+      "regex": "^(augment\\.cli)/(\\d+)\\.(\\d+)\\.(\\d+)/",
+      "family_replacement": "augment"
+    },
+    {
+      "regex": "^(omo)/(\\d+)\\.(\\d+)\\.(\\d+)(?:[^/\\s]*)?(?:\\s|$)",
+      "family_replacement": "omo"
+    },
+    {
+      "regex": "^(cody-cli)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "cody"
+    },
+    {
+      "regex": "^(AnythingLLM)/(?:(\\d+)\\.(\\d+)\\.(\\d+)|unknown)(?:\\s|$)",
+      "family_replacement": "anythingllm"
+    },
+    {
+      "regex": "^(SillyTavern)(?:/(\\d+)\\.(\\d+)\\.(\\d+))?(?:\\s|$)",
+      "family_replacement": "sillytavern"
+    },
+    {
+      "regex": "^(Jan-Agent|jan)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "jan"
+    },
+    {
+      "regex": "^(Kelivo)(?:/(\\d+)\\.(\\d+)\\.(\\d+))?$",
+      "family_replacement": "kelivo"
+    },
+    {
       "regex": "^(?:Async)?(OpenAI)/Python (\\d+)\\.(\\d+)\\.(\\d+)",
       "family_replacement": "openai-python"
     },
@@ -857,12 +1243,20 @@
       "family_replacement": "anthropic-java"
     },
     {
+      "regex": "^(?:(?:google-genai-sdk|mistral-client-python|gl-python)/\\S+ )*(pydantic-ai)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "pydantic-ai"
+    },
+    {
       "regex": "^(google-genai-sdk)/(\\d+)\\.(\\d+)\\.(\\d+)",
       "family_replacement": "google-genai"
     },
     {
       "regex": "^(ai|ai-sdk/[a-z0-9-]+)/(\\d+)\\.(\\d+)\\.(\\d+)",
       "family_replacement": "vercel-ai-sdk"
+    },
+    {
+      "regex": "^(pi)/(\\d+)\\.(\\d+)\\.(\\d+) \\(",
+      "family_replacement": "pi-ai"
     },
     {
       "regex": "^(pi) \\(",
@@ -907,6 +1301,42 @@
     {
       "regex": "^(Java-http-client)/(\\d+)\\.(\\d+)\\.(\\d+)",
       "family_replacement": "java-http-client"
+    },
+    {
+      "regex": "^(Oh-My-CPA)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "oh-my-cpa"
+    },
+    {
+      "regex": "^(langchain-anthropic|langchain-google-genai|langchainjs(?:-azure)?-openai)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "langchain"
+    },
+    {
+      "regex": "^(langchain-partner-python-azure-openai)(?:\\s|$)",
+      "family_replacement": "langchain"
+    },
+    {
+      "regex": "^(llama-index)/(?:(\\d+)\\.(\\d+)\\.(\\d+)|unknown)(?:\\s|$)",
+      "family_replacement": "llamaindex"
+    },
+    {
+      "regex": "^(mastra)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "mastra"
+    },
+    {
+      "regex": "^(autogen-python)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "autogen"
+    },
+    {
+      "regex": "^(DSPy)/(\\d+)\\.(\\d+)\\.(\\d+)",
+      "family_replacement": "dspy"
+    },
+    {
+      "regex": "^(n8n)(?: \\(https://n8n\\.io\\))?$",
+      "family_replacement": "n8n"
+    },
+    {
+      "regex": "^(Portkey Gateway|portkey)/(\\d+)\\.(\\d+)(?:\\.(\\d+))?",
+      "family_replacement": "portkey"
     },
     {
       "regex": "^(Mozilla)/5\\.0 ",
@@ -1355,6 +1785,404 @@
         "https://mimo.xiaomi.com/coder/"
       ],
       "app": "mimo-code"
+    },
+    {
+      "header": "x-openrouter-title",
+      "equals": [
+        "pi"
+      ],
+      "app": "pi"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://pi.dev"
+      ],
+      "app": "pi"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "mini-swe-agent"
+      ],
+      "app": "swe-agent"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://github.com/SWE-agent/mini-swe-agent"
+      ],
+      "app": "swe-agent"
+    },
+    {
+      "header": "originator",
+      "equals": [
+        "gptme"
+      ],
+      "app": "gptme"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "gptme"
+      ],
+      "app": "gptme"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://github.com/gptme/gptme"
+      ],
+      "app": "gptme"
+    },
+    {
+      "header": "x-letta-source",
+      "equals": [
+        "letta-code"
+      ],
+      "app": "letta-code"
+    },
+    {
+      "header": "x-openrouter-title",
+      "equals": [
+        "Letta Code"
+      ],
+      "app": "letta-code"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://letta.com"
+      ],
+      "app": "letta-code"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "Agent Zero"
+      ],
+      "app": "agent-zero"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://agent-zero.ai/"
+      ],
+      "app": "agent-zero"
+    },
+    {
+      "header": "x-openrouter-title",
+      "equals": [
+        "nanobot"
+      ],
+      "app": "nanobot"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://github.com/HKUDS/nanobot"
+      ],
+      "app": "nanobot"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "AstrBot"
+      ],
+      "app": "astrbot"
+    },
+    {
+      "header": "x-openrouter-title",
+      "equals": [
+        "AstrBot"
+      ],
+      "app": "astrbot"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://github.com/AstrBotDevs/AstrBot"
+      ],
+      "app": "astrbot"
+    },
+    {
+      "header": "shelley-request-id",
+      "present": true,
+      "app": "shelley"
+    },
+    {
+      "header": "x-openrouter-title",
+      "equals": [
+        "Shelley"
+      ],
+      "app": "shelley"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://github.com/boldsoftware/shelley"
+      ],
+      "app": "shelley"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "Strix"
+      ],
+      "app": "strix"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://strix.ai"
+      ],
+      "app": "strix"
+    },
+    {
+      "header": "x-snow",
+      "present": true,
+      "app": "snow-cli"
+    },
+    {
+      "header": "x-openrouter-title",
+      "equals": [
+        "Void"
+      ],
+      "app": "void"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "Void"
+      ],
+      "app": "void"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://voideditor.com"
+      ],
+      "app": "void"
+    },
+    {
+      "header": "x-client-name",
+      "equals": [
+        "Void"
+      ],
+      "app": "void"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "Plandex"
+      ],
+      "app": "plandex"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://plandex.ai"
+      ],
+      "app": "plandex"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "pearai"
+      ],
+      "app": "pearai"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://github.com/trypear/pearai-submodule"
+      ],
+      "app": "pearai"
+    },
+    {
+      "header": "x-sourcegraph-api-client-name",
+      "equals": [
+        "cody-cli"
+      ],
+      "app": "cody"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "AnythingLLM"
+      ],
+      "app": "anythingllm"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://anythingllm.com"
+      ],
+      "app": "anythingllm"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "LibreChat"
+      ],
+      "app": "librechat"
+    },
+    {
+      "header": "x-openrouter-title",
+      "equals": [
+        "LibreChat"
+      ],
+      "app": "librechat"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://librechat.ai"
+      ],
+      "app": "librechat"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "SillyTavern"
+      ],
+      "app": "sillytavern"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://sillytavern.app"
+      ],
+      "app": "sillytavern"
+    },
+    {
+      "header": "originator",
+      "equals": [
+        "jan"
+      ],
+      "app": "jan"
+    },
+    {
+      "header": "originator",
+      "equals": [
+        "kelivo"
+      ],
+      "app": "kelivo"
+    },
+    {
+      "header": "x-openrouter-title",
+      "equals": [
+        "Kelivo"
+      ],
+      "app": "kelivo"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://github.com/Chevey339/kelivo"
+      ],
+      "app": "kelivo"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "RikkaHub"
+      ],
+      "app": "rikkahub"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://rikka-ai.com"
+      ],
+      "app": "rikkahub"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "AionUi"
+      ],
+      "app": "aionui"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://aionui.com"
+      ],
+      "app": "aionui"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://crewai.com"
+      ],
+      "app": "crewai"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "Agno"
+      ],
+      "app": "agno"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://github.com/agno-agi/agno"
+      ],
+      "app": "agno"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "Dify"
+      ],
+      "app": "dify"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://dify.ai/"
+      ],
+      "app": "dify"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "n8n"
+      ],
+      "app": "n8n"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://n8n.io/"
+      ],
+      "app": "n8n"
+    },
+    {
+      "header": "x-n8n-workflow-id",
+      "present": true,
+      "app": "n8n"
+    },
+    {
+      "header": "x-portkey-package-version",
+      "present": true,
+      "app": "portkey"
+    },
+    {
+      "header": "x-title",
+      "equals": [
+        "portkey"
+      ],
+      "app": "portkey"
+    },
+    {
+      "header": "http-referer",
+      "equals": [
+        "https://portkey.ai/"
+      ],
+      "app": "portkey"
     }
   ],
   "declared_aliases": [

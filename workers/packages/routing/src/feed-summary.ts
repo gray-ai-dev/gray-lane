@@ -8,7 +8,7 @@
  * Tests may import it to build what the formula reads from a summary they write.
  */
 import { decodeRate } from "@gray/perf-metrics/decode-totals";
-import { summaryEstimateOf } from "./record.ts";
+import { summaryEstimateOf, ttftBySizeSummaryCopy } from "./record.ts";
 import type { RecordSummary, ScoringSummary } from "./utility-types.ts";
 
 /** A fed record as a ranker holds it: what the formula reads, and the decode totals it was made from. */
@@ -26,6 +26,16 @@ export interface FedRecord {
  */
 export function fedRecord(summary: RecordSummary): FedRecord {
   const { est } = summaryEstimateOf(summary.est);
+  const { ttftBySize } = ttftBySizeSummaryCopy(summary.ttftBySize);
+  const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  const ttftAt = count(summary.ttftAt) ? summary.ttftAt : undefined;
+  const tpsAt = count(summary.tpsAt) ? summary.tpsAt : undefined;
+  const ttftWarming = summary.ttftWarming === true ? true : undefined;
+  const tpsWarming = summary.tpsWarming === true ? true : undefined;
+  const loadRatio =
+    typeof summary.loadRatio === "number" && Number.isFinite(summary.loadRatio) && summary.loadRatio >= 0 && summary.loadRatio <= 1
+      ? summary.loadRatio
+      : undefined;
   const scoring: ScoringSummary = {
     s: summary.s,
     f: summary.f,
@@ -36,6 +46,12 @@ export function fedRecord(summary: RecordSummary): FedRecord {
     tpsCount: summary.tpsCount,
     at: summary.at,
     ...(est === undefined ? {} : { est: Object.freeze(est) }),
+    ...(ttftAt === undefined ? {} : { ttftAt }),
+    ...(tpsAt === undefined ? {} : { tpsAt }),
+    ...(ttftWarming === undefined ? {} : { ttftWarming }),
+    ...(tpsWarming === undefined ? {} : { tpsWarming }),
+    ...(ttftBySize === undefined ? {} : { ttftBySize }),
+    ...(loadRatio === undefined ? {} : { loadRatio }),
     measuredTps: decodeRate({ tokens: summary.tokens, decodeMs: summary.decodeMs }),
   };
   return { scoring: Object.freeze(scoring), tokens: summary.tokens, decodeMs: summary.decodeMs };
@@ -44,6 +60,7 @@ export function fedRecord(summary: RecordSummary): FedRecord {
 /** The summary `held` was made from, in `RecordSummary`'s order of members: its totals as they came, the rest copied. */
 export function fedSummary(held: FedRecord): RecordSummary {
   const { scoring: s } = held;
+  const { ttftBySize } = ttftBySizeSummaryCopy(s.ttftBySize);
   return {
     s: s.s,
     f: s.f,
@@ -56,6 +73,12 @@ export function fedSummary(held: FedRecord): RecordSummary {
     tpsCount: s.tpsCount,
     at: s.at,
     ...(s.est === undefined ? {} : { est: { ...s.est } }),
+    ...(s.ttftAt === undefined ? {} : { ttftAt: s.ttftAt }),
+    ...(s.tpsAt === undefined ? {} : { tpsAt: s.tpsAt }),
+    ...(s.ttftWarming === undefined ? {} : { ttftWarming: s.ttftWarming }),
+    ...(s.tpsWarming === undefined ? {} : { tpsWarming: s.tpsWarming }),
+    ...(ttftBySize === undefined ? {} : { ttftBySize }),
+    ...(s.loadRatio === undefined ? {} : { loadRatio: s.loadRatio }),
   };
 }
 

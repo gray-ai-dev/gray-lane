@@ -6,6 +6,7 @@
  * and keeps counters exact as `bigint`.
  */
 import { type Json, type JsonObject, asArray, asStr, asU64, get, isObject } from "@gray/json";
+import { statedTools, toolRunner, toolType } from "./tool-runner.ts";
 import type { CanonicalEvent, Protocol } from "./types.ts";
 
 /** Accelerated service tiers that carry an explicit price table on an offer. */
@@ -56,15 +57,6 @@ export const NO_PRICING_FEATURES: RequestedPricingFeatures = {
   serverToolUses: 0,
 };
 
-/**
- * Typed Anthropic tools that run on the client (computer use, bash, text editor, memory): their results come back in
- * the next request's body, so the body still bounds the input. Every other typed tool is counted as run by the vendor.
- */
-const ANTHROPIC_CLIENT_TOOL_PREFIXES = ["bash_", "text_editor_", "computer_", "memory_"] as const;
-
-/** OpenAI tool types that run on the client: a function, a custom tool, computer use, a local shell, apply_patch. */
-const OPENAI_CLIENT_TOOL_TYPES = new Set(["function", "custom", "computer_use_preview", "computer_use", "local_shell", "shell", "apply_patch"]);
-
 /** Most uses counted for one request: as `positiveCap` bounds a declared `max_uses`. */
 const SERVER_TOOL_USES_MAX = 10_000;
 /**
@@ -84,8 +76,8 @@ const SERVER_TOOL_STATED_TOKENS_MAX = 10_000_000n;
  * else `DEFAULT_UNBOUNDED_TOOL_USES`, Gray's own bound for a tool with none (Anthropic documents no default limit for
  * web fetch: platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool, "Max uses"); each remote MCP server
  * (Anthropic `mcp_servers`, an OpenAI `mcp` tool) counts the same default; Chat `web_search_options` counts one search,
- * as `extractPricingFeatures` holds it. An OpenAI Responses `max_tool_calls` caps the total. Conservative: a typed tool
- * Gray does not know is counted as the vendor's. 0 when the request has none.
+ * as `extractPricingFeatures` holds it. An OpenAI Responses `max_tool_calls` caps the total. Who runs a tool is
+ * `toolRunner`'s to say, the retry rules' own reading. 0 when the request has none.
  */
 export function serverToolUsesOf(protocol: Protocol, body: Json): number {
   return serverToolsOf(protocol, body).uses;
@@ -94,7 +86,7 @@ export function serverToolUsesOf(protocol: Protocol, body: Json): number {
 /** `serverToolUsesOf`, with what stated web fetches add (`RequestedPricingFeatures.serverToolStatedExtra`). */
 function serverToolsOf(protocol: Protocol, body: Json): { readonly uses: number; readonly statedExtra: number } {
   if (!isObject(body)) return { uses: 0, statedExtra: 0 };
-  const list = asArray(get(body, "tools")) ?? [];
+  const list = statedTools(protocol, body).tools;
   const unbounded = Number(DEFAULT_UNBOUNDED_TOOL_USES);
   let uses = 0;
   let statedUses = 0;
@@ -105,11 +97,10 @@ function serverToolsOf(protocol: Protocol, body: Json): { readonly uses: number;
     else if (servers !== undefined && servers !== null) uses += unbounded;
     for (const entry of list) {
       if (!isObject(entry)) continue;
-      const typ = asStr(get(entry, "type"))?.toLowerCase();
-      if (typ === undefined || typ === "custom" || ANTHROPIC_CLIENT_TOOL_PREFIXES.some((prefix) => typ.startsWith(prefix))) continue;
+      if (toolRunner(protocol, entry) !== "vendor") continue;
       const allowed = positiveCap(get(entry, "max_uses")) ?? unbounded;
       uses += allowed;
-      const each = typ.startsWith("web_fetch") ? asU64(get(entry, "max_content_tokens")) : undefined;
+      const each = toolType(entry)?.startsWith("web_fetch") === true ? asU64(get(entry, "max_content_tokens")) : undefined;
       if (each !== undefined && each > SERVER_TOOL_INPUT_TOKENS_PER_USE) {
         const counted = Math.min(allowed, SERVER_TOOL_USES_MAX - statedUses);
         statedUses += counted;
@@ -121,17 +112,11 @@ function serverToolsOf(protocol: Protocol, body: Json): { readonly uses: number;
       const wsOpt = get(body, "web_search_options");
       if (wsOpt !== undefined && wsOpt !== null) uses += 1;
     }
-    for (const entry of list) {
-      if (!isObject(entry)) continue;
-      const typ = asStr(get(entry, "type"))?.toLowerCase();
-      if (typ !== undefined && !OPENAI_CLIENT_TOOL_TYPES.has(typ)) uses += unbounded;
-    }
+    for (const entry of list) if (toolRunner(protocol, entry) === "vendor") uses += unbounded;
     const cap = protocol === "open_ai_responses" ? positiveCap(get(body, "max_tool_calls")) : null;
     if (cap !== null && uses > cap) uses = cap;
   } else if (protocol === "gemini") {
-    for (const entry of list) {
-      if (isObject(entry) && Object.keys(entry).some((k) => k !== "functionDeclarations" && k !== "function_declarations")) uses += unbounded;
-    }
+    for (const entry of list) if (toolRunner(protocol, entry) === "vendor") uses += unbounded;
   }
   return { uses: Math.min(uses, SERVER_TOOL_USES_MAX), statedExtra };
 }
@@ -159,10 +144,13 @@ export interface ResponseBillingMeta {
 /** Responses `*_call` item types the client runs, not the vendor. */
 const RESPONSES_CLIENT_CALL_TYPES = new Set(["function_call", "custom_tool_call", "computer_call", "local_shell_call", "shell_call", "apply_patch_call"]);
 
-/** Whether a Responses output item is a call of a tool the vendor ran. */
+/**
+ * Whether a Responses output item shows a tool the vendor ran: its call, or the output of a `shell_call`, which the vendor
+ * writes only when the shell ran in its own container (a client sends that item as input).
+ */
 function responsesVendorCall(item: Json | undefined): boolean {
   const typ = asStr(get(item, "type"));
-  return typ !== undefined && typ.endsWith("_call") && !RESPONSES_CLIENT_CALL_TYPES.has(typ);
+  return typ === "shell_call_output" || (typ !== undefined && typ.endsWith("_call") && !RESPONSES_CLIENT_CALL_TYPES.has(typ));
 }
 
 /** Whether an Anthropic content block is a server tool's use or result (web search, fetch, code execution, MCP). */

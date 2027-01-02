@@ -167,7 +167,8 @@ const NO_DOCUMENT = "";
 /**
  * How long cached `stack.config` metadata may keep serving across failing polls (replayed_nonce,
  * nonce_unavailable, 5xx, transport/timeout errors, or any non-absent bridge code) before the VM
- * fails closed and empties egress's table. Matches `LANE_RELAY_ABSENCE_MS` / `SNAPSHOT_TTL_SECONDS` (5 min),
+ * fails closed and empties egress's table. Matches `LANE_RELAY_ABSENCE_MS` and gateway
+ * `UNCONFIRMED_RECHECK_MS` (5 min, independent of the 600 s `SNAPSHOT_TTL_SECONDS`),
  * so a sustained bridge failure cannot mask a paused or removed relay indefinitely.
  */
 export const STACK_CONFIG_MAX_STALE_MS = 300_000;

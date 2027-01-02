@@ -4,18 +4,25 @@ import {
   endpointRoutePath,
   endpointRouteTarget,
 } from "@gray/snapshot";
-import { get, isObject, parseSerde, readSerdeBytes } from "@gray/json";
+import { sha256BareHex, utf8Bytes } from "@gray/attest";
+import { parseSerde, toJsonString, type Json } from "@gray/json";
 import {
   attestedUpstreamTrustAnchor,
+  c8sUpstreamAnchors,
   readReleaseListText,
   type AttestedUpstreamAnchor,
+  type C8sUpstreamAnchor,
   type PeerReleaseList,
   type QuoteVerifier,
 } from "@gray/lane-verify";
 import {
+  C8S_ATTEST_LB_VERSION,
   C8S_LIMITS,
-  verifyC8sAttestation,
+  nextLogSeq,
+  verifyC8sAttestationOnChain,
+  verifyC8sLogPage,
   type C8sChainFloor,
+  type C8sChainState,
   type C8sTrustAnchorSet,
   type VerifiedC8sSessionFacts,
 } from "@gray/lane-verify/c8s";
@@ -30,11 +37,14 @@ import {
   type AttestedSessionDocument,
   type SessionPutOutcome,
 } from "@gray/lane-wire";
+import type { Collateral } from "@gray/lane-verify/dcap-offline";
 import type { RouteRecord } from "../snapshot.ts";
+import { CACHE_SCOPE_ALERT_THROTTLE_MS } from "./cache-scope-alert-throttle.ts";
 import { ROUTE_REFUSAL_MAX_BYTES } from "./endpoint-routes.ts";
 import { LaneFetchRefusal } from "./fetch-refusal.ts";
 import { ATTESTED_LEAF_HEADER, EGRESS_OWN_HEADER } from "./hooks.ts";
 import type { PreparedAttestedAttempt } from "./types.ts";
+import { VerifiedList } from "./verified-list.ts";
 
 export { ATTESTED_LEAF_HEADER };
 export type { PreparedAttestedAttempt };
@@ -64,22 +74,42 @@ export const ATTESTED_PIN_SKEW_MARGIN_SECONDS = 60;
 export const ATTESTED_MAX_PINS = 1024;
 export const ATTESTED_ATTEST_MAX_BYTES = 8 * 1024 * 1024;
 export const ATTESTED_REFRESH_BACKOFF_MS = 10_000;
+/**
+ * The longest pause after the same refusal of the same log under the same anchor: each repeat doubles the pause from
+ * ATTESTED_REFRESH_BACKOFF_MS. A changed log, a changed anchor (a new release list) or a refusal of another kind starts
+ * again at ATTESTED_REFRESH_BACKOFF_MS; a fetch that failed never grows the pause.
+ */
+export const ATTESTED_REFRESH_REPEAT_MAX_MS = 10 * 60_000;
+/** How much of the verifier's detail a refresh failure line carries. */
+export const ATTESTED_REFRESH_DETAIL_MAX = 200;
 export const ATTESTED_REFUSED_BACKOFF_MS = 60_000;
+/**
+ * A request is prepared only on a proof with this much of its window left; on less, the cluster is verified again first.
+ * It covers what comes between the prepare and the moment the text leaves: the session's store, the body's composition,
+ * the outbound queue, and a TLS handshake (egress refuses a handshake past the pin's end, and drops the pin itself). A
+ * front door's certificate can live 60 s and be replaced after 27: a new one has 33 s or more left, so 5 s never asks for more than there is.
+ */
+export const ATTESTED_SEND_MARGIN_MS = 5_000;
+/** How often a limit still past its step is said again when machines with different journals answer in turn. */
+const LIMIT_TOLD_AGAIN_MS = 60 * 60_000;
 export const ATTESTED_SESSION_CACHE_MAX = 512;
+export { CACHE_SCOPE_ALERT_THROTTLE_MS };
 
 export const ATTESTED_VERSION_HEADER = "x-gray-attested-version";
 export const ATTESTED_PUSH_HEADER = "x-gray-attested-push";
 export const ATTEST_EGRESS_REFUSED_CODE = "attest_egress_refused";
 
 const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const REFRESH_FLIGHT_CALLS = 8;
+const TOLD_IMAGES_MAX = 256;
+const LIMIT_TOLD_PERCENT = [70, 90] as const;
 
 /** Signed release-list and DCAP quote verifier seam (structurally satisfied by `BridgePeerVerifier`). */
 export interface AttestedReleaseVerifier {
   list(): Promise<PeerReleaseList | null>;
   reread?(verified?: PeerReleaseList): Promise<PeerReleaseList | null>;
-  quoteVerifier(): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean };
+  /** `onCollateral`, when given, is told the Intel collateral each quote is checked with (the fides registry keeps it). */
+  quoteVerifier(onCollateral?: (collateral: Collateral) => void): { readonly verifier: QuoteVerifier; readonly unavailable: () => boolean };
 }
 
 /** Lane-bridge attested floor and session-persistence seam (structurally satisfied by `RemoteAttestedBridge`). */
@@ -114,7 +144,7 @@ export interface AttestedUpstreamSummary {
 }
 
 export interface VerifiedAttestedCluster {
-  readonly anchor: AttestedUpstreamAnchor;
+  readonly anchor: C8sUpstreamAnchor;
   readonly host: string;
   readonly facts: VerifiedC8sSessionFacts;
   readonly verifiedAtMs: number;
@@ -124,7 +154,7 @@ export interface VerifiedAttestedCluster {
 }
 
 export interface AnchorHostIndex {
-  readonly activeByHost: Map<string, AttestedUpstreamAnchor>;
+  readonly activeByHost: Map<string, C8sUpstreamAnchor>;
   readonly allAnchorHosts: Set<string>;
   readonly collidedHosts: Set<string>;
   readonly retiredHosts: Set<string>;
@@ -187,34 +217,6 @@ export function encodeNonceBase64Url(bytes: Uint8Array): string {
 }
 
 /**
- * Extracts `entries[0]` (`{ body, sig }`) from page 0 of `/.well-known/c8s/log` using strict
- * `@gray/json` parsing and returns its canonical `{"body":...,"sig":...}` JSON text, preserving
- * exact signed base64 `body` and `sig` strings. Returns `null` on malformed input.
- */
-export function extractGenesisEntryJson(page0Bytes: Uint8Array): string | null {
-  if (page0Bytes.byteLength === 0 || page0Bytes.byteLength > C8S_LIMITS.MAX_LOG_PAGE_BYTES) {
-    return null;
-  }
-  let serde: ReturnType<typeof readSerdeBytes>;
-  try {
-    serde = readSerdeBytes(page0Bytes);
-  } catch {
-    return null;
-  }
-  if (serde.duplicateKeys || !isObject(serde.value)) return null;
-  const entries = get(serde.value, "entries");
-  if (!Array.isArray(entries) || entries.length === 0) return null;
-  const first = entries[0];
-  if (!isObject(first) || Object.keys(first).length !== 2) return null;
-  const body = get(first, "body");
-  const sig = get(first, "sig");
-  if (typeof body !== "string" || body.length === 0 || typeof sig !== "string" || sig.length === 0) {
-    return null;
-  }
-  return JSON.stringify({ body, sig });
-}
-
-/**
  * Indexes `attested_upstreams` trust anchors by lowercase DNS host, failing closed on both
  * cross-anchor duplicate `trusted_hosts` (`collidedHosts`) and retired anchors (`retire_after <= nowSec`).
  * Collided and retired hosts are omitted from `activeByHost` while remaining in `allAnchorHosts`
@@ -224,7 +226,7 @@ export function buildAnchorHostIndex(
   anchors: readonly AttestedUpstreamAnchor[],
   nowSec: number,
 ): AnchorHostIndex {
-  const activeByHost = new Map<string, AttestedUpstreamAnchor>();
+  const activeByHost = new Map<string, C8sUpstreamAnchor>();
   const allAnchorHosts = new Set<string>();
   const collidedHosts = new Set<string>();
   const retiredHosts = new Set<string>();
@@ -249,8 +251,10 @@ export function buildAnchorHostIndex(
         activeByHost.delete(host);
         continue;
       }
-      ownerByHost.set(host, anchor.genesis);
-      if (!retired && !collidedHosts.has(host)) {
+      ownerByHost.set(host, anchor.id);
+      // A host of another protocol is kept off the plain routes, and has no active anchor here: this registry cannot
+      // attest it, so an endpoint on it stays unverified.
+      if (!retired && !collidedHosts.has(host) && anchor.protocol === C8S_ATTEST_LB_VERSION) {
         activeByHost.set(host, anchor);
       }
     }
@@ -289,17 +293,28 @@ export class AttestedUpstreamRegistry {
   #anchorsLoaded = false;
   #anchorSyncBackoffUntil = 0;
   #syncingAnchors: Promise<void> | null = null;
-  #anchors: readonly AttestedUpstreamAnchor[] = [];
-  #activeByHost = new Map<string, AttestedUpstreamAnchor>();
+  #listed: readonly AttestedUpstreamAnchor[] = [];
+  /** The copy `#listed` was read from, while its verification counts. */
+  readonly #verifiedList = new VerifiedList();
+  #anchors: readonly C8sUpstreamAnchor[] = [];
+  #activeByHost = new Map<string, C8sUpstreamAnchor>();
   #allAnchorHosts = new Set<string>();
   #collidedHosts = new Set<string>();
   #retiredHosts = new Set<string>();
 
   readonly #verified = new Map<string, VerifiedAttestedCluster>();
   readonly #floors = new Map<string, C8sChainFloor>();
+  /** By genesis: the log as far as it was read and verified, and the anchor material it was read under. */
+  readonly #chains = new Map<string, { readonly material: string; readonly chain: C8sChainState }>();
+  /** Worker images already told of as not compared with a signed release: `<genesis> <mrtd> <rtmr1> <rtmr2>`. */
+  readonly #toldImages = new Set<string>();
+  /** `<genesis> <limit>`: the highest percentage told of. */
+  readonly #toldLimits = new Map<string, { readonly percent: number; readonly atMs: number }>();
   readonly #quarantined = new Set<string>();
   readonly #quarantineRecheckAt = new Map<string, number>();
   readonly #refreshBackoff = new Map<string, number>();
+  /** The last refusal of each anchor's log by the verifier, and how many times in a row it came the same. */
+  readonly #refusedAgain = new Map<string, { readonly key: string; readonly times: number }>();
   readonly #refreshing = new Map<string, Running<void>>();
 
   #changes = 0;
@@ -312,6 +327,7 @@ export class AttestedUpstreamRegistry {
 
   readonly #persistedSessions = new Set<string>();
   readonly #persistingSessions = new Map<string, Running<string | null>>();
+  readonly #cacheScopeMismatchAlertedAt = new Map<string, number>();
 
   constructor(deps: AttestedUpstreamRegistryDeps) {
     this.#deps = deps;
@@ -384,15 +400,23 @@ export class AttestedUpstreamRegistry {
     } catch {
       this.#anchorSyncBackoffUntil = this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS;
       this.#deps.log({ level: "warn", event: "attested_anchors_unavailable" });
-      this.#applyAnchors(this.#anchors, this.#deps.clock());
+      this.#applyAnchors(this.#listed, this.#deps.clock());
       return;
     }
     if (list === null) {
       this.#anchorSyncBackoffUntil = this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS;
       this.#deps.log({ level: "warn", event: "attested_anchors_unavailable" });
-      this.#applyAnchors(this.#anchors, this.#deps.clock());
+      this.#applyAnchors(this.#listed, this.#deps.clock());
       return;
     }
+    const nowSec = Math.floor(this.#deps.clock() / 1000);
+    if (this.#verifiedList.holds(list, nowSec)) {
+      // The same copy, verified and still counting: its anchors are applied again, so one's retirement takes effect in time.
+      this.#applyAnchors(this.#listed, this.#deps.clock());
+      this.#deps.onAnchorsVerified?.(new Set(this.#allAnchorHosts));
+      return;
+    }
+    let read = list;
     const readAt = (candidate: PeerReleaseList) =>
       readReleaseListText(candidate.text, {
         publicKey: candidate.publicKey,
@@ -405,7 +429,10 @@ export class AttestedUpstreamRegistry {
     if (!verified.ok && (verified.code === "stale" || verified.code === "expired") && this.#deps.verifier.reread !== undefined) {
       try {
         const fresh = await this.#deps.verifier.reread(list);
-        if (fresh !== null) verified = await readAt(fresh);
+        if (fresh !== null) {
+          verified = await readAt(fresh);
+          read = fresh;
+        }
       } catch {
         // Keep prior failure outcome.
       }
@@ -413,9 +440,10 @@ export class AttestedUpstreamRegistry {
     if (!verified.ok) {
       this.#anchorSyncBackoffUntil = this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS;
       this.#deps.log({ level: "warn", event: "attested_anchors_invalid", code: verified.code });
-      this.#applyAnchors(this.#anchors, this.#deps.clock());
+      this.#applyAnchors(this.#listed, this.#deps.clock());
       return;
     }
+    this.#verifiedList.keep(read, nowSec, verified.currentUntil);
     this.#anchorsLoaded = true;
     this.#anchorSyncBackoffUntil = 0;
     this.#applyAnchors(verified.list.attestedUpstreams, this.#deps.clock());
@@ -481,11 +509,11 @@ export class AttestedUpstreamRegistry {
    * Single-flighted per-genesis cluster attestation refresh:
    * 1. Checks `bridge.floorRead` if locally quarantined (clears only if operator lifted quarantine).
    * 2. Fetches C8s documents via egress `/attested/attest/<host>/...` with bounded reads.
-   * 3. Runs `verifyC8sAttestation` and cross-checks genesis, cluster, and `X-Gray-Attested-Leaf`.
+   * 3. Runs `verifyC8sAttestationOnChain` and cross-checks genesis, cluster, and `X-Gray-Attested-Leaf`.
    * 4. Advances durable cross-replica floor via `bridge.floorAdvance` STRICTLY BEFORE pinning.
    * 5. Installs verified record and pushes updated egress pin table (`PUT /v1/attested/pins`).
    */
-  refreshCluster(anchor: AttestedUpstreamAnchor, host: string, endpointId: string): Promise<void> {
+  refreshCluster(anchor: C8sUpstreamAnchor, host: string, endpointId: string): Promise<void> {
     const now = this.#deps.clock();
     const running = this.#refreshing.get(anchor.genesis);
     if (running !== undefined && now < running.until) return running.done;
@@ -494,7 +522,11 @@ export class AttestedUpstreamRegistry {
       until: now + this.#callMs * REFRESH_FLIGHT_CALLS,
     };
     this.#refreshing.set(anchor.genesis, flight);
-    flight.done = this.#runRefreshCluster(anchor, host, endpointId)
+    // A first read of a long log takes many calls: each page that verified gives the flight its time again.
+    const onProgress = (): void => {
+      flight.until = this.#deps.clock() + this.#callMs * REFRESH_FLIGHT_CALLS;
+    };
+    flight.done = this.#runRefreshCluster(anchor, host, endpointId, onProgress)
       .catch(() => {
         this.#refreshBackoff.set(anchor.genesis, this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS);
       })
@@ -552,15 +584,31 @@ export class AttestedUpstreamRegistry {
   }
 
   /**
-   * Prepares one attested-upstream attempt for `route` and `modelId` within `budgetMs`.
-   * Fails closed on missing/collided/retired anchor, quarantine, stale verification, rejected pin
-   * push, or failed session persistence.
+   * Prepares one attempt, a second time when a refresh put a new proof in place of the one being prepared on: with
+   * certificates of 60 s that happens about twice a minute, and the new proof serves as well as the old one did.
    */
   async prepareAttempt(
     route: Pick<RouteRecord, "endpointId" | "baseUrl">,
     modelId: string,
     budgetMs: number,
   ): Promise<PreparedAttestedAttempt> {
+    const deadlineMs = this.#deps.clock() + Math.max(0, budgetMs);
+    const first = await this.#prepareOnce(route, modelId, budgetMs);
+    if (first !== "superseded") return first;
+    const second = await this.#prepareOnce(route, modelId, deadlineMs - this.#deps.clock());
+    return second === "superseded" ? { state: "unverified", pinState: "unpinned" } : second;
+  }
+
+  /**
+   * Prepares one attested-upstream attempt for `route` and `modelId` within `budgetMs`.
+   * Fails closed on missing/collided/retired anchor, quarantine, stale verification, rejected pin
+   * push, or failed session persistence. "superseded": a newer proof took this one's place meanwhile.
+   */
+  async #prepareOnce(
+    route: Pick<RouteRecord, "endpointId" | "baseUrl">,
+    modelId: string,
+    budgetMs: number,
+  ): Promise<PreparedAttestedAttempt | "superseded"> {
     const startedMs = this.#deps.clock();
     const deadlineMs = startedMs + Math.max(0, budgetMs);
 
@@ -583,7 +631,7 @@ export class AttestedUpstreamRegistry {
 
     let nowMs = startedMs;
     let verified = this.#verified.get(anchor.genesis);
-    if (verified === undefined || nowMs >= verified.validUntilMs) {
+    if (verified === undefined || !sendable(verified, nowMs)) {
       const leftForRefresh = deadlineMs - this.#deps.clock();
       const backoffUntil = this.#refreshBackoff.get(anchor.genesis) ?? 0;
       if (leftForRefresh > 0 && nowMs >= backoffUntil) {
@@ -603,7 +651,7 @@ export class AttestedUpstreamRegistry {
     if (verified === undefined) {
       return { state: "unverified", pinState: "unpinned" };
     }
-    if (nowMs < verified.validFromMs || nowMs >= verified.validUntilMs) {
+    if (!sendable(verified, nowMs)) {
       return { state: "stale", pinState: "unpinned" };
     }
 
@@ -618,7 +666,7 @@ export class AttestedUpstreamRegistry {
       }
       verified = this.#verified.get(anchor.genesis);
       if (verified === undefined) return { state: "unverified", pinState: "unpinned" };
-      if (nowMs < verified.validFromMs || nowMs >= verified.validUntilMs) {
+      if (!sendable(verified, nowMs)) {
         return { state: "stale", pinState: "unpinned" };
       }
       if (!this.#isEndpointPinned(row.key, verified, nowMs)) {
@@ -642,9 +690,9 @@ export class AttestedUpstreamRegistry {
     }
     const latestVerified = this.#verified.get(anchor.genesis);
     if (latestVerified !== verified) {
-      return { state: "unverified", pinState: "unpinned" };
+      return latestVerified === undefined ? { state: "unverified", pinState: "unpinned" } : "superseded";
     }
-    if (nowMs < verified.validFromMs || nowMs >= verified.validUntilMs) {
+    if (!sendable(verified, nowMs)) {
       return { state: "stale", pinState: "unpinned" };
     }
     if (!this.#isEndpointPinned(row.key, verified, nowMs)) {
@@ -654,9 +702,20 @@ export class AttestedUpstreamRegistry {
     const pinnedEndpointId = route.endpointId;
     const pinnedGenesis = anchor.genesis;
     const pinnedRow = row;
+    const withdrawn = (): boolean =>
+      !this.#anchors.some((listed) => listed.genesis === pinnedGenesis && keepsAnchorMaterial(listed, verified.anchor, pinnedRow.host));
     const fetch = async (input: string, init: RequestInit): Promise<Response> => {
       if (this.#quarantined.has(pinnedGenesis)) {
         throw new LaneFetchRefusal("attested_quarantined");
+      }
+      // The list may have changed since the prepare: no text goes out on a proof whose key, image or host was taken out.
+      if (withdrawn()) {
+        throw new LaneFetchRefusal("attested_withdrawn");
+      }
+      // The queue and the body's composition came after the prepare. Past the window nothing goes out on this proof: the
+      // next attempt prepares anew.
+      if (this.#deps.clock() >= verified.validUntilMs) {
+        throw new LaneFetchRefusal("attested_window_ended");
       }
       const currentRow = this.#endpointRows.get(pinnedEndpointId);
       if (currentRow === undefined || currentRow.host !== pinnedRow.host || currentRow.pathPrefix !== pinnedRow.pathPrefix) {
@@ -690,12 +749,38 @@ export class AttestedUpstreamRegistry {
     return {
       state: "verified_fresh",
       pinState: "matched",
+      upstreamId: anchor.id,
       pinnedLeaf: verified.facts.servingLeafSha256,
       sessionId,
       validFromMs: verified.validFromMs,
       validUntilMs: verified.validUntilMs,
       fetch,
+      withdrawn,
     };
+  }
+
+  /**
+   * Records a pre-delivery `X-Gray-Cache-Scope-Sha256` verification failure on a `2xx` attested
+   * upstream response. Returns `true` immediately on the first mismatch for `upstreamId` and at
+   * most once every `CACHE_SCOPE_ALERT_THROTTLE_MS` (30 min, under `ALERT_GROUP_MS` = 1 h) while
+   * mismatches continue, so `gray-alerts` never auto-closes an active fault as recovered while
+   * deduplicating across replicas under `alert_key: cache_scope_echo_mismatch:<upstream_id>`.
+   */
+  onCacheScopeEchoMismatch(endpointId: string, upstreamId: string, reason: string): boolean {
+    const nowMs = this.#deps.clock();
+    const lastAt = this.#cacheScopeMismatchAlertedAt.get(upstreamId);
+    const shouldAlert = lastAt === undefined || nowMs - lastAt >= CACHE_SCOPE_ALERT_THROTTLE_MS;
+    if (shouldAlert) {
+      this.#cacheScopeMismatchAlertedAt.set(upstreamId, nowMs);
+    }
+    this.#deps.log({
+      level: "warn",
+      event: "attested_upstream_cache_scope_mismatch",
+      endpoint_id: endpointId,
+      upstream_id: upstreamId,
+      code: reason,
+    });
+    return shouldAlert;
   }
 
   /**
@@ -730,7 +815,7 @@ export class AttestedUpstreamRegistry {
       await this.syncAnchors();
     }
     const now = this.#deps.clock();
-    const clusters = new Map<string, { readonly anchor: AttestedUpstreamAnchor; readonly host: string; readonly endpointId: string }>();
+    const clusters = new Map<string, { readonly anchor: C8sUpstreamAnchor; readonly host: string; readonly endpointId: string }>();
     for (const row of this.#endpointRows.values()) {
       const anchor = this.#activeByHost.get(row.host);
       if (anchor === undefined || this.#isAnchorRetired(anchor, now)) continue;
@@ -764,15 +849,28 @@ export class AttestedUpstreamRegistry {
     }
   }
 
-  async #runRefreshCluster(anchor: AttestedUpstreamAnchor, host: string, endpointId: string): Promise<void> {
-    const failRefresh = (code: string, extra?: Record<string, unknown>): void => {
-      this.#refreshBackoff.set(anchor.genesis, this.#deps.clock() + ATTESTED_REFRESH_BACKOFF_MS);
+  async #runRefreshCluster(anchor: C8sUpstreamAnchor, host: string, endpointId: string, onProgress: () => void): Promise<void> {
+    // `refused`, for a refusal of the fetched log itself: what it is about (the log, by a digest, and the verifier's detail),
+    // so the same refusal of the same log under the same anchor waits longer each time it comes.
+    const failRefresh = (code: string, extra?: Record<string, unknown>, refused?: { readonly logSha256: string; readonly detail: string }): void => {
+      let times = 1;
+      if (refused === undefined) {
+        this.#refusedAgain.delete(anchor.genesis);
+      } else {
+        const key = `${code}\n${refused.detail}\n${refused.logSha256}\n${anchorMaterialSha256(anchor)}`;
+        const before = this.#refusedAgain.get(anchor.genesis);
+        times = before !== undefined && before.key === key ? before.times + 1 : 1;
+        this.#refusedAgain.set(anchor.genesis, { key, times });
+      }
+      const pauseMs = refreshPauseMs(times);
+      this.#refreshBackoff.set(anchor.genesis, this.#deps.clock() + pauseMs);
       this.#deps.log({
         level: "warn",
         event: "attested_upstream_refresh_failed",
         endpoint_id: endpointId,
         code,
         ...(extra ?? {}),
+        ...(refused === undefined ? {} : { verifier_detail: boundedDetail(refused.detail), times, pause_ms: pauseMs }),
       });
     };
 
@@ -803,11 +901,9 @@ export class AttestedUpstreamRegistry {
       this.#deps.log({ level: "info", event: "attested_upstream_quarantine_lifted", endpoint_id: endpointId });
     }
 
-    // Step 2: Generate fresh 32-byte nonce and unpadded 43-char base64url encoding.
-    const nonceBytes = this.#randomBytes(32);
-    const nonceB64Url = encodeNonceBase64Url(nonceBytes);
-
-    // Step 3: Fetch C8s attestation bundle strictly via egress `/attested/attest/<host>/...`.
+    // Step 2: Fetch the C8s bundle: the CA evidence before the log, so that an honest log always reaches the head it quotes,
+    // and attest-lb last, so that its nonce is fresh however long a first read of the log takes. All of it goes
+    // through egress `/attested/attest/<host>/...`.
     const failFetch = (
       stage: "attest_lb" | "ca_evidence" | "allowlist" | "log",
       res:
@@ -825,17 +921,6 @@ export class AttestedUpstreamRegistry {
       failRefresh(`${stage}_status_${res.status}`);
     };
 
-    const attestLbRes = await this.#fetchAttestBytes(
-      `${ATTESTED_ORIGIN}/attested/attest/${host}/.well-known/c8s/attest-lb?nonce=${nonceB64Url}`,
-      Math.min(C8S_LIMITS.MAX_ATTEST_LB_BYTES, ATTESTED_ATTEST_MAX_BYTES),
-    );
-    if (!attestLbRes.ok || attestLbRes.status !== 200) {
-      failFetch("attest_lb", attestLbRes);
-      return;
-    }
-    const rawLeaf = attestLbRes.headers.get(ATTESTED_LEAF_HEADER);
-    const attestLbLeaf = rawLeaf === null ? null : rawLeaf.trim().toLowerCase();
-
     const caEvidenceRes = await this.#fetchAttestBytes(
       `${ATTESTED_ORIGIN}/attested/attest/${host}/.well-known/c8s/ca-evidence`,
       Math.min(C8S_LIMITS.MAX_CA_EVIDENCE_BYTES, ATTESTED_ATTEST_MAX_BYTES),
@@ -850,6 +935,48 @@ export class AttestedUpstreamRegistry {
     } catch {
       failRefresh("ca_evidence_invalid_utf8");
       return;
+    }
+
+    // The log, page by page, from the seq after the last entry verified. Each page is checked and let go before the
+    // next is fetched, so a refresh holds one page (C8S_LIMITS.MAX_LOG_PAGE_BYTES) however long the log is.
+    const material = anchorMaterialSha256(anchor);
+    const kept = this.#chains.get(anchor.genesis);
+    let chain: C8sChainState | null = kept !== undefined && kept.material === material ? kept.chain : null;
+    let complete = false;
+    const pageDigests: string[] = [];
+    for (let pageIndex = 0; !complete; pageIndex += 1) {
+      if (pageIndex === C8S_LIMITS.MAX_LOG_PAGES) {
+        failRefresh("log_too_many_pages");
+        return;
+      }
+      const pageRes = await this.#fetchAttestBytes(
+        `${ATTESTED_ORIGIN}/attested/attest/${host}/.well-known/c8s/log?from=${nextLogSeq(chain)}`,
+        Math.min(C8S_LIMITS.MAX_LOG_PAGE_BYTES, ATTESTED_ATTEST_MAX_BYTES),
+      );
+      if (!pageRes.ok || pageRes.status !== 200) {
+        failFetch("log", pageRes);
+        return;
+      }
+      pageDigests.push(sha256BareHex(pageRes.bytes));
+      const page = await verifyC8sLogPage(chain, pageRes.bytes, anchor.operator_keys_pem, `logPages[${pageIndex}]`);
+      if (!page.ok) {
+        // Whatever the page says instead, the chain kept here is not continued by it: the next refresh reads from genesis.
+        this.#chains.delete(anchor.genesis);
+        failRefresh(page.code, undefined, { logSha256: sha256BareHex(utf8Bytes(pageDigests.join("\n"))), detail: page.detail });
+        return;
+      }
+      ({ state: chain, complete } = page);
+      onProgress();
+    }
+    if (chain === null) return;
+    // The head's hash stands for the whole log, however much of it this refresh had to read.
+    const logSha256 = chain.hashes.at(-1)!;
+    // Read so far. Every entry is signed under the anchor's keys, so a refusal of something else (the evidence, a TCB, the
+    // floor call) does not cost the whole log again. Nothing is pinned by it: the evidence and the floor still decide. A
+    // slower refresh never puts an older chain over a newer one.
+    const keptNow = this.#chains.get(anchor.genesis);
+    if (keptNow === undefined || keptNow.material !== material || nextLogSeq(keptNow.chain) <= nextLogSeq(chain)) {
+      this.#chains.set(anchor.genesis, { material, chain });
     }
 
     const allowlistRes = await this.#fetchAttestBytes(
@@ -870,59 +997,20 @@ export class AttestedUpstreamRegistry {
       return;
     }
 
-    const logPages: Uint8Array[] = [];
-    let totalLogBytes = 0;
-    let cursor: number | null = null;
-    for (let pageIndex = 0; pageIndex < C8S_LIMITS.MAX_LOG_PAGES; pageIndex += 1) {
-      const remainingBytes = C8S_LIMITS.MAX_LOG_TOTAL_BYTES - totalLogBytes;
-      if (remainingBytes <= 0) {
-        failRefresh("log_too_large");
-        return;
-      }
-      const pageCap = Math.min(C8S_LIMITS.MAX_LOG_PAGE_BYTES, ATTESTED_ATTEST_MAX_BYTES, remainingBytes);
-      const logUrl =
-        cursor === null
-          ? `${ATTESTED_ORIGIN}/attested/attest/${host}/.well-known/c8s/log`
-          : `${ATTESTED_ORIGIN}/attested/attest/${host}/.well-known/c8s/log?after=${cursor}`;
-      const pageRes = await this.#fetchAttestBytes(logUrl, pageCap);
-      if (!pageRes.ok || pageRes.status !== 200) {
-        failFetch("log", pageRes);
-        return;
-      }
-      totalLogBytes += pageRes.bytes.byteLength;
-      if (totalLogBytes > C8S_LIMITS.MAX_LOG_TOTAL_BYTES) {
-        failRefresh("log_too_large");
-        return;
-      }
-      logPages.push(pageRes.bytes);
+    // Step 3: Generate fresh 32-byte nonce and unpadded 43-char base64url encoding.
+    const nonceBytes = this.#randomBytes(32);
+    const nonceB64Url = encodeNonceBase64Url(nonceBytes);
 
-      const nextCursor = parseLogNextCursor(pageRes.bytes);
-      if (nextCursor === "invalid") {
-        failRefresh("log_invalid_cursor");
-        return;
-      }
-      if (nextCursor === null) break;
-      const minNext = cursor === null ? 0 : cursor + 1;
-      if (nextCursor < minNext) {
-        failRefresh("log_cursor_not_advancing");
-        return;
-      }
-      if (pageIndex === C8S_LIMITS.MAX_LOG_PAGES - 1) {
-        failRefresh("log_too_many_pages");
-        return;
-      }
-      cursor = nextCursor;
-    }
-
-    if (logPages.length === 0) {
-      failRefresh("log_empty");
+    const attestLbRes = await this.#fetchAttestBytes(
+      `${ATTESTED_ORIGIN}/attested/attest/${host}/.well-known/c8s/attest-lb?nonce=${nonceB64Url}`,
+      Math.min(C8S_LIMITS.MAX_ATTEST_LB_BYTES, ATTESTED_ATTEST_MAX_BYTES),
+    );
+    if (!attestLbRes.ok || attestLbRes.status !== 200) {
+      failFetch("attest_lb", attestLbRes);
       return;
     }
-    const genesisEntryText = extractGenesisEntryJson(logPages[0]!);
-    if (genesisEntryText === null) {
-      failRefresh("genesis_entry_invalid");
-      return;
-    }
+    const rawLeaf = attestLbRes.headers.get(ATTESTED_LEAF_HEADER);
+    const attestLbLeaf = rawLeaf === null ? null : rawLeaf.trim().toLowerCase();
 
     // Step 4 & 5: Pure cryptographic verification of chain, TA evidence, front-door attest-lb, and TDX quotes.
     const trustAnchorSet: C8sTrustAnchorSet = attestedUpstreamTrustAnchor(anchor);
@@ -930,13 +1018,13 @@ export class AttestedUpstreamRegistry {
     const expectedFrontDoorWorkload = anchor.expected_front_door_workload ?? undefined;
     const chainFloor = this.#floors.get(anchor.genesis);
     const nowMs = this.#deps.clock();
-    const verifyRes = await verifyC8sAttestation(
+    const verifyRes = await verifyC8sAttestationOnChain(
       {
-        logPages,
         caEvidence: caEvidenceRes.bytes,
         attestLb: attestLbRes.bytes,
         ...(allowlistBytes !== undefined ? { allowlist: allowlistBytes } : {}),
       },
+      chain,
       trustAnchorSet,
       {
         expectedNonce: nonceBytes,
@@ -949,16 +1037,23 @@ export class AttestedUpstreamRegistry {
       nowMs,
     );
     if (!verifyRes.ok) {
-      failRefresh(verifyRes.code, qv.unavailable() ? { reason: "collateral_unavailable" } : undefined);
+      // Only a refusal the log decides grows the pause: a provider mends broken evidence, attest-lb or allowlist answers
+      // without a new log entry, and must not wait for it. A collateral fetch that failed is no refusal at all.
+      if (qv.unavailable()) failRefresh(verifyRes.code, { reason: "collateral_unavailable" });
+      else if (refusalOfLog(verifyRes.code, verifyRes.detail)) {
+        this.#chains.delete(anchor.genesis);
+        failRefresh(verifyRes.code, undefined, { logSha256, detail: verifyRes.detail });
+      }
+      else failRefresh(verifyRes.code, { verifier_detail: boundedDetail(verifyRes.detail) });
       return;
     }
     const { facts } = verifyRes;
     if (facts.genesisHash !== anchor.genesis) {
-      failRefresh("anchor_genesis_mismatch");
+      failRefresh("anchor_genesis_mismatch", undefined, { logSha256, detail: `log genesis ${facts.genesisHash} is not the anchor's ${anchor.genesis}` });
       return;
     }
     if (facts.clusterId !== anchor.cluster) {
-      failRefresh("anchor_cluster_mismatch");
+      failRefresh("anchor_cluster_mismatch", undefined, { logSha256, detail: `log cluster ${facts.clusterId} is not the anchor's ${anchor.cluster}` });
       return;
     }
     if (attestLbLeaf !== null && attestLbLeaf !== facts.servingLeafSha256) {
@@ -977,7 +1072,7 @@ export class AttestedUpstreamRegistry {
           seq: facts.logCheckpoint.seq,
           hash: facts.logCheckpoint.hash,
           caEvidence: caEvidenceText,
-          genesisEntry: genesisEntryText,
+          genesisEntry: chain.genesisEntryJson,
         },
         this.#deps.callMs,
       );
@@ -988,6 +1083,7 @@ export class AttestedUpstreamRegistry {
 
     if (floorAnswer.quarantined || floorAnswer.outcome === "equivocated" || floorAnswer.outcome === "quarantined") {
       this.#quarantined.add(anchor.genesis);
+      this.#chains.delete(anchor.genesis);
       this.#quarantineRecheckAt.set(anchor.genesis, this.#deps.clock() + ATTESTED_REFUSED_BACKOFF_MS);
       const hadVerified = this.#verified.delete(anchor.genesis);
       const hadPushedPin = this.#hasPushedPinForGenesis(anchor.genesis);
@@ -1023,6 +1119,8 @@ export class AttestedUpstreamRegistry {
     }
 
     // Accepted ("initialized" | "advanced" | "unchanged").
+    this.#tellUnknownImages(anchor, endpointId, facts);
+    this.#tellLimitsNear(anchor, endpointId, facts);
     this.#floors.set(anchor.genesis, {
       genesis: floorAnswer.floor.genesis,
       seq: floorAnswer.floor.highSeq,
@@ -1037,11 +1135,14 @@ export class AttestedUpstreamRegistry {
     const effectiveValidUntilMs = Math.min(facts.validUntilMs, pinNotAfterSec * 1000);
     const validFromMs = Math.min(facts.validFromMs, effectiveValidUntilMs);
 
-    // Post-await guard re-check: never install a pin for a retired, removed, collided, or quarantined anchor.
+    // Post-await guard re-check: never install a pin for a retired, removed, collided, or quarantined anchor, nor a proof
+    // made under other material than is listed now: a key or image may have been taken out while this refresh ran.
+    const active = this.#activeByHost.get(host);
     if (
       this.#quarantined.has(anchor.genesis) ||
       this.#isAnchorRetired(anchor, verifiedNowMs) ||
-      this.#activeByHost.get(host)?.genesis !== anchor.genesis
+      active?.genesis !== anchor.genesis ||
+      !sameAnchorMaterial(active, anchor)
     ) {
       return;
     }
@@ -1056,10 +1157,55 @@ export class AttestedUpstreamRegistry {
       validUntilMs: effectiveValidUntilMs,
     });
     this.#refreshBackoff.delete(anchor.genesis);
+    this.#refusedAgain.delete(anchor.genesis);
     this.#changes += 1;
 
     // Step 7: Push updated pin table to egress (`PUT /v1/attested/pins`).
     await this.#pushPins();
+  }
+
+  /**
+   * Says once for each worker image that the operator pins and nobody here has compared with a signed release. The image
+   * is accepted: the operator's signature decides that. This is how somebody comes to compare it.
+   */
+  #tellUnknownImages(anchor: C8sUpstreamAnchor, endpointId: string, facts: VerifiedC8sSessionFacts): void {
+    for (const image of facts.nodeImages) {
+      if (image.release !== null) continue;
+      const key = `${anchor.genesis} ${image.mrtd} ${image.rtmr1} ${image.rtmr2}`;
+      if (this.#toldImages.has(key)) continue;
+      if (this.#toldImages.size >= TOLD_IMAGES_MAX) this.#toldImages.clear();
+      this.#toldImages.add(key);
+      this.#deps.log({
+        level: "alert",
+        event: "attested_unknown_worker_image",
+        upstream_id: anchor.id,
+        endpoint_id: endpointId,
+        mrtd: image.mrtd,
+        rtmr1: image.rtmr1,
+        rtmr2: image.rtmr2,
+      });
+    }
+  }
+
+  /**
+   * Says that a log or a node's journal comes near a limit past which this upstream is refused: once at each percentage of
+   * LIMIT_TOLD_PERCENT, and again when the use was below the first an hour or more after it was told (a node that booted anew).
+   */
+  #tellLimitsNear(anchor: C8sUpstreamAnchor, endpointId: string, facts: VerifiedC8sSessionFacts): void {
+    for (const { limit, used, max } of facts.limits) {
+      const key = `${anchor.genesis} ${limit}`;
+      const percent = LIMIT_TOLD_PERCENT.findLast((step) => used * 100 >= max * step);
+      const told = this.#toldLimits.get(key);
+      const nowMs = this.#deps.clock();
+      if (percent === undefined) {
+        // The journal is the answering machine's own, and two may answer in turn: one below the step says nothing of the other.
+        if (told !== undefined && nowMs - told.atMs >= LIMIT_TOLD_AGAIN_MS) this.#toldLimits.delete(key);
+        continue;
+      }
+      if (told !== undefined && percent <= told.percent) continue;
+      this.#toldLimits.set(key, { percent, atMs: nowMs });
+      this.#deps.log({ level: "alert", event: "attested_upstream_limit_near", upstream_id: anchor.id, endpoint_id: endpointId, limit, used, max, percent });
+    }
   }
 
   #applyAnchors(anchors: readonly AttestedUpstreamAnchor[], nowMs: number): void {
@@ -1086,7 +1232,12 @@ export class AttestedUpstreamRegistry {
       }
     }
 
-    this.#anchors = anchors;
+    this.#listed = anchors;
+    this.#anchors = c8sUpstreamAnchors(anchors);
+    const listedGenesis = new Set(this.#anchors.map((anchor) => anchor.genesis));
+    for (const genesis of this.#chains.keys()) {
+      if (!listedGenesis.has(genesis)) this.#chains.delete(genesis);
+    }
     this.#activeByHost = index.activeByHost;
     this.#allAnchorHosts = index.allAnchorHosts;
     this.#collidedHosts = index.collidedHosts;
@@ -1123,7 +1274,7 @@ export class AttestedUpstreamRegistry {
     return false;
   }
 
-  #isAnchorRetired(anchor: AttestedUpstreamAnchor, nowMs: number): boolean {
+  #isAnchorRetired(anchor: C8sUpstreamAnchor, nowMs: number): boolean {
     if (anchor.retire_after === undefined || anchor.retire_after === null) return false;
     if (!Number.isFinite(nowMs) || nowMs < 0) return true;
     return BigInt(Math.floor(nowMs / 1000)) >= anchor.retire_after;
@@ -1414,7 +1565,7 @@ export class AttestedUpstreamRegistry {
   }
 }
 
-function anchorListsHost(anchor: AttestedUpstreamAnchor, host: string): boolean {
+function anchorListsHost(anchor: C8sUpstreamAnchor, host: string): boolean {
   for (const h of anchor.trusted_hosts) {
     if (h.trim().toLowerCase() === host) return true;
   }
@@ -1429,7 +1580,30 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
   return true;
 }
 
-function sameAnchorMaterial(a: AttestedUpstreamAnchor, b: AttestedUpstreamAnchor): boolean {
+/** Whether a request can still be prepared on this proof: in its window, with ATTESTED_SEND_MARGIN_MS of it left. */
+function sendable(verified: VerifiedAttestedCluster, nowMs: number): boolean {
+  return nowMs >= verified.validFromMs && nowMs < verified.validUntilMs - ATTESTED_SEND_MARGIN_MS;
+}
+
+/**
+ * Whether `now`, the anchor as listed, still holds all that `then` was verified under. An ordinary list only adds to an
+ * anchor or retires it; a key, an image or a host is taken out for a compromise alone (`--remove-anchor-material`).
+ */
+function keepsAnchorMaterial(now: C8sUpstreamAnchor, then: C8sUpstreamAnchor, host: string): boolean {
+  const keys = (pem: string): string[] => pem.replace(/\r\n/g, "\n").match(/-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g) ?? [];
+  const keysNow = keys(now.operator_keys_pem);
+  return (
+    now.cluster === then.cluster &&
+    (now.expected_front_door_workload ?? null) === (then.expected_front_door_workload ?? null) &&
+    anchorListsHost(now, host) &&
+    keys(then.operator_keys_pem).every((key) => keysNow.includes(key)) &&
+    then.ta_images.every((image) => now.ta_images.some((listed) =>
+      listed.mrtd === image.mrtd && listed.rtmr1 === image.rtmr1 && listed.rtmr2 === image.rtmr2 &&
+      listed.launch_file === image.launch_file && listed.launch_file_digest === image.launch_file_digest))
+  );
+}
+
+function sameAnchorMaterial(a: C8sUpstreamAnchor, b: C8sUpstreamAnchor): boolean {
   if (
     a.cluster !== b.cluster ||
     a.operator_keys_pem !== b.operator_keys_pem ||
@@ -1453,23 +1627,6 @@ function sameAnchorMaterial(a: AttestedUpstreamAnchor, b: AttestedUpstreamAnchor
     }
   }
   return true;
-}
-
-/** Parses `next` pagination cursor from a C8s log page using `@gray/json` `readSerdeBytes`. */
-function parseLogNextCursor(pageBytes: Uint8Array): number | null | "invalid" {
-  let serde: ReturnType<typeof readSerdeBytes>;
-  try {
-    serde = readSerdeBytes(pageBytes);
-  } catch {
-    return "invalid";
-  }
-  if (serde.duplicateKeys || !isObject(serde.value)) return "invalid";
-  const next = get(serde.value, "next");
-  if (next === undefined || next === null) return null;
-  if (typeof next === "bigint" && next >= 0n && next <= MAX_SAFE_BIGINT) {
-    return Number(next);
-  }
-  return "invalid";
 }
 
 async function raceWithBudget<T>(promise: Promise<T>, budgetMs: number, fallback: T): Promise<T> {
@@ -1568,4 +1725,30 @@ function refusalCode(body: string, status: number): string {
     // Not a closed refusal body.
   }
   return `status_${status}`;
+}
+
+/** The pause after the `times`-th refusal in a row of the same log: doubling from ATTESTED_REFRESH_BACKOFF_MS, capped. */
+export function refreshPauseMs(times: number): number {
+  return Math.min(ATTESTED_REFRESH_BACKOFF_MS * 2 ** Math.min(Math.max(times, 1) - 1, 16), ATTESTED_REFRESH_REPEAT_MAX_MS);
+}
+
+/**
+ * Whether a refusal is the log's own, so only a changed log (or anchor) can end it: its chain, its signatures, or its
+ * pages' form. Other inputs (CA evidence, attest-lb, quotes, TCB, workload, allowlist) share the generic codes, and the
+ * verifier names the log's pages in its detail.
+ */
+export function refusalOfLog(code: string, detail: string): boolean {
+  if (code === "log_equivocation" || code === "log_signature_invalid") return true;
+  return (code === "invalid_schema" || code === "input_too_large") && /^(logPages|log entry|cumulative logPages|total log entries)/.test(detail);
+}
+
+/** The verifier's detail as a log field: printable ASCII only, at most ATTESTED_REFRESH_DETAIL_MAX characters. */
+function boundedDetail(detail: string): string {
+  const printable = detail.replace(/[^\x20-\x7e]/g, "?");
+  return printable.length <= ATTESTED_REFRESH_DETAIL_MAX ? printable : `${printable.slice(0, ATTESTED_REFRESH_DETAIL_MAX - 3)}...`;
+}
+
+/** A digest of what an anchor says, so a release list that changes it starts a refused log's pause again. */
+function anchorMaterialSha256(anchor: C8sUpstreamAnchor): string {
+  return sha256BareHex(utf8Bytes(toJsonString(anchor as unknown as Json)));
 }

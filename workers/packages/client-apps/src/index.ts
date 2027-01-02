@@ -102,9 +102,61 @@ export function declaredAliases(apps: ReadonlyMap<string, { readonly kind: strin
   return aliases;
 }
 
+/** ASCII lower case only (Rust's `to_ascii_lowercase`, `eq_ignore_ascii_case`). */
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
+/**
+ * Checks header rules for overlaps across distinct apps (`load`): a rule with `present: true` cannot share a header
+ * name with any other app's rule, and two apps cannot claim the same `(header, value)` pair (ASCII case-insensitive).
+ */
+export function validateHeaderRules(apps: ReadonlyMap<string, unknown>, rules: readonly HeaderRule[]): void {
+  const presentOwner = new Map<string, string>();
+  const valueOwner = new Map<string, Map<string, string>>();
+  for (const rule of rules) {
+    if (!apps.has(rule.app)) throw new Error(`client_apps.json: header rule names unknown app ${rule.app}`);
+    if ((rule.present === true) === ((rule.equals ?? []).length > 0)) throw new Error(`client_apps.json: ${rule.header} rule needs either equals or present`);
+    const header = asciiLower(rule.header);
+    const existingPresent = presentOwner.get(header);
+    if (existingPresent !== undefined && existingPresent !== rule.app) {
+      throw new Error(`client_apps.json: header ${rule.header} for ${rule.app} conflicts with present rule for ${existingPresent}`);
+    }
+    if (rule.present === true) {
+      const existingValues = valueOwner.get(header);
+      if (existingValues !== undefined) {
+        for (const [val, owner] of existingValues) {
+          if (owner !== rule.app) {
+            throw new Error(`client_apps.json: present rule on header ${rule.header} for ${rule.app} conflicts with value ${JSON.stringify(val)} for ${owner}`);
+          }
+        }
+      }
+      presentOwner.set(header, rule.app);
+    } else {
+      let owners = valueOwner.get(header);
+      if (owners === undefined) {
+        owners = new Map<string, string>();
+        valueOwner.set(header, owners);
+      }
+      for (const value of rule.equals ?? []) {
+        const key = asciiLower(value);
+        const owner = owners.get(key);
+        if (owner !== undefined && owner !== rule.app) {
+          throw new Error(`client_apps.json: header ${rule.header}=${JSON.stringify(value)} for ${rule.app} conflicts with ${owner}`);
+        }
+        owners.set(key, rule.app);
+      }
+    }
+  }
+}
+
 /** The catalog, checked as client_apps.rs `catalog` checks it: a broken file fails at load, never per request. */
 function load(doc: CatalogDocument) {
-  const apps = new Map(doc.apps.map((a) => [a.id, a]));
+  const apps = new Map<string, App>();
+  for (const app of doc.apps) {
+    if (apps.has(app.id)) throw new Error(`client_apps.json: duplicate app id ${app.id}`);
+    apps.set(app.id, app);
+  }
   for (const app of doc.apps) {
     if (app.sources.length === 0) throw new Error(`client_apps.json: ${app.id} lists no source`);
     if (app.confirm !== undefined && !apps.has(app.confirm.otherwise)) throw new Error(`client_apps.json: ${app.id} falls back to unknown app ${app.confirm.otherwise}`);
@@ -113,20 +165,12 @@ function load(doc: CatalogDocument) {
     const id = parser.family_replacement;
     if (id === undefined || !(apps.has(id) || id === "ua:$1") || id === NO_MATCH) throw new Error(`client_apps.json: user agent parser names unknown app ${String(id)}`);
   }
-  for (const rule of doc.headers) {
-    if (!apps.has(rule.app)) throw new Error(`client_apps.json: header rule names unknown app ${rule.app}`);
-    if ((rule.present === true) === ((rule.equals ?? []).length > 0)) throw new Error(`client_apps.json: ${rule.header} rule needs either equals or present`);
-  }
+  validateHeaderRules(apps, doc.headers);
   const aliases = declaredAliases(apps, doc.declared_aliases ?? []);
   return { apps, aliases, headers: doc.headers, agents: makeParser({ user_agent_parsers: doc.user_agent_parsers, os_parsers: [], device_parsers: [] }) };
 }
 
 const CATALOG = load(catalogDocument as unknown as CatalogDocument);
-
-/** ASCII lower case only (Rust's `to_ascii_lowercase`, `eq_ignore_ascii_case`). */
-function asciiLower(s: string): string {
-  return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
-}
 
 /**
  * The header's value as the server reads it (`HeaderValue::to_str`, then `str::trim`): only visible
@@ -164,13 +208,17 @@ function byUserAgent(ua: string, headers: HeaderSource): ClientApp | null {
   return { id: confirmed(v.family, headers), version: version.length > 0 && version.length <= MAX_VERSION ? version : null };
 }
 
-function byHeader(headers: HeaderSource): string | null {
+function byHeader(headers: HeaderSource): { readonly app: string | null; readonly library: string | null } {
+  let library: string | null = null;
   for (const rule of CATALOG.headers) {
     const value = text(headers, rule.header);
     if (value === null) continue;
-    if (rule.present === true || (rule.equals ?? []).some((e) => asciiLower(e) === asciiLower(value))) return rule.app;
+    if (rule.present === true || (rule.equals ?? []).some((e) => asciiLower(e) === asciiLower(value))) {
+      if (isApp(rule.app)) return { app: rule.app, library };
+      if (library === null) library = rule.app;
+    }
   }
-  return null;
+  return { app: null, library };
 }
 
 /**
@@ -188,8 +236,9 @@ function declared(headers: HeaderSource): string | null {
 
 /**
  * The client application that sent a request with these headers: a User-Agent naming an app, else a
- * header naming one, else the app its base URL declares, else what the User-Agent says (an SDK, a
- * library or an unknown product). Null when the request has no usable User-Agent and names no client.
+ * header naming an app, else the app its base URL declares, else a header naming a library/framework,
+ * else what the User-Agent says (an SDK, a library or an unknown product). Null when the request has
+ * no usable User-Agent and names no client.
  */
 export function identify(headers: HeaderSource): ClientApp | null {
   const ua = text(headers, "user-agent");
@@ -197,9 +246,10 @@ export function identify(headers: HeaderSource): ClientApp | null {
   if (byUa !== null && isApp(byUa.id)) return byUa;
   // The User-Agent's version, if any, is an SDK's, not the app's.
   const header = byHeader(headers);
-  if (header !== null) return { id: header, version: null };
+  if (header.app !== null) return { id: header.app, version: null };
   const id = declared(headers);
   if (id !== null) return { id, version: null };
+  if (header.library !== null) return { id: header.library, version: null };
   return byUa;
 }
 

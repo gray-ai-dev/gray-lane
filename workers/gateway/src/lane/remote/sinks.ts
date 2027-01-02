@@ -72,7 +72,7 @@ const withoutInSession = ({ inSession: _inSession, ...a }: RouteAttempt): RouteA
 const hasInSession = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.inSession !== undefined) === true;
 
 /** A route attempt without `code` / `relayStatus` (closed-list attempt code + relay 4xx status): what a bridge before Z24 knows. */
-const withoutAttemptCode = ({ code: _code, relayStatus: _relayStatus, declineStatus: _declineStatus, ...a }: RouteAttempt): RouteAttempt => a;
+const withoutAttemptCode = ({ code: _code, relayStatus: _relayStatus, declineStatus: _declineStatus, declinedBy: _declinedBy, ...a }: RouteAttempt): RouteAttempt => a;
 
 /** A row whose document carries `code` or `relayStatus` on any route attempt. */
 const hasAttemptCode = (row: RequestIndexMessage["rows"][number]): boolean =>
@@ -97,11 +97,29 @@ const withoutAccountFaults = ({ accountFaults: _accountFaults, ...a }: RouteAtte
 /** A row whose document carries `accountFaults` on any route attempt. */
 const hasAccountFaults = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.accountFaults !== undefined) === true;
 
+/** A route attempt without who declined it (`declinedBy`): what a bridge before it knows. */
+const withoutDeclinedBy = ({ declinedBy: _declinedBy, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `declinedBy` on any route attempt. */
+const hasDeclinedBy = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.declinedBy !== undefined) === true;
+
 /** A route attempt without its closed-list usage note (`usageNote`): what a bridge before it knows. */
 const withoutUsageNote = ({ usageNote: _usageNote, ...a }: RouteAttempt): RouteAttempt => a;
 
 /** A row whose document carries `usageNote` on any route attempt. */
 const hasUsageNote = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.usageNote !== undefined) === true;
+
+/** A route attempt without its closed-vocabulary usage refusal (`usageRefusal`): what a bridge before it knows. */
+const withoutUsageRefusal = ({ usageRefusal: _usageRefusal, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `usageRefusal` on any route attempt. */
+const hasUsageRefusal = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.usageRefusal !== undefined) === true;
+
+/** A route attempt without its follow-up outcome (`peerFollowUp`): what a bridge before it knows. */
+const withoutPeerFollowUp = ({ peerFollowUp: _peerFollowUp, ...a }: RouteAttempt): RouteAttempt => a;
+
+/** A row whose document carries `peerFollowUp` on any route attempt. */
+const hasPeerFollowUp = (row: RequestIndexMessage["rows"][number]): boolean => row.routeAttempts?.some((a) => a.peerFollowUp !== undefined) === true;
 
 /** A row whose stack trace carries `conn_reused` on an attempt: a bridge before 2026-12-13 refuses it. */
 const hasConnReused = (row: RequestIndexMessage["rows"][number]): boolean =>
@@ -143,11 +161,12 @@ function withoutDispatchSkip<R extends object>(routing: R): R {
 }
 
 /** What `withoutRefused` took out of a message: the member it names in its log line. */
-type Downgrade = "usage_note" | "account_faults" | "skipped" | "conn_reused" | "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
+type Downgrade = "usage_refusal" | "peer_follow_up" | "declined_by" | "usage_note" | "account_faults" | "skipped" | "conn_reused" | "pool_refusal" | "decline_status" | "pool_fallback" | "dispatch_skip" | "free_disconnect_class" | "attempt_code" | "delivered_images" | "recorded_estimates" | "in_session" | "checks";
 
 /**
  * `message` without what a bridge that answered 400 to it may have refused it for (`RemoteSinks.sendIndex`), and what
- * was taken, the newest member first: its route attempts' `accountFaults` (a bridge before the account-fault guard),
+ * was taken, the newest member first: its route attempts' `declinedBy` (a bridge before a token count's decliner),
+ * `accountFaults` (a bridge before the account-fault guard),
  * `skipped` on `routing` (a bridge before 2026-12-13's confidential skips), `conn_reused` on its stack trace's attempts
  * (a bridge before 2026-12-13),
  * `pool_refusal` on `routing` (a bridge before a pool's refusal reason),
@@ -168,6 +187,15 @@ type Downgrade = "usage_note" | "account_faults" | "skipped" | "conn_reused" | "
 function withoutRefused(error: unknown, message: RequestIndexMessage): { readonly message: RequestIndexMessage; readonly downgrade: Downgrade } | null {
   if (!(error instanceof BridgeCallError) || error.status !== 400) return null;
   const rows = (map: (row: RequestIndexMessage["rows"][number]) => RequestIndexMessage["rows"][number]) => ({ ...message, rows: message.rows.map(map) });
+  if (message.rows.some(hasUsageRefusal)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutUsageRefusal) })), downgrade: "usage_refusal" };
+  }
+  if (message.rows.some(hasPeerFollowUp)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutPeerFollowUp) })), downgrade: "peer_follow_up" };
+  }
+  if (message.rows.some(hasDeclinedBy)) {
+    return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutDeclinedBy) })), downgrade: "declined_by" };
+  }
   if (message.rows.some(hasUsageNote)) {
     return { message: rows((row) => (row.routeAttempts === undefined ? row : { ...row, routeAttempts: row.routeAttempts.map(withoutUsageNote) })), downgrade: "usage_note" };
   }

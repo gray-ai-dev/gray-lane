@@ -17,9 +17,11 @@ export {
   type FinishReason,
   type Protocol,
   type ProtocolErrorDetail,
+  type StreamDefect,
   type Usage,
   PROTOCOLS,
   ProtocolError,
+  streamDefect,
   ZERO_USAGE,
   isGeneration,
   isProtocol,
@@ -45,6 +47,7 @@ export {
   responsesArgumentSite,
   responsesCompleteCall,
 } from "./stream.ts";
+export { statedTools, toolRunner, toolType } from "./tool-runner.ts";
 export { geminiBlockFinish, mapFinish } from "./finish.ts";
 export { GeminiRefusal, geminiBlockReason, isGeminiRefusal } from "./refusal.ts";
 export { AnswerEnd, type AnswerEndFailure, type AnswerEndReason, GEMINI_ACCOUNT_LIMITED, UNFINISHED_EMPTY, unfinished } from "./answer-end.ts";
@@ -170,7 +173,9 @@ export {
   MEMBER_HELD_BYTES,
   TooManyMembers,
   capOverlay,
+  layoutFromPreScan,
   locateMembers,
+  locateMembersJs,
   memberHeldBytes,
   openAiFamily,
   serializeOverlaid,
@@ -195,14 +200,21 @@ export {
 } from "./reservation.ts";
 export {
   CLAUDE_MAX_VISUAL_TOKENS,
+  KNOWN_TEXT_PART_TYPES,
+  NO_COUNTING,
+  REMOTE_MEDIA_MEMBERS,
   type Counting,
   type ImageFamily,
   OPENAI_MAX_PATCHES,
+  carriesMediaMemberValue,
   dataUrlPayload,
   dimensions,
   familyTokens,
   imageBoundFamily,
   imageFamily,
+  isUnboundedTopLevelMember,
+  scan,
+  scanContentPart,
 } from "./images.ts";
 export { type CanonicalResponse, type ToolCall, parseProviderError, parseResponse } from "./response.ts";
 export { KEPT_STRING_UNITS, SCAN_KEY_ENTRY_BYTES, STRING_BUFFER_BYTES, type ScanListener, type ScanPartial, type ScanString, type ScanStringSink, StrictJsonScan, exactStrings, refuseByteOrderMark } from "./answer-scan.ts";
@@ -230,6 +242,8 @@ export {
   hasTranslationV6Features,
   hasTranslationV7Features,
   hasTranslationV8Features,
+  hasTranslationV9Features,
+  holdsRemoteImage,
   scrubNative,
   toolCallIdInner,
   translateRequest,
@@ -239,6 +253,7 @@ export {
   translateRequestV5,
   translateRequestV6,
   translateRequestV7,
+  translateRequestV8,
   translateResponse,
   usesAnthropicAdaptiveThinking,
 } from "./translate/index.ts";
@@ -303,6 +318,20 @@ export {
   isOutputCheck,
   isToolCallCheck,
 } from "./answer-checks.ts";
+export {
+  USAGE_COUNTER_NAMES,
+  USAGE_REFUSAL_COUNTERS_MAX,
+  USAGE_REFUSAL_KINDS,
+  classifyUsageRefusal,
+  isUsageCounterName,
+  isUsageRefusalKind,
+  normalizeUsageRefusal,
+  usageRefusalCountersKey,
+  withUsageRefusal,
+  type UsageCounterName,
+  type UsageRefusal,
+  type UsageRefusalKind,
+} from "./usage-refusal.ts";
 export { TRANSLATED_BODY_MAX_BYTES } from "./translate/limits.ts";
 export {
   TRANSLATION_PROTOCOLS,

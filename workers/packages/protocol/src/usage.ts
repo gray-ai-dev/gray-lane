@@ -291,6 +291,42 @@ function checkedAdd(a: bigint, b: bigint): bigint {
 }
 
 /**
+ * Self-proving, fail-closed output counter for OpenAI Chat and Responses (2027-01-02 independent
+ * reasoning tokens):
+ * - When `reasoning` is absent or 0: `baseOut` (unchanged).
+ * - When `reasoning > 0` and `total_tokens` is absent: fail closed if `reasoning > baseOut`, else `baseOut`.
+ * - When `reasoning > 0` and `total_tokens` is present:
+ *   - `total <= input + baseOut` -> `baseOut` (inclusive providers, including usages where `reasoning > baseOut`
+ *     yet `total === input + baseOut`, and unchanged `total < baseSum`);
+ *   - `total === input + baseOut + reasoning` -> `baseOut + reasoning` (independent reasoning tokens);
+ *   - Otherwise (`total > input + baseOut` and `total !== input + baseOut + reasoning`) -> fail closed.
+ */
+function openAiBilledOutput(
+  input: bigint,
+  baseOut: bigint,
+  reasoning: bigint | undefined,
+  total: bigint | undefined,
+  names: { readonly input: string; readonly output: string; readonly reasoning: string },
+): bigint {
+  if (reasoning === undefined || reasoning === 0n) return baseOut;
+  if (total === undefined) {
+    if (reasoning > baseOut) {
+      throw new RuleError(
+        `reasoning and output token counters disagree: ${names.output} ${baseOut}, ${names.reasoning} ${reasoning}, total_tokens absent`,
+      );
+    }
+    return baseOut;
+  }
+  const baseSum = checkedAdd(input, baseOut);
+  if (total <= baseSum) return baseOut;
+  const withReasoning = checkedAdd(baseSum, reasoning);
+  if (total === withReasoning) return checkedAdd(baseOut, reasoning);
+  throw new RuleError(
+    `reasoning and total token counters disagree: ${names.input} ${input}, ${names.output} ${baseOut}, ${names.reasoning} ${reasoning}, total_tokens ${total}`,
+  );
+}
+
+/**
  * `usage_rules::folded_cache_writes`: the uncached input of an Anthropic usage whose cache-write
  * counters disagree in the one way that still tells the writes from the input (owner's decision of
  * 2026-10-17: bill contradictory usage by its split). Its TTL split (`cache_creation`) reports `split`
@@ -382,9 +418,10 @@ function anthropicIterationPass(entry: Json): BilledTokens {
  *
  * - OpenAI Chat: `prompt_tokens_details.cached_tokens`, DeepSeek's `prompt_cache_hit_tokens`
  *   (+ `prompt_cache_miss_tokens`) and Moonshot's top-level `cached_tokens` within `prompt_tokens`, agreeing
- *   whenever more than one appears;
- *   `prompt_tokens_details.cache_write_tokens` is the part written to the cache.
- * - OpenAI Responses: `input_tokens_details.cached_tokens` and `.cache_write_tokens`.
+ *   whenever more than one appears; `prompt_tokens_details.cache_write_tokens` is the part written to the cache;
+ *   `completion_tokens_details.reasoning_tokens` is added to `completion_tokens` when `total_tokens === prompt_tokens + completion_tokens + reasoning_tokens` (and contradictory totals or `reasoning_tokens > completion_tokens` without `total_tokens` fail closed).
+ * - OpenAI Responses: `input_tokens_details.cached_tokens` and `.cache_write_tokens`, and the same
+ *   self-proving independent-reasoning rule for `output_tokens_details.reasoning_tokens` with `total_tokens`.
  * - Anthropic: `cache_read_input_tokens` and `cache_creation_input_tokens` are added to
  *   `input_tokens`; a `cache_creation` object splits writes by TTL and sums to the total, except
  *   a total below the split that `input_tokens` holds the rest of (`foldedCacheWrites`), and a total
@@ -429,22 +466,49 @@ export function billedTokens(protocol: Protocol, usage: Json): BilledUsage {
           throw new RuleError(`cached prompt counters disagree: prompt_tokens_details.cached_tokens ${detail}, prompt_cache_hit_tokens ${hit}`);
         }
         // Moonshot documents a top-level `cached_tokens` (platform.moonshot.ai); it is read when neither counter
-        // above is reported, and must agree with the one that is.
+        // above is reported, and must agree with the one that is. Narrow exception (2026-12-28): a top-level
+        // `cached_tokens` of exactly 0 counts as unreported when `prompt_tokens_details.cached_tokens` or
+        // `prompt_cache_hit_tokens` is above 0 and every other check holds; pricing cached tokens at the
+        // cache-read rate never exceeds billing the whole prompt at the uncached rate. Any other disagreement
+        // (including 0 in details/hit with non-zero top-level) stays refused.
         const top = optionalCounter(usage, "cached_tokens");
-        if (top !== undefined && detail !== undefined && top !== detail) {
-          throw new RuleError(`cached prompt counters disagree: prompt_tokens_details.cached_tokens ${detail}, cached_tokens ${top}`);
+        const effectiveTop = top === 0n && ((detail !== undefined && detail > 0n) || (hit !== undefined && hit > 0n)) ? undefined : top;
+        if (effectiveTop !== undefined && detail !== undefined && effectiveTop !== detail) {
+          throw new RuleError(`cached prompt counters disagree: prompt_tokens_details.cached_tokens ${detail}, cached_tokens ${effectiveTop}`);
         }
-        if (top !== undefined && hit !== undefined && top !== hit) {
-          throw new RuleError(`cached prompt counters disagree: prompt_cache_hit_tokens ${hit}, cached_tokens ${top}`);
+        if (effectiveTop !== undefined && hit !== undefined && effectiveTop !== hit) {
+          throw new RuleError(`cached prompt counters disagree: prompt_cache_hit_tokens ${hit}, cached_tokens ${effectiveTop}`);
         }
-        cacheRead = detail ?? hit ?? top ?? 0n;
+        cacheRead = detail ?? hit ?? effectiveTop ?? 0n;
         // Cached reads, cache writes and uncached tokens are three disjoint parts of one prompt.
         cacheWrite = nestedCounter(usage, "prompt_tokens_details", "cache_write_tokens") ?? 0n;
+        output = openAiBilledOutput(
+          input,
+          output,
+          nestedCounter(usage, "completion_tokens_details", "reasoning_tokens"),
+          optionalCounter(usage, "total_tokens"),
+          {
+            input: "prompt_tokens",
+            output: "completion_tokens",
+            reasoning: "completion_tokens_details.reasoning_tokens",
+          },
+        );
         break;
       }
       case "open_ai_responses":
         cacheRead = nestedCounter(usage, "input_tokens_details", "cached_tokens") ?? 0n;
         cacheWrite = nestedCounter(usage, "input_tokens_details", "cache_write_tokens") ?? 0n;
+        output = openAiBilledOutput(
+          input,
+          output,
+          nestedCounter(usage, "output_tokens_details", "reasoning_tokens"),
+          optionalCounter(usage, "total_tokens"),
+          {
+            input: "input_tokens",
+            output: "output_tokens",
+            reasoning: "output_tokens_details.reasoning_tokens",
+          },
+        );
         break;
       case "anthropic_messages": {
         const top = anthropicPass(usage as JsonObject, input, output);

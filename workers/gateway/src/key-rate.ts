@@ -1,8 +1,9 @@
+import type { LimitBucket } from "@gray/config/gateway";
 import { isMaintenanceRefusal } from "@gray/config/maintenance";
 import { emitStructuredLog } from "@gray/config/wide-log";
-import { countOnce, type CountResult, type Region, type RetryTimers, type ShardCountTable, type ShardLocator } from "@gray/account";
+import { countOnce, type AdmitRefusal, type CountResult, type Region, type RetryTimers, type ShardCountTable, type ShardLocator } from "@gray/account";
 import { ApiError } from "@gray/errors";
-import { freeDisconnectThrottled, keyRateLimit } from "@gray/holds";
+import { freeDisconnectThrottled, keyRateLimit, workspaceLimit } from "@gray/holds";
 import { maintenanceError } from "./maintenance-mode.ts";
 
 /**
@@ -131,10 +132,46 @@ export function keyRateRefusal(limit: number, retryAfterMs: number, nowMs: numbe
 }
 
 /**
+ * The 429 for an admission's `key_rate_limit` refusal: the workspace's limit it hit, when the shard named one
+ * (`limitReason`), or the key's minute. `bucket`: the group the admission was sent with. A shard or bridge of a release
+ * before the reason names none, and a reason this build does not know is one of a later release; both read as the key's,
+ * as before.
+ */
+export function admitRateRefusal(result: Extract<AdmitRefusal, { code: "key_rate_limit" }>, bucket: LimitBucket | undefined, nowMs: number): ApiError {
+  const seconds = BigInt(Math.max(1, Math.ceil(result.retryAfterMs / 1000)));
+  const now = BigInt(Math.floor(nowMs / 1000));
+  switch (result.limitReason) {
+    case "workspace_rate":
+    case "workspace_concurrency":
+      return workspaceLimit({ reason: result.limitReason }, BigInt(result.limit), seconds, now);
+    case "bucket_rate":
+    case "bucket_concurrency":
+      if (bucket !== undefined) return workspaceLimit({ reason: result.limitReason, bucket }, BigInt(result.limit), seconds, now);
+      break;
+  }
+  return keyRateRefusal(result.limit, result.retryAfterMs, nowMs);
+}
+
+/**
  * 429 `free_disconnect_throttled` (CASE-05 T2): dedicated non-RPM refusal sending `Retry-After` only
  * (no `x-ratelimit-*` headers) when a key's qualifying unbilled-disconnect ratio triggers cooldown.
  */
 export function freeDisconnectRefusal(retryAfterMs: number, nowMs: number): ApiError {
   const seconds = BigInt(Math.max(1, Math.ceil(retryAfterMs / 1000)));
   return freeDisconnectThrottled(seconds, BigInt(Math.floor(nowMs / 1000)));
+}
+
+/** Seconds until a client may ask again whether the request that has its key has ended. Nobody knows when it does. */
+const RUNNING_RETRY_AFTER_SECONDS = 5n;
+
+/**
+ * 409 for a client's Idempotency-Key another request has. `running` (AdmitRefusal `running`): that request has not
+ * ended. Otherwise it ended, or the shard did not say. `returnsResult` (lane/standard-api.ts `keyReturnsResult`): the key
+ * answers with what that request makes once it is made, so the client is asked to come back with it. For any other API no
+ * repeat of the key gets an answer, so none is asked for: an SDK that repeated a timed-out call with its key stops here.
+ */
+export function keyTaken(running: boolean, returnsResult: boolean): ApiError {
+  if (!running) return new ApiError(409, "request_already_admitted");
+  const error = returnsResult ? new ApiError(409, "video_still_creating") : new ApiError(409, "request_still_running");
+  return error.withMeta("idempotency_key", "running").withRetryAfter(RUNNING_RETRY_AFTER_SECONDS);
 }

@@ -6,12 +6,13 @@
 import type { RequestTiming } from "../timing.ts";
 import type { FreeDisconnectClass, HoldToken } from "@gray/account";
 import type { FiledRest, Pattern } from "@gray/endpoint";
-import type { ApiError, Origins, AccountBlock, Stop } from "@gray/errors";
+import type { ApiError, Origins, AccountBlock, Outcome as RetryOutcome, Stop } from "@gray/errors";
 import type { OpencodeThinking } from "@gray/control";
 import type { BilledInput } from "@gray/holds";
 import type { Json, JsonObject } from "@gray/json";
-import { NO_PRICING_FEATURES, type CanonicalRequest, type PromptUnits, type RequestedPricingFeatures } from "@gray/protocol";
-import { type ConversationSource, DEFAULT_ROUTING_POLICY, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type RoutingPoolRefusal, type SessionKind } from "@gray/routing";
+import type { EvidenceServiceTier } from "@gray/ledger-keys";
+import { NO_PRICING_FEATURES, type CanonicalRequest, type PromptUnits, type Protocol, type RequestedPricingFeatures } from "@gray/protocol";
+import { type ConversationSource, DEFAULT_ROUTING_POLICY, hourlyExploreSeed, Preference, resolveRoutingParams, type RecordedEstimate, type RoutingDispatchPermitReason, type RoutingDispatchSkip, type RoutingDispatchSkipStep, type RoutingEvidence, type RoutingParams, type RoutingPoolFallback, type RoutingPoolRefusal, type SessionKind } from "@gray/routing";
 import type { Translation } from "@gray/translation";
 import { RateUnit } from "../admission.ts";
 import type { RequestBudget } from "../budget.ts";
@@ -42,7 +43,9 @@ import type { LaneAttempt, LaneDeps, LanePolicyOutcome, LaneReceiptDraft } from 
 import type { StackEventDigester } from "@gray/lane";
 import type { PeerHopBody } from "../lane/claude-code-user-id.ts";
 import type { LanePeerCall, Peer } from "../lane/peer-model.ts";
-import type { LanePolicyAnswer, GenerationProtocol, GatewayDeps, Attempt, StackPassthrough, Io } from "./types.ts";
+import type { LanePolicyAnswer, GenerationProtocol, GatewayDeps, Attempt, StackAnswerer, StackPassthrough, Io } from "./types.ts";
+import type { PrefixPlan } from "./billed-prefix.ts";
+import type { HoldCover } from "./hold-cover.ts";
 import type { MixedTranslationPool } from "./mixed-translation.ts";
 
 /** What the run is given or builds once in its constructor, and never replaces. */
@@ -199,6 +202,10 @@ export interface RequestFacts {
   toolCalls: number | null;
   toolNames: string[] | null;
   reasoningTokens: number | null;
+/** Whether the upstream's answer carried the model's reasoning or a count of it (@gray/protocol reasoning-signal.ts); null until an answer is read. */
+  responseReasoning: boolean | null;
+/** The model name the upstream's answer gives (answer-model.ts), for the record alone; null until an answer names one. */
+  responseModel: string | null;
 /** The translation the request is served through, when it has no native route or wins a mixed-protocol pool. */
   translation: Translation | null;
 /**
@@ -238,6 +245,8 @@ export interface RequestFacts {
  * pass, never holding either whole.
  */
   content: RequestContent | null;
+/** Nothing of the request is stored, by design (intake.ts `keepsNoContent`): `content` stays null and its row is no failure. */
+  contentWithheld: boolean;
 /** A tier C body's object in the content bucket. */
   spooled: string | null;
 /** When the body's REQUEST_BODY_MS ends, on the request's clock: a tier C body's read-backs end by it (`spoolRead`). */
@@ -290,7 +299,7 @@ export interface RoutingState {
   steeredKinds: AccountBlock[];
 /** The age of the ranking base its ranking read (routes.ts `rankingBaseAge`), null unmeasured, and its routes' shards' refusals (sinks.ts `rankingPoints`). */
   rankingBaseAgeMs: number | null;
-  readonly routeRefusals: { endpointId: string; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[];
+  readonly routeRefusals: { endpointId: string; protocol?: Protocol; rankKey: string; group: string; reason: string; atMs: number; borrowing: boolean }[];
 /** What the latest ranking read (routes.ts `rankedWith`), which a dispatch it chose carries to its point. */
   ranked: { readonly ageMs: number | null; readonly spanMs: number | null };
 /** The estimates the rankings read of their routes, by rank key (routes.ts `noteEstimates`): what an attempt there records (r29). */
@@ -351,6 +360,8 @@ export interface RoutingState {
   preference: Preference;
 /** What the request log records of the layered preference (`preference_facts`); null until it was layered. */
   preferenceRecord: PreferenceFacts | null;
+/** True when `preference.ignore` left exactly one eligible supplier on this model pass (2026-12-23 anti-griefing). */
+  ignoreSingleSupplier: boolean;
 /** Which setting level(s) (`request`, `key`, `workspace`) enabled each customer-facing restriction. */
   preferenceSettingSources: PreferenceSettingSources;
 /** The body named `provider`: the member is left out of every upstream body, as `Preference::take` removes it. */
@@ -403,6 +414,13 @@ export interface RoutingState {
  * was made of; null while its preference keeps it from going back to a provider (affinity off, an order).
  */
   session: { readonly key: string; readonly kind: SessionKind } | null;
+/**
+ * Exploration seed precomputed once per model attempt for client sessions (`hourlyExploreSeed(session.key, now)` in
+ * serve-model.ts), so admission hold sizing (`admission.ts`) and utility ranking (`ranking.ts`) share the exact same
+ * UTC-hour bucket even across an hour boundary, while independent entry replicas agree within the same hour. Null for
+ * non-client sessions or before session derivation.
+ */
+  exploreSeed: string | null;
 /** The session's provider when the model was ranked, its live record's endpoint; null for none. */
   sessionProvider: string | null;
 /** When the session's live record was established when the model was ranked; null for none. */
@@ -411,6 +429,8 @@ export interface RoutingState {
   sessionRouteFailed: boolean;
 /** The session hit its provider when the model was ranked: an answer there refreshes its record, never establishes another. */
   sessionHit: boolean;
+/** The request carries provider-bound state (plan-order.ts `Steering.operatorLocked`), as read when the model was ranked. */
+  operatorLocked: boolean;
 /** What the request ranks its routes by besides them (routes.ts `UtilityAsk`): admission's, which a failover's re-rank reads too. */
   utilityAsk: UtilityAsk | null;
 /** What the request ranked by (sinks.ts `RequestRecord.routingEvidence`); null before the request was ranked. */
@@ -429,6 +449,14 @@ export interface RoutingState {
   priceOverflowGuarded: boolean;
 /** Disclosure context when Option C official-reference anchoring or caller-opted `price_overflow: "allow"` applies. */
   priceGuard: PriceGuardContext | null;
+/** True while admitting/ranking a stepped cross-band capacity fallback pass after Band 0 hit permit saturation (`capacity/busy`). */
+  crossBandFallback: boolean;
+/** Indices in `chain` whose Band 0 was strictly `"busy"` on Pass 1 of a multi-model request, queued for cross-band fallback after every listed model's Band 0 has been tried. */
+  readonly capacityFallbackModels: number[];
+/** True on Pass 1 of a multi-model list (`chain.length > 1`) so every listed model tries Band 0 before any model steps cross-band. */
+  deferCrossBandFallback: boolean;
+/** True when the active model in the request carried the `:nitro` throughput-tier suffix. */
+  nitro: boolean;
 }
 
 /**
@@ -467,6 +495,12 @@ export interface PendingNoAttemptRefusal {
   readonly borrowing?: boolean;
   readonly shard?: string;
   readonly retryAfterS: number | null;
+}
+
+/** Metadata stashed for a held ambiguous 403 attempt pending corroboration or late failure settlement (`settleAmbiguousForbiddens`). */
+export interface HeldAmbiguousInfo {
+  readonly evidence: AttemptEvidence | undefined;
+  readonly pinned: boolean;
 }
 
 /** Admission, the models listed, the candidates and the attempts: what the dispatcher and the retries decided. */
@@ -544,7 +578,7 @@ export interface AdmissionState {
   attemptsAllowedCount: number | null;
   clientRetrying: boolean | null;
   retryStop: Stop | null;
-  readonly skippedRoutes: { endpointId: string; reason: string }[];
+  readonly skippedRoutes: { endpointId: string; reason: string; protocol?: Protocol }[];
   /** Terminal post-choice dispatch skip for the active model (`noteDispatchSkip`), cleared per model. */
   dispatchSkip: RecordedDispatchSkip | null;
   /** Pending 0-attempt 503 refusal warn payload (`stopError`), emitted once in `record()` on final commit. */
@@ -569,8 +603,10 @@ export interface AdmissionState {
   dispatcher: Dispatcher | null;
 /** The attempt in flight (asked or answering), until it ends. */
   current: Attempt | null;
-/** Refusing recovery probes' permits, released when their failover settles (`settleHeld`), by permit. */
+/** Refusing recovery probes' and held ambiguous 403s' permits, released when their failover settles, by permit. */
   readonly deferred: Map<string, { readonly upstreamMayStillWork: boolean; readonly facts: ReleaseFacts }>;
+  /** Held ambiguous 403 metadata by permit key, covering both ordinary permits (released immediately) and deferred recovery probes. */
+  readonly heldAmbiguous?: Map<string, HeldAmbiguousInfo>;
 /** This request's one repeat of a cold pass went (`coldRepeat`, F2 D131 at every route), whichever model it was for. */
   coldRepeated: boolean;
 /** The cold pass whose repeat is about to acquire (`otherOperator` takes it at that route's shard, once). */
@@ -611,11 +647,18 @@ export interface SettlementState {
   finalizeInDoubt: boolean;
 /** That resolution, in the request's `waitUntil`; the record waits for it (`settledBy`), never past its own deadline. */
   withheld: Promise<void> | null;
+  /** What the hold may be charged at most: the token's bound. Raised with it (hold-cover.ts). */
   boundM: bigint;
+  /** A hold narrowed to its first tier (hold-cover.ts), once admitted; null for one that covers its whole candidate set. */
+  cover: HoldCover | null;
+  /** What bounds the request's input beside its body, and what its answer's bill is recorded under (billed-prefix.ts); null: its body alone. */
+  prefix: PrefixPlan | null;
   ceiling: bigint;
   pricingFeatures: RequestedPricingFeatures;
   /** Informative header value (`tool=cap,...`) when unbounded hosted tool calls exceeded the default hold ceiling and were capped at settlement. */
   hostedToolBillingCap: string | null;
+  /** Authoritative served service tier (`"fast" | "priority" | "turbo"`, or null for standard) recorded at settlement. */
+  servedServiceTier: EvidenceServiceTier | null;
 }
 
 /** The answer as it goes to the client: its timing, its bytes, its headers and the trust gate's verdicts. */
@@ -763,6 +806,8 @@ export interface ZdrState {
   readonly laneSealedResponses: Map<string, SealedResponseState>;
 /** Decrypted zero-retention continuation item states for `item_reference`, keyed by plaintext item id. */
   readonly laneSealedItems: Map<string, SealedItemState>;
+/** What the two are counted at in the pool of held JSON's parsed size, beside the body's own. */
+  laneSealedParsedBytes: number;
 /** Stable per-conversation affinity id used on zero-retention Responses routes when the client sent no session id. */
   laneZdrAffinityId: string | null;
 /** Parsed request body held for Turn 1 sealing on zero-retention Responses routes. */
@@ -820,9 +865,10 @@ export interface StackPeerState {
   stackLeft: { readonly answered: boolean; readonly bodyHash: string } | null;
 /**
  * The relay account whose vendor answer ended a stack request (S27, S32): the served attempt's when its
- * charge settles, or the attempt's whose vendor error the client was served.
+ * charge settles, or the attempt's whose vendor error the client was served. The request's row names it only beside
+ * that attempt's endpoint (`rowRelayAccount`).
  */
-  stackAnsweredAccount: string | null;
+  stackAnswerer: StackAnswerer | null;
 /**
  * The stack VMs that turned this request away at their capacity: their egress budget ended a dialed answer before any of
  * it was released, or peerlink refused the hop's stream at its cap (`PEER_CAPACITY_CODES`) (`peerFailed`). No other
@@ -831,6 +877,8 @@ export interface StackPeerState {
  * refusals alone are bounded by the plan's attempts. Null until the first.
  */
   stackCapacityCut?: { readonly peers: Set<Peer>; failovers: number } | null;
+/** The stack VMs that had no room for this request's body (`peer_overloaded`), each with the endpoints it refused it at. */
+  stackFull?: Map<Peer, Set<string>> | null;
 /**
  * A stack relay's vendor error the dispatcher passed over for another route (`stackVendorPassedOver`): the client's
  * answer (its status and body, `passthrough`, when the vendor answered with a status; its classification for an
@@ -914,6 +962,8 @@ export function newRequestFacts(): RequestFacts {
     toolCalls: null,
     toolNames: null,
     reasoningTokens: null,
+    responseReasoning: null,
+    responseModel: null,
     translation: null,
     mixedPool: null,
     translationCap: null,
@@ -923,6 +973,7 @@ export function newRequestFacts(): RequestFacts {
     mayHoldHandles: false,
     issuedRoutes: new Set(),
     content: null,
+    contentWithheld: false,
     spooled: null,
     bodyDeadline: Number.POSITIVE_INFINITY,
     bodyReadMs: null,
@@ -955,6 +1006,22 @@ export function presetFloor(run: { readonly facts: { readonly privatePoolId: str
   return run.routing.routingStated.minAvailability || run.facts.privatePoolId !== null ? null : run.routing.routingParams.minAvailability;
 }
 
+/**
+ * The exploration seed (`UtilityAsk.exploreSeed`) for the active model attempt: for non-declined client sessions, the
+ * UTC-hour-bucketed `hourlyExploreSeed` computed once per model attempt (so admission hold sizing and ranking agree even
+ * across a UTC hour boundary, and independent entry replicas roll identically within an hour while long-lived sessions
+ * re-roll each hour); for declined redraws and non-client sessions, `requestKey`.
+ */
+export function requestExploreSeed(
+  run: { readonly routing: Pick<RoutingState, "session" | "exploreSeed"> },
+  requestKey: string,
+  nowMs: number,
+  sessionDeclined = false,
+): string {
+  if (sessionDeclined || run.routing.session?.kind !== "client") return requestKey;
+  return (run.routing.exploreSeed ??= hourlyExploreSeed(run.routing.session.key, nowMs));
+}
+
 export function newRoutingState(): RoutingState {
   return {
     snapshot: null,
@@ -976,6 +1043,7 @@ export function newRoutingState(): RoutingState {
     routingGroup: "",
     preference: Preference.DEFAULT,
     preferenceRecord: null,
+    ignoreSingleSupplier: false,
     preferenceSettingSources: EMPTY_PREFERENCE_SETTING_SOURCES,
     stripProvider: false,
     stripRouting: false,
@@ -991,10 +1059,12 @@ export function newRoutingState(): RoutingState {
     affinityKey: null,
     conversationSource: null,
     session: null,
+    exploreSeed: null,
     sessionProvider: null,
     sessionEstablishedAt: null,
     sessionRouteFailed: false,
     sessionHit: false,
+    operatorLocked: false,
     utilityAsk: null,
     routingEvidence: null,
     eligibleRoutes: null,
@@ -1004,6 +1074,10 @@ export function newRoutingState(): RoutingState {
     priceOverflowExcluded: 0,
     priceOverflowGuarded: false,
     priceGuard: null,
+    crossBandFallback: false,
+    capacityFallbackModels: [],
+    deferCrossBandFallback: false,
+    nitro: false,
   };
 }
 
@@ -1052,6 +1126,7 @@ export function newAdmissionState(): AdmissionState {
     dispatcher: null,
     current: null,
     deferred: new Map<string, { readonly upstreamMayStillWork: boolean; readonly facts: ReleaseFacts }>(),
+    heldAmbiguous: new Map<string, HeldAmbiguousInfo>(),
     coldRepeated: false,
     coldRepeatAt: null,
     earlyProbeSpent: false,
@@ -1076,9 +1151,12 @@ export function newSettlementState(): SettlementState {
     finalizeInDoubt: false,
     withheld: null,
     boundM: 0n,
+    cover: null,
+    prefix: null,
     ceiling: 0n,
     pricingFeatures: NO_PRICING_FEATURES,
     hostedToolBillingCap: null,
+    servedServiceTier: null,
   };
 }
 
@@ -1153,6 +1231,7 @@ export function newZdrState(): ZdrState {
   return {
     laneSealedResponses: new Map<string, SealedResponseState>(),
     laneSealedItems: new Map<string, SealedItemState>(),
+    laneSealedParsedBytes: 0,
     laneZdrAffinityId: null,
     laneZdrRequestBody: null,
     laneTranslatedExpansion: null,
@@ -1175,7 +1254,7 @@ export function newStackPeerState(): StackPeerState {
     stackReplacedError: false,
     stackGrayBody: false,
     stackLeft: null,
-    stackAnsweredAccount: null,
+    stackAnswerer: null,
     stackVendorAnswer: null,
     relayChangeHeld: null,
     relayChangePermit: null,

@@ -7,7 +7,7 @@ import { COUNT_REPLY_LIMIT } from "@gray/protocol";
 import { egressBodyTooLarge } from "../body.ts";
 import { platformTimers } from "../client.ts";
 import { VM_BODY_LIMIT_SOURCE, cfCountTokensBodyCap, laneRawBodyCap, gatewayMemoryCapacityError } from "../lane/body-limits.ts";
-import { egressOwnAnswer, egressRefused, egressSentNothing, forwardedStream, laneOutcomeWord, latencyBand } from "../lane/hooks.ts";
+import { egressOwnAnswer, egressRefused, egressSentNothing, emitUpstreamEdgeBlockedLog, forwardedStream, laneOutcomeWord, latencyBand } from "../lane/hooks.ts";
 import { newLaneReceiptId } from "../lane/run-common.ts";
 import type { LaneReceiptDraft } from "../lane/types.ts";
 import type { Route } from "../routes.ts";
@@ -87,7 +87,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
           });
         }
       }
-      pushAttempt(run, route, startedAt, null, timedOut ? "timeout" : "upstream_error", "count_tokens_unavailable");
+      pushAttempt(run, route, startedAt, null, timedOut ? "timeout" : "upstream_error", "count_tokens_unavailable", run.presence.gone ? { hopCode: null } : {});
       return !taken && !timedOut && !run.presence.gone ? { kind: "connect" } : { kind: "unavailable", again: !timedOut && !run.presence.gone };
     }
 
@@ -109,7 +109,8 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
         }
         switch (own.kind) {
           case "before_vendor":
-            pushAttempt(run, route, startedAt, status, "upstream_error", "count_tokens_unavailable");
+            // Egress's own answer: the status is Gray's, not the vendor's.
+            pushAttempt(run, route, startedAt, status, "upstream_error", "count_tokens_unavailable", { hopCode: "upstream_transport" });
             return countStep(bareOutcome("connect", elapsed), false, repeatedConnect) === "repeat" ? { kind: "connect" } : { kind: "unavailable", again: true };
           case "after_vendor":
             if (laneContext!.kind === "relay") {
@@ -122,7 +123,8 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
                 latency_bucket: latencyBand(elapsed),
               });
             }
-            pushAttempt(run, route, startedAt, status, "upstream_error", "count_tokens_unavailable");
+            // Egress's own answer: the status is Gray's, not the vendor's.
+            pushAttempt(run, route, startedAt, status, "upstream_error", "count_tokens_unavailable", { hopCode: "upstream_transport" });
             return { kind: "unavailable", again: true };
           case "capacity":
             return { kind: "stop", stage: "routes", error: gatewayMemoryCapacityError() };
@@ -149,6 +151,19 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
       }
 
       const classified = classify(status, headerReader(response.headers), errBytes, classifyContext(run, model, route, restoredPairs), elapsed, clock());
+      if (classified.outcome.edgeBlocked === true && classified.outcome.edgeBlockCode !== undefined) {
+        emitUpstreamEdgeBlockedLog({
+          requestId: run.requestId,
+          endpointId: route.record.endpointId,
+          cfCode: classified.outcome.edgeBlockCode,
+          workspaceId: run.key?.workspaceId ?? null,
+          attempt: run.attempts.length,
+          lane:
+            run.lane === null
+              ? null
+              : { affinityKey: run.lane.state?.affinityKey, affinityKeySource: run.lane.state?.affinityKeySource, nowMs: run.deps.clock() },
+        });
+      }
       const counted = countStep(classified.outcome, unvouched, repeatedConnect);
       // A relay route reaches only an official vendor's API, which counts tokens: a count path missing there is its failure.
       const step = counted === "uncounted" && laneContext?.kind === "relay" ? "next" : counted;
@@ -156,7 +171,7 @@ export async function executeHttpAttempt(run: CountRunCore, input: {
         // The route's API has no token count, which no standard asks of it: the attempt counts neither for nor against
         // the route (recorded `rejected`, as the server records it), and nothing here reaches its circuit, rests,
         // ranking, evidence or `providerFailure`.
-        pushAttempt(run, route, startedAt, status, "count_unsupported", "count_tokens_unsupported", true);
+        pushAttempt(run, route, startedAt, status, "count_unsupported", "count_tokens_unsupported", { rejected: true });
         return { kind: "uncounted" };
       }
       pushAttempt(run, route, startedAt, status, "upstream_error", step === "rejected" ? "count_tokens_request_rejected" : "count_tokens_unavailable");

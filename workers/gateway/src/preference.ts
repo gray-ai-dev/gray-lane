@@ -1,9 +1,12 @@
+import { label as clientLabel } from "@gray/client-apps";
 import { ApiError } from "@gray/errors";
+import { compareUtf8 } from "@gray/json";
 import { LANE_PROTOCOLS } from "@gray/lane";
 import type { Protocol } from "@gray/protocol";
-import { Preference, SessionStore, isRoutingRef, parseTagPattern, sessionSeed, type Constraint, type RequestedSort, type RouteTag, type SessionRecord, type Tags, type TrustedHostId, type TtftPercentile, type UtilityResult } from "@gray/routing";
+import { HANDLE_ROUTING_REFUSED, Preference, SessionStore, isRoutingRef, parseTagPattern, sessionSeed, type Constraint, type PublishedRouteEntry, type RequestedSort, type RouteTag, type SessionRecord, type Tags, type TrustedHostId, type TtftPercentile, type UtilityResult } from "@gray/routing";
 import { VERIFIED_HOST_WINDOW_MS } from "@gray/config/gateway";
-import { bedrockHost, eligibleAt, laneServedKey, providerRef, routeServes, supplierRef } from "@gray/snapshot";
+import { bedrockHost, eligibleAt, laneServedKey, providerRef, routeServes, routeTierOf, supplierRef } from "@gray/snapshot";
+export { routeTierOf };
 import { LRUCache } from "lru-cache";
 import type { PlanPreference } from "./plan-order.ts";
 import type { GatewaySnapshot, RouteRecord } from "./snapshot.ts";
@@ -27,8 +30,38 @@ export type PreferenceSource = "request" | "key" | "workspace";
  * and the registered references (a `GatewaySnapshot` is one); its routes by their endpoint and supplier alone.
  */
 export interface PreferenceSnapshot extends Pick<GatewaySnapshot, "routingDefaults" | "registered" | "published" | "handles"> {
-  /** With each route's model and public tag, which a tag pattern is resolved against. */
-  readonly routes: readonly { readonly operator: string; readonly endpointId: string; readonly model?: string; readonly tag?: RouteTag }[];
+  /** With each route's model, handle-free tier, and public tag, which a tag pattern is resolved against. */
+  readonly routes: readonly { readonly operator: string; readonly endpointId: string; readonly model?: string; readonly tier?: string | null; readonly tag?: RouteTag }[];
+}
+
+/** Trailing OpenRouter-compatible model suffix opting into accelerated throughput-first routing. */
+export const NITRO_SUFFIX = ":nitro";
+/** A model name ending in it asks for confidential serving (`Preference.confidential`, confidential.ts). */
+export const CONFIDENTIAL_SUFFIX = ":confidential";
+
+/**
+ * Strips a trailing `:nitro` suffix from `stated` unless `stated` matches a verbatim model id in the snapshot.
+ * Preserves existing colon tags (such as `:abliterated`, `:uncensored`, `:free`) and never strips bare `":nitro"`.
+ */
+export function stripNitro(
+  snapshot: { readonly routes: readonly { readonly model: string }[]; readonly mapped?: readonly { readonly model: string }[] },
+  stated: string,
+): { readonly model: string; readonly nitro: boolean } {
+  if (!stated.endsWith(NITRO_SUFFIX) || stated.length <= NITRO_SUFFIX.length) return { model: stated, nitro: false };
+  if (snapshot.mapped?.some((m) => m.model === stated) === true || snapshot.routes.some((r) => r.model === stated)) {
+    return { model: stated, nitro: false };
+  }
+  return { model: stated.slice(0, -NITRO_SUFFIX.length), nitro: true };
+}
+
+/**
+ * Takes a trailing `:confidential` off `stated`, unless the snapshot maps or routes the full name. Either way a name that
+ * ends in it asks for confidential serving, so a listed name is never served without it.
+ */
+export function stripConfidential(snapshot: Parameters<typeof stripNitro>[0], stated: string): { readonly model: string; readonly confidential: boolean } {
+  if (!stated.endsWith(CONFIDENTIAL_SUFFIX) || stated.length <= CONFIDENTIAL_SUFFIX.length) return { model: stated, confidential: false };
+  if (snapshot.mapped?.some((m) => m.model === stated) === true || snapshot.routes.some((r) => r.model === stated)) return { model: stated, confidential: true };
+  return { model: stated.slice(0, -CONFIDENTIAL_SUFFIX.length), confidential: true };
 }
 
 /**
@@ -41,55 +74,89 @@ export interface PreferenceSnapshot extends Pick<GatewaySnapshot, "routingDefaul
 export function untagged(
   snapshot: { readonly routes: readonly { readonly model: string }[]; readonly mapped?: readonly { readonly model: string }[] },
   stated: string,
-): { readonly ok: true; readonly model: string; readonly tag: string | null } | { readonly ok: false; readonly code: "routing_invalid" } {
+): { readonly ok: true; readonly model: string; readonly tag: string | null } | { readonly ok: false; readonly code: "routing_invalid"; readonly message?: string } {
   const at = stated.indexOf("@");
   if (at < 0 || snapshot.mapped?.some((m) => m.model === stated) === true || snapshot.routes.some((r) => r.model === stated)) return { ok: true, model: stated, tag: null };
   const tag = stated.slice(at + 1);
-  if (!isRoutingRef(tag) && parseTagPattern(tag) === null) return { ok: false, code: "routing_invalid" };
-  return { ok: true, model: stated.slice(0, at), tag };
+  if (isRoutingRef(tag)) return { ok: true, model: stated.slice(0, at), tag };
+  if (parseTagPattern(tag) !== null) return { ok: false, code: "routing_invalid", message: HANDLE_ROUTING_REFUSED };
+  return { ok: false, code: "routing_invalid" };
 }
 
 /**
- * Takes the tag pattern off every model string of a generation request (inference.rs `take_tags`): its `model`
- * and each of the `models` it lists (the requested one first among them). The models alone, and the pattern of
+ * Takes the reference selector off every model string of a generation request (inference.rs `take_tags`): its `model`
+ * and each of the `models` it lists (the requested one first among them). The models alone, and the selector of
  * each listed model in order (of the one model when it lists none); `tags` is empty when no model string
- * carries one, the usual request.
+ * carries one, the usual request. Handle/tag patterns are refused (`400 routing_invalid`).
  */
 export function takeTags(
   snapshot: Parameters<typeof untagged>[0],
   model: string,
   models: readonly string[],
-): { readonly ok: true; readonly model: string; readonly models: readonly string[]; readonly tags: readonly (string | null)[] } | { readonly ok: false; readonly code: "routing_invalid" } {
-  if (!model.includes("@") && !models.some((m) => m.includes("@"))) return { ok: true, model, models, tags: [] };
-  const own = untagged(snapshot, model);
+):
+  | { readonly ok: true; readonly model: string; readonly models: readonly string[]; readonly tags: readonly (string | null)[]; readonly nitro?: readonly boolean[]; readonly confidential?: readonly boolean[] }
+  | { readonly ok: false; readonly code: "routing_invalid"; readonly message?: string } {
+  const mayTag = model.includes("@") || models.some((m) => m.includes("@"));
+  const mayNitro = model.endsWith(NITRO_SUFFIX) || models.some((m) => m.endsWith(NITRO_SUFFIX));
+  const mayConfide = model.includes(CONFIDENTIAL_SUFFIX) || models.some((m) => m.includes(CONFIDENTIAL_SUFFIX));
+  if (!mayTag && !mayNitro && !mayConfide) return { ok: true, model, models, tags: [] };
+  const readOne = (stated: string) => {
+    const u = untagged(snapshot, stated);
+    if (!u.ok) return u;
+    // The two suffixes are read in either order; the request that carries both is refused (intake.ts).
+    const outer = stripConfidential(snapshot, u.model);
+    const n = stripNitro(snapshot, outer.model);
+    const inner = stripConfidential(snapshot, n.model);
+    return { ok: true as const, model: inner.model, tag: u.tag, nitro: n.nitro, confidential: outer.confidential || inner.confidential };
+  };
+  const own = readOne(model);
   if (!own.ok) return own;
   const bare: string[] = [];
   const tags: (string | null)[] = [];
+  const nitros: boolean[] = [];
+  const confided: boolean[] = [];
   for (const listed of models) {
-    const read = untagged(snapshot, listed);
+    const read = readOne(listed);
     if (!read.ok) return read;
     bare.push(read.model);
     tags.push(read.tag);
+    nitros.push(read.nitro);
+    confided.push(read.confidential);
   }
-  return { ok: true, model: own.model, models: bare, tags: models.length === 0 ? [own.tag] : tags };
+  const outTags = models.length === 0 ? [own.tag] : tags;
+  const outNitro = models.length === 0 ? [own.nitro] : nitros;
+  const anyTag = outTags.some((t) => t !== null);
+  const anyNitro = outNitro.some(Boolean);
+  const outConfidential = models.length === 0 ? [own.confidential] : confided;
+  return {
+    ok: true,
+    model: own.model,
+    models: bare,
+    tags: anyTag ? outTags : [],
+    ...(anyNitro ? { nitro: outNitro } : {}),
+    ...(outConfidential.some(Boolean) ? { confidential: outConfidential } : {}),
+  };
 }
 
 /**
- * Whether `route` is a candidate under the opt-in rule of a route with a tier (`tier_admitted`, `Preference.optsIn`); a
- * route without one always is. A request whose routing parameters are explicit opts every tiered route in: the caller
- * must mark the request's preference with `Preference.withRoutingExplicit` before it is layered (`layeredOver`), which
- * is also what keeps an order naming only tiered routes. `routingExplicit` is only there so the callers compile until
- * they do; it goes after r17's merge.
+ * Whether `route` is a candidate under the opt-in rule of a route with a tier (`tier_admitted`, `Preference.admitsTier`);
+ * a route without one always is. Reads the handle-free `route.tier` independently of `route.tag` and supplier handles.
+ * Only `:nitro`, `service_tier: "priority"`, and explicit 64-hex `provider_ref` opt in; stated routing parameters do not.
  */
-export function tierAdmitted(preference: Preference, route: { readonly operator: string; readonly endpointId: string; readonly tag?: RouteTag }, routingExplicit = false): boolean {
-  return (route.tag?.tier ?? null) === null || routingExplicit || preference.optsIn(providerRef(route.operator, route.endpointId));
+export function tierAdmitted(
+  preference: Preference,
+  route: { readonly operator: string; readonly endpointId: string; readonly tier?: string | null; readonly tag?: RouteTag },
+): boolean {
+  const tier = routeTierOf(route);
+  if (tier === null) return true;
+  return preference.admitsTier(providerRef(route.operator, route.endpointId), tier);
 }
 
 /**
- * Whether a routing mode would make `route` a candidate it is not now: it has a tier the request did not opt in to
- * (`tierAdmitted`), and the request's lists admit it. Any stated routing parameter opts every tiered route in.
+ * Whether opting in to tiered routes would make `route` a candidate it is not now: it has a tier the request did not
+ * opt in to (`tierAdmitted`), and the request's lists admit it.
  */
-export function awaitsMode(preference: Preference, route: { readonly operator: string; readonly endpointId: string; readonly tag?: RouteTag }): boolean {
+export function awaitsMode(preference: Preference, route: { readonly operator: string; readonly endpointId: string; readonly tier?: string | null; readonly tag?: RouteTag }): boolean {
   if (tierAdmitted(preference, route)) return false;
   const [provider, supplier] = refsOf(route);
   return preference.admits(provider, supplier);
@@ -117,17 +184,18 @@ export function registeredOf(snapshot: PreferenceSnapshot): ReadonlySet<string> 
   return refs;
 }
 
-/** Every published route as its references and whether it has a tier (`layered_over`'s `published`): the snapshot's, else its routes'. */
-function publishedOf(snapshot: PreferenceSnapshot): readonly (readonly [string, string, boolean?])[] {
-  return snapshot.published ?? snapshot.routes.map((r) => [...refsOf(r), (r.tag?.tier ?? null) !== null] as const);
+/** Every published route as its references and optional tier (`layered_over`'s `published`): the snapshot's, else its routes'. */
+function publishedOf(snapshot: PreferenceSnapshot): readonly PublishedRouteEntry[] {
+  if (snapshot.published !== undefined) return snapshot.published;
+  return snapshot.routes.map((r) => {
+    const tier = routeTierOf(r);
+    return tier === null ? refsOf(r) : ([...refsOf(r), true, tier] as const);
+  });
 }
 
-/** What a level's tag patterns are resolved against for `model` (inference.rs `tags_of`): the model's tagged routes, each by its `providerRef`, and every registered handle. */
-export function tagsOf(snapshot: PreferenceSnapshot, model: string | null): Tags {
-  return {
-    routes: snapshot.routes.flatMap((r) => (r.model === model && r.tag !== undefined ? [[providerRef(r.operator, r.endpointId), r.tag] as const] : [])),
-    handles: snapshot.handles ?? {},
-  };
+/** Buyer routing never resolves handle/tag patterns against snapshot handles or route tags (owner, 2026-12-22). */
+export function tagsOf(_snapshot: PreferenceSnapshot, _model: string | null): Tags {
+  return { routes: [], handles: {} };
 }
 
 /**
@@ -428,8 +496,9 @@ export function modelCheckUnpinned(): ApiError {
 }
 
 /** The answer to a request whose own preference (a model string's tag, `takeTags`) is refused with `code`: `routing_invalid` or `routing_ambiguous`, 400 (`unreadable_preference`). */
-export function unreadablePreference(code: "routing_invalid" | "routing_ambiguous"): ApiError {
-  return new ApiError(400, code);
+export function unreadablePreference(code: "routing_invalid" | "routing_ambiguous", message?: string): ApiError {
+  const error = new ApiError(400, code);
+  return message === undefined ? error : error.withMessage(message);
 }
 
 /**
@@ -599,6 +668,22 @@ function trustedHostsSubject(key: string): string {
 }
 
 /**
+ * What an answer for want of a route adds when the catalog holds routes of `model` that serve only the clients their
+ * relays name: that fact and those clients, or null without such a route. It reads the catalog alone, never the request's
+ * client: the answer's size is in the lane's record, so words that depended on the client would tell it
+ * (docs/confidential-lane-stack-routing.md, route `accepted_clients` allowlists).
+ */
+export function clientLimitsSentence(routes: readonly { readonly model: string; readonly acceptedClients?: readonly string[] }[], model: string): string | null {
+  const clients = [...new Set(routes.filter((r) => r.model === model).flatMap((r) => r.acceptedClients ?? []))].sort(compareUtf8).map(clientLabel);
+  return clients.length === 0 ? null : `Some routes for this model accept only specific clients (${clients.join(", ")}).`;
+}
+
+/** The 503 `no_available_provider` of a model with such routes (`clientLimitsSentence`); any other error, or a model without them, as it is. */
+export function withClientLimits(error: ApiError, sentence: string | null): ApiError {
+  return sentence === null || error.code !== "no_available_provider" ? error : error.withMessage(`No verified provider can serve this model right now. ${sentence} Choose another model.`);
+}
+
+/**
  * Actionable 400 `verifiable_routes_unavailable`: tells the caller which setting (`request`, `key`, `workspace`)
  * required "Trusted hosts only", whether standard routes serve the model on this API, and the direct Console URLs.
  */
@@ -606,6 +691,8 @@ export function verifiableUnavailableError(options: {
   readonly model?: string | null;
   readonly sources?: readonly PreferenceSource[];
   readonly standardAvailable?: boolean;
+  /** `clientLimitsSentence` of the model. */
+  readonly clientLimits?: string | null;
 }): ApiError {
   const key = sourceKeyOf(options.sources);
   const subject = trustedHostsSubject(key);
@@ -644,7 +731,7 @@ export function verifiableUnavailableError(options: {
       break;
   }
   return new ApiError(400, "verifiable_routes_unavailable")
-    .withMessage(`${subject}, and ${availability}. ${action}`)
+    .withMessage(`${subject}, and ${availability}. ${action}${options.clientLimits == null ? "" : ` ${options.clientLimits}`}`)
     .withHelp(key === "request" ? "models" : "keys_and_models");
 }
 

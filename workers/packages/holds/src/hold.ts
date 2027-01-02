@@ -6,16 +6,11 @@
  */
 import { ApiError } from "@gray/errors";
 import { isGeneration, type Protocol } from "@gray/protocol";
+import { MAX_ENTRY_MICROUSD } from "./entry-cap.ts";
 import { addI64, addU64, divCeil, I64_MAX, max, min, mulU64, priceTokens, subI64, subU64, U128_MAX, type RateBound } from "./rates.ts";
 import { answerMemoryRefusal, insufficientBalance, keySpendLimit } from "./refusals.ts";
 
-/**
- * The most one charge may be, in micro-USD: the credit contract's `caps().maxEntryAmount`, $100
- * (`defaultCaps` in contracts/script/Deploy.s.sol, docs/onchain-credit.md 7.1;
- * crates/gray-gateway/src/config/mod.rs `MAX_ENTRY_MICROUSD`). A charge above it freezes the account,
- * so no request is held for more.
- */
-export const MAX_ENTRY_MICROUSD = 100_000_000n;
+export { MAX_ENTRY_MICROUSD };
 /**
  * The most a model API request (images, audio, video, embeddings, rerank, System One) is held for
  * when no operator cap applies: $20, the per-request ceiling every request had until 2026-10-15

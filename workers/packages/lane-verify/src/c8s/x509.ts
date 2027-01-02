@@ -193,7 +193,7 @@ export function decodeOid(content: Uint8Array, code: C8sVerifyFailureCode = "ide
   return arcs.join(".");
 }
 
-function decodeAsn1TimeMs(node: DerNode, code: C8sVerifyFailureCode): number {
+export function decodeAsn1TimeMs(node: DerNode, code: C8sVerifyFailureCode): number {
   const s = new TextDecoder("ascii").decode(node.content);
   if (node.tag === TAG.UTC_TIME) {
     const m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/.exec(s);
@@ -429,7 +429,7 @@ export function assertsCA(cert: ParsedCert): boolean {
   }
 }
 
-function permitsCertSign(cert: ParsedCert): boolean {
+export function permitsCertSign(cert: ParsedCert): boolean {
   const val = cert.extensions.get(OID.KEY_USAGE);
   if (val === undefined) return true;
   try {

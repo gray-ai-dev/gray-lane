@@ -4,6 +4,7 @@
  */
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { LANE_BRIDGE_CALL_MS } from "@gray/lane-wire";
+import type { Peer } from "../lane/peer-model.ts";
 import type { LaneDeps } from "../lane/types.ts";
 import { REST_EGRESS_REGION } from "../rests.ts";
 import type { RouteRecord } from "../snapshot.ts";
@@ -84,6 +85,12 @@ export function entryPeers(run: StackRoutesRun): NonNullable<LaneDeps["peers"]> 
   const lane = run.lane;
   if (lane === null || lane.peers === undefined || (lane.stackConfig?.relayId ?? null) !== null) return null;
   return lane.peers;
+}
+
+/** The usable VMs of a stack route's relay on an entry; none for any other route. */
+export function stackPeersOf(run: StackRoutesRun, route: RouteRecord): readonly Peer[] {
+  const peers = entryPeers(run);
+  return peers === null || route.lane === undefined || route.lane === null || !stackRoute(run, route) ? [] : peers.registry.usable(route.lane.relayId);
 }
 
 /**

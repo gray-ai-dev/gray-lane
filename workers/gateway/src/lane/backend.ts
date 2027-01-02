@@ -2,7 +2,7 @@ import { ReceiptBuilder, StackEventsChain, type SignedReceipt } from "@gray/atte
 import type { GatewayConfig } from "@gray/config/gateway";
 import { emitStructuredLog } from "@gray/config/wide-log";
 import { ApiError, ERROR_BODY_WAIT_MS, isErrorBody } from "@gray/errors";
-import { isObject, parseStrictBytes, toJsonString, type Json } from "@gray/json";
+import { type FusedBodyScan, isObject, parseStrictBytes, toJsonString, type Json } from "@gray/json";
 import { stackBodyDigest, StackEventDigester, type LaneProtocol } from "@gray/lane";
 import {
   BridgeWireError,
@@ -44,8 +44,10 @@ import { parseCountBodyHeld, parseHeld, type ParsedRequest } from "../parse.ts";
 import { primeStream, relayStream } from "../relay.ts";
 import { countedChecks } from "../sinks.ts";
 import { AnswerShare, Retained } from "../retained.ts";
-import { LARGE_BODY_RETRY_AFTER_SECONDS } from "./body-limits.ts";
-import { completedResponse } from "./codex.ts";
+import { JSON_VALUE_PARSED_BYTES, jsonMembersTooLarge, LANE_JSON_PARSED_MAX_BYTES, LARGE_BODY_RETRY_AFTER_SECONDS } from "./body-limits.ts";
+import { jsonTextValues } from "./json-values.ts";
+import { completedResponse, keptWeight } from "./codex.ts";
+import { textParsedBytes } from "../answer-arguments.ts";
 import { bodyHashOf, laneSafeLog, responseHash } from "./hooks.ts";
 import { PeerAttempts, type PeerState } from "./peer.ts";
 import {
@@ -137,6 +139,14 @@ export function peerRefusal(code: PeerRefusalCode): Response {
   return new Response(encodePeerRefusal(code), { status: PEER_REFUSAL_STATUS[code], headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
+/**
+ * What the strings of a request hold as JSON is bounded as at the entry (body-limits.ts), before it is parsed. Nothing is
+ * held for it: this parse ends before the vendor's wait (`#prepare`).
+ */
+function textTooLarge(value: Json): ApiError | null {
+  return jsonTextValues(value) * JSON_VALUE_PARSED_BYTES > LANE_JSON_PARSED_MAX_BYTES ? jsonMembersTooLarge(LANE_JSON_PARSED_MAX_BYTES) : null;
+}
+
 /** Fail-closed capacity refusal before any frame (503, `dialed: false`) when live attempts, nonce window, JSON body pool, or large-body concurrency is saturated. */
 export function peerOverloaded(retryAfterSeconds: number = LARGE_BODY_RETRY_AFTER_SECONDS): Response {
   const seconds = Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 1 ? Math.ceil(retryAfterSeconds) : LARGE_BODY_RETRY_AFTER_SECONDS;
@@ -154,6 +164,8 @@ export interface BackendInput {
   readonly envelope: PeerEnvelopeDto;
   /** The client's exact bytes (check 5 held them to `received_sha256`). */
   readonly body: Uint8Array;
+  /** Optional fused WASM pre-scan computed while receiving `body` over the peer hop. */
+  readonly preScan?: FusedBodyScan;
   /** True for Anthropic `/v1/messages/count_tokens`. */
   readonly countTokens?: boolean;
   readonly cfg: GatewayConfig;
@@ -335,9 +347,11 @@ class HopStream {
 
 class BackendRun {
   /** The input without the client's bytes, which `#received` holds until `#prepare` takes them. */
-  readonly #input: Omit<BackendInput, "body">;
+  readonly #input: Omit<BackendInput, "body" | "preScan">;
   /** The client's bytes, until `#prepare` takes them: nothing of the run holds them through the vendor's wait. */
   #received: Uint8Array | null;
+  /** The fused WASM pre-scan of `#received`, released alongside `#received` in `#takeReceived`. */
+  #preScan: FusedBodyScan | undefined;
   /** The inner receipt's `request.received` hash, taken when the run starts (S26 v2). */
   readonly #receivedHash: string;
   /** The debug capture's copy of the client's bytes (at most DEBUG_BODY_KEPT_MAX_BYTES) and their size; null: no store. */
@@ -411,6 +425,8 @@ class BackendRun {
   readonly #readsConnReused: boolean;
   /** The entry named `account_fault`: it reads `end.account_fault` on a `relay_failed` end of a proxied call reset before any answer. */
   readonly #readsAccountFault: boolean;
+  /** The entry named `own_limit`: it reads `end.own_limit` on a `cut` end. */
+  readonly #readsOwnLimit: boolean;
   /** The entry reads `decline_client_refused`. */
   readonly #readsClientRefused: boolean;
   /** The call ended because the accounts asked do not take the request's client (`StackCall.refusedForClient`). */
@@ -438,11 +454,14 @@ class BackendRun {
   /** How the stack VM itself ended the answer, for `countedChecks`: its own limit or failure, the entry gone, its deadline. */
   #ownEnd: "gray_error" | "client_left" | null = null;
   #deadlineCut = false;
+  /** A limit on what this VM holds of its answers ended the answer: `end.own_limit` when part of it was released. */
+  #ownLimit = false;
 
   constructor(input: BackendInput, route: StackRelayRoute | null, key: string, hop: HopStream) {
-    const { body, ...rest } = input;
+    const { body, preScan, ...rest } = input;
     this.#input = rest;
     this.#received = body;
+    this.#preScan = preScan;
     this.#receivedHash = bodyHashOf(body);
     this.#capturedBody = input.debug === undefined ? null : { bytes: keptDebugBody(body), size: body.length };
     this.#route = route;
@@ -471,6 +490,7 @@ class BackendRun {
     this.#readsRestoredMedia = reads.has("restored_media");
     this.#readsConnReused = reads.has("conn_reused");
     this.#readsAccountFault = reads.has("account_fault");
+    this.#readsOwnLimit = reads.has("own_limit");
     this.#readsClientRefused = reads.has("decline_client_refused");
     this.#readsFillOutput = reads.has("fill_output");
     // workerd aborts the signal when the hop's connection closes; it cancels the hop's stream only while still pulling
@@ -715,6 +735,8 @@ class BackendRun {
       ...(this.#clientRefused && declineVerdict === null && this.#readsClientRefused ? { decline_client_refused: true as const } : {}),
       // A proxied call reset before any answer, to an entry that reads it (`#healthyAccounts`; only on such an end).
       ...(healthy !== null && this.#readsAccountFault && accountFaultEnded(ended) ? { account_fault: { scope: "account" as const, healthy_accounts: BigInt(healthy) } } : {}),
+      // This VM's own limit cut a released answer, to an entry that reads it (which puts a fault of the relay's call first).
+      ...(ended.outcome === "cut" && this.#ownLimit && this.#readsOwnLimit ? { own_limit: true as const } : {}),
     };
   }
 
@@ -810,14 +832,17 @@ class BackendRun {
     const protocol = input.protocol;
     const isCount = input.countTokens === true;
     const received = this.#takeReceived();
+    const preScan = this.#preScan;
+    this.#preScan = undefined;
     let parsed: ParsedRequest | null = null;
     let bodyValue: Json;
     let stripModels = false;
     let stream = false;
     if (isCount) {
       if (protocol !== "anthropic_messages") return { outcome: "not_dialed", code: "protocol" };
-      const read = parseCountBodyHeld(protocol, received, cfg.bodyParseMaxBytes, true);
-      if (!read.ok || read.duplicateKeys) return { outcome: "not_dialed", code: "protocol" };
+      const read = parseCountBodyHeld(protocol, received, cfg.bodyParseMaxBytes, true, preScan);
+      if (!read.ok) return { outcome: "not_dialed", code: read.error.status >= 500 ? "entry_internal" : "protocol" };
+      if (read.duplicateKeys) return { outcome: "not_dialed", code: "protocol" };
       const rawModel = countTarget(protocol, input.path, read.value);
       if (rawModel === undefined) return { outcome: "not_dialed", code: "protocol" };
       try {
@@ -830,8 +855,12 @@ class BackendRun {
       // The entry parsed these bytes before it forwarded them; Tier B (> BODY_PARSE_MAX_BYTES) uses streaming layout
       // + DuplicateKeyScan so 32 MiB multimodal payloads never materialize a full conversation AST on the stack VM.
       const tier = received.length <= cfg.bodyParseMaxBytes ? "A" : "B";
-      const held = parseHeld(protocol, tier, received, null, cfg.bodyParseMaxBytes, null, { detectDuplicates: true });
-      if (held instanceof ApiError || held.duplicateKeys === true) return { outcome: "not_dialed", code: "protocol" };
+      const held = parseHeld(protocol, tier, received, null, cfg.bodyParseMaxBytes, textTooLarge, {
+        detectDuplicates: true,
+        ...(preScan === undefined ? {} : { preScan }),
+      });
+      if (held instanceof ApiError) return { outcome: "not_dialed", code: held.status >= 500 ? "entry_internal" : "protocol" };
+      if (held.duplicateKeys === true) return { outcome: "not_dialed", code: "protocol" };
       parsed = held;
       bodyValue = held.value;
       stripModels = held.strip;
@@ -1047,6 +1076,8 @@ class BackendRun {
     if (outcome.kind !== "vendor_error") call.served = null;
     const ended = await this.#failed(call, outcome, false);
     const relayFault = relayFaulted(call.fault, call.feed.limited !== null);
+    // A limit of Gray's own (what the lane holds of an answer) is `entry_internal`, never the relay's transport.
+    if (this.#ownEnd === "gray_error" && ended.outcome === "relay_failed" && !relayFault) return { ...ended, code: "entry_internal" };
     return gateRefused && this.#readsGateRefused && ended.outcome === "relay_failed" && !relayFault ? { ...ended, code: PEER_GATE_REFUSED } : ended;
   }
 
@@ -1158,6 +1189,7 @@ class BackendRun {
     }
     // A failure of none of the vendor's doing is Gray's own, and Gray's deadline cut the answer (`InferenceRun.relay`).
     if (end.supplierFailure === null) this.#ownEnd = "gray_error";
+    if (end.code === "gateway_capacity" || end.limitSource === "gateway_memory") this.#ownLimit = true;
     if (end.cutByDeadline === true) this.#deadlineCut = true;
     // S24: a container whose answer stopped matching the feed, or egress's cut at its budget, ends the stream with
     // the lane's own error; a vendor stream that was cut keeps the relay's own code.
@@ -1211,6 +1243,7 @@ class BackendRun {
       if (read.violation !== undefined) this.#checks = refusedAnswerChecks(answerInspector);
       // Gray's limits: the isolate's answers together, or one answer past ANSWER_HELD_MAX_BYTES.
       if (read.code === "gateway_capacity" || read.limitSource !== undefined) this.#ownEnd = "gray_error";
+      if (read.code === "gateway_capacity" || read.limitSource === "gateway_memory") this.#ownLimit = true;
       if (!relay.started) {
         relay.abort(read.code);
         return this.#uncommitted(call, read.violation !== undefined);
@@ -1301,6 +1334,14 @@ class BackendRun {
       if (read.cutByDeadline === true) this.#deadlineCut = true;
     }
     if (read.kind !== "completed") return this.#uncommitted(call);
+    // The whole answer with its strings' parse, weighed before the first of them is read, as `codexAnswer` weighs it:
+    // items written back into an empty terminal output were each weighed alone as they came (codex.ts `backfilled`).
+    const kept = keptWeight(read.response, read.bytes.length);
+    const weight = kept + textParsedBytes(read.response);
+    if (weight > cfg.answerHeldMaxBytes || !this.#input.share.hold(weight, cfg.answerHeldMaxBytes)) {
+      this.#ownEnd = "gray_error";
+      return this.#uncommitted(call);
+    }
     try {
       parseResponse(protocol, read.response);
     } catch {
@@ -1314,6 +1355,8 @@ class BackendRun {
     const raw = bufferedUsage(protocol, read.response) ?? null;
     this.#rawUsage = isObject(raw) ? raw : null;
     this.#hostedTools = billing.finish(this.#rawUsage).toolCalls;
+    // The strings' parse went with the checks.
+    this.#input.share.hold(kept, cfg.answerHeldMaxBytes);
     await this.#head(200, false);
     await this.#data(read.bytes);
     return { outcome: "served", code: null };
