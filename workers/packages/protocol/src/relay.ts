@@ -874,10 +874,13 @@ export function outputBound(limit: OutputLimit): bigint | undefined {
  * `Admission::check_usage` up to the charge, then `billable_usage`. In order: a stream without its
  * final usage is not charged, whatever earlier frames reported (an Anthropic `message_start` counts
  * output 1), and its reason names the event and the counters it lacked (`finalUsageMissingReason`);
- * native output (`usage.output_tokens`, the decoder's or the parsed response's) above `limit`'s
- * bound is `output_over_limit` under `refuse`, with the counts it was judged by, or billed at the
- * bound under `charge_limit`; otherwise the raw usage by `billedTokens`. Nothing here bills an
- * estimate, and nothing bills past the bound.
+ * native output (`usage.output_tokens`, the decoder's or the parsed response's, plus per-entry
+ * Anthropic `iterations`) above `limit`'s hard guard or bound (under `refuse`) is refused first;
+ * otherwise `billedTokens` computes the billable counters and its `tokens.output` (including Gemini
+ * thought tokens and summed Anthropic `iterations`) is checked against the same hard guard and
+ * billing bound (`output_over_limit` past the hard guard or under `refuse`, or billed at the bound
+ * with `cappedFrom` under `charge_limit`). Nothing here bills an estimate, and nothing bills past
+ * the bound.
  */
 function outputOverBound(protocol: Protocol, usage: Usage, rawUsage: Json, bound: bigint): bigint | undefined {
   if (usage.output_tokens > bound) return usage.output_tokens;
@@ -958,7 +961,15 @@ function finish(protocol: Protocol, stream: StreamObserver | undefined, usage: U
   const billed = billedTokens(protocol, rawUsage);
   // A usage without a counter it is billed on says which (inference.rs `FinishError::of_counters`).
   if (billed.kind === "missing") return { kind: "missing", reason: missingUsageReason(protocol, rawUsage) };
-  if (billed.kind !== "billed" || over === undefined) return billed;
+  if (billed.kind !== "billed") return billed;
+  // Also enforce the hard guard and billing bound on `billed.tokens.output` (e.g., Gemini thought
+  // tokens added to `candidatesTokenCount`, or summed Anthropic `iterations`), matching Rust
+  // `apply_output_overrun` (2027-01-02 billed output overrun parity).
+  const billedOverHard = checkOutputHardLimit(billed.tokens.output, limit);
+  if (billedOverHard !== null) return billedOverHard;
+  const billedOver = checkOutputLimit(billed.tokens.output, limit);
+  if (billedOver !== null && limit.overrun === "refuse") return billedOver;
+  if (billedOver === null) return billed;
   // Marked capped only when the cap lowered the billed output: an overrun read in a native counter alone (one compaction
   // iteration) with the billed total within the cap is billed as reported, and its evidence states no cap.
   const capped = chargedAtLimit(billed.tokens, limit);

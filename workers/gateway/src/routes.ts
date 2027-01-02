@@ -13,7 +13,9 @@ import {
   isGeneration,
   reasoningRequested,
   structured,
+  type Refusal,
 } from "@gray/protocol";
+import { refusalError } from "@gray/translation";
 import {
   CAPACITY_FALLBACK_MAX_PRICE_MULTIPLE,
   DEFAULT_PRICE_OVERFLOW_MULTIPLE,
@@ -670,6 +672,24 @@ export function priceOverflowUnavailableError(cheaperLiveApis: readonly string[]
   return new ApiError(503, "provider_at_capacity")
     .withRetryAfter(5n)
     .withMessage(`Low-price providers for this model are temporarily unavailable. ${PRICE_OVERFLOW_GUIDANCE}`)
+    .withHelp("keys");
+}
+
+/** The most of a refusal an error repeats: a client may name a member anything. */
+const REFUSAL_TOLD_MAX = 200;
+
+/**
+ * 400 returned when every live route of the client's API exceeds the price guard and the cheaper APIs (`cheaperLiveApis`)
+ * cannot take the request, because the translation refuses a field of it (`refusal`). The same request is refused for
+ * as long as the cheaper routes are on those APIs alone, so it is not retryable. Names the field's place, never the field's own value.
+ */
+export function priceOverflowUntranslatableError(cheaperLiveApis: readonly string[], refusal: Refusal): ApiError {
+  const apis = cheaperLiveApis.length === 0 ? "another API" : formatOrList(cheaperLiveApis);
+  const why = refusal.message.length > REFUSAL_TOLD_MAX ? `${refusal.message.slice(0, REFUSAL_TOLD_MAX)}…` : refusal.message;
+  return refusalError(refusal)
+    .withMessage(
+      `Lower-priced providers for this model serve on ${apis}, and this request cannot be translated to them: ${why}. Remove or change it, or switch to ${apis}. To use the higher-priced routes on this endpoint (> 1.5x cheapest), enable "High-availability overflow" on your API key or pass \`"price_overflow": "allow"\` in your routing settings.`,
+    )
     .withHelp("keys");
 }
 

@@ -27,7 +27,8 @@ import { clientLimitsSentence, refsOf, registeredOf, retainAdmitted, routingFilt
 import { listFilter } from "../request-routing.ts";
 import { chatCapFieldMatches, chatCapPresenceOf, incompatibleChatCapField, regionUnavailableError, unrouted } from "../resolution.ts";
 import { shardRestView } from "../rests.ts";
-import { CHAT_CAP_FIELD_MISMATCH, CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, ROUTE_AVAILABILITY_DOWN, type PriceGuardContext, type Route, type UtilityAsk, capable, constraintsExcludeAll, modelPriceFloorAnchors, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated, trafficLimitSkipReason } from "../routes.ts";
+import { CHAT_CAP_FIELD_MISMATCH, CLIENT_NOT_ACCEPTED, MODEL_CHECK_HELD, PRICE_OVERFLOW_SKIP, RELAY_VM_UNAVAILABLE, ROUTE_AVAILABILITY_DOWN, type PriceGuardContext, type Route, type UtilityAsk, capable, constraintsExcludeAll, modelPriceFloorAnchors, priceOverflowApiPaths, priceOverflowUntranslatableError, nativeRoutes, nativeRoutesForPool, priceRoutes, pricingRefusalError, rankKeyOf, regionMatches, releaseOutdated, trafficLimitSkipReason } from "../routes.ts";
+import type { Refusal } from "@gray/protocol";
 import { type GatewaySnapshot, type KeyRecord, NO_MEDIA_TERMS, type RouteRecord, type SupplierQuote, namesOnly, routeServes } from "../snapshot.ts";
 import { NO_TRANSLATION, entryMixedTranslationTargets, entryRulesWithout, mixedModelCandidateRoutes, translationPolicy, translationRules } from "../translate.ts";
 import { heavyTurn } from "./heavy-step.ts";
@@ -406,7 +407,7 @@ async function serveTranslation(
   const { cfg } = run.deps;
   const protocol = run.protocol;
   const skippedBeforeFallback = run.admitting.skippedRoutes.length;
-  const failPriceOverflowClosed = (): ModelResult => {
+  const failPriceOverflowClosed = (refusal?: Refusal): ModelResult => {
     const fb = priceOverflowFallback!;
     run.admitting.skippedRoutes.length = skippedBeforeFallback;
     run.routing.priceOverflowExcluded = fb.excluded.length;
@@ -414,7 +415,8 @@ async function serveTranslation(
     run.routing.priceGuard = null;
     noteRelaxable(run, false);
     for (const r of fb.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
-    return unserved(run, fb.error, "pricing");
+    // The translation's own refusal stands while the cheaper routes are on other APIs alone: told as such, not as capacity.
+    return unserved(run, refusal === undefined ? fb.error : priceOverflowUntranslatableError(priceOverflowApiPaths(fb.cheaperProtocols), refusal), "pricing");
   };
   // Native routes always win, including their failures. A translation is considered when none can carry the request
   // (or when every live native route is held back by the 1.5x cross-protocol price guard while cheaper live supply
@@ -690,7 +692,7 @@ async function serveTranslation(
     unrouted: () => noRouteError(rules),
   });
   if (!selected.ok) {
-    return priceOverflowFallback === null ? unserved(run, selected.error, "translation") : failPriceOverflowClosed();
+    return priceOverflowFallback === null ? unserved(run, selected.error, "translation") : failPriceOverflowClosed(selected.refusal);
   }
   const cap = admissionOutputCap(canonical.max_output_tokens, selected.translation.outputCap);
   if (!cap.ok) {
@@ -1617,7 +1619,7 @@ export async function serveModel(run: ServeModelRun, given: GatewaySnapshot, key
     if (mixedResult.kind === "mixed_exhausted" || mixedResult.kind === "price_overflow_fallback") {
       // Every translated route was rejected (untranslatable or lossy) or every mixed route exceeded the 1.5x guard:
       // fall back cleanly to native-only admission so Option C (<= official), exact native 503 skip parity, or
-      // last-resort price-overflow translation (when not untranslatable) runs with zero mixed-pool leftovers.
+      // last-resort price-overflow translation (which also says what the translation refuses) runs with zero mixed-pool leftovers.
       run.admitting.skippedRoutes.length = skippedBefore;
       run.routing.routeClass = routeClassBefore;
       run.routing.priceOverflowExcluded = 0;
@@ -1628,8 +1630,6 @@ export async function serveModel(run: ServeModelRun, given: GatewaySnapshot, key
       run.facts.translationCap = null;
       run.facts.mixedPool?.releaseAll();
       run.facts.mixedPool = null;
-      const allowFallbackAfterMixed =
-        allowPriceOverflowFallback && !(mixedResult.kind === "mixed_exhausted" && mixedResult.untranslatable);
       const nativeResult = await admit(
         run,
         snapshot,
@@ -1642,7 +1642,7 @@ export async function serveModel(run: ServeModelRun, given: GatewaySnapshot, key
         billed,
         bodyRead,
         saturated,
-        allowFallbackAfterMixed,
+        allowPriceOverflowFallback,
       );
       result =
         nativeResult.kind === "price_overflow_fallback"

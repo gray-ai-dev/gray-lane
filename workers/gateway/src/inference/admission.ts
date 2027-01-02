@@ -126,7 +126,6 @@ interface InitialSaturatedSnapshot {
  */
 export interface MixedExhausted {
   readonly kind: "mixed_exhausted";
-  readonly untranslatable: boolean;
 }
 
 /** Routes as priced: the routes, the rates the hold is bounded at, and their tool reserve. */
@@ -1074,7 +1073,7 @@ async function pricedRoutes(
           if (eligible.nativeRecords.length > 0 && guarded.reason === "price_overflow") {
             // Neither native nor translated routes survived the 1.5x guard: delegate cleanly to native-only
             // admission so Option C (for <= official native routes) or exact native 503 skip parity runs.
-            return { kind: "mixed_exhausted", untranslatable: false };
+            return { kind: "mixed_exhausted" };
           }
           run.routing.priceOverflowExcluded = guarded.excluded.length;
           for (const r of guarded.excluded) run.admitting.skippedRoutes.push({ endpointId: r.endpointId, reason: PRICE_OVERFLOW_SKIP });
@@ -1478,21 +1477,19 @@ async function holdAndAdmit(
           }
           const nextRecords = [...remaining.map((r) => r.record), ...restoredRecords];
           if (nextRecords.length === 0 || mixedStrips >= 8) {
-            const untranslatable = pool.requestUntranslatable;
             pool.releaseAll();
             run.facts.mixedPool = null;
             if (run.routing.crossBandFallback) return { kind: "fallback_unadmitted" };
-            return { kind: "mixed_exhausted", untranslatable };
+            return { kind: "mixed_exhausted" };
           }
           mixedStrips += 1;
           const feeBps = run.facts.privatePoolFeeBps ?? run.deps.cfg.platformFeeBps;
           const repriced = repriceForPool(run, currentA, nextRecords, feeBps);
           if (!repriced.ok) {
-            const untranslatable = pool.requestUntranslatable;
             pool.releaseAll();
             run.facts.mixedPool = null;
             if (run.routing.crossBandFallback) return { kind: "fallback_unadmitted" };
-            return { kind: "mixed_exhausted", untranslatable };
+            return { kind: "mixed_exhausted" };
           }
           pool.shadowedRoutes = "shadowed" in repriced ? repriced.shadowed : [];
           currentA = {

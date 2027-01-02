@@ -833,6 +833,30 @@ function nestedCount(raw: Json, details: string, key: string): bigint | null {
 }
 const add = (a: bigint, b: bigint) => (a + b > U64_MAX ? refuse("amount") : a + b);
 
+/** Absent is unreported; explicit null or non-u64 is refused (matching @gray/protocol `total_tokens`). */
+function nonNullableOptionalCount(parent: Json, key: string): bigint | null {
+  const v = get(parent, key);
+  if (v === undefined) return null;
+  return asU64(v) ?? refuse("transition");
+}
+
+/**
+ * Self-proving, fail-closed output counter matching @gray/protocol `billedTokens` (2027-01-02
+ * independent reasoning tokens), without changing the hashed `FinalizationEvidence` schema.
+ */
+function openAiBilledOutput(input: bigint, baseOut: bigint, reasoning: bigint | null, total: bigint | null): bigint {
+  if (reasoning === null || reasoning === 0n) return baseOut;
+  if (total === null) {
+    if (reasoning > baseOut) refuse("transition");
+    return baseOut;
+  }
+  const baseSum = add(input, baseOut);
+  if (total <= baseSum) return baseOut;
+  const withReasoning = add(baseSum, reasoning);
+  if (total === withReasoning) return add(baseOut, reasoning);
+  return refuse("transition");
+}
+
 function chat(raw: Json): UsageCounters {
   const detail = nestedCount(raw, "prompt_tokens_details", "cached_tokens");
   const hit = optionalCount(raw, "prompt_cache_hit_tokens");
@@ -844,18 +868,34 @@ function chat(raw: Json): UsageCounters {
   const effectiveTop = top === 0n && ((detail !== null && detail > 0n) || (hit !== null && hit > 0n)) ? null : top;
   if (effectiveTop !== null && ((detail !== null && effectiveTop !== detail) || (hit !== null && effectiveTop !== hit))) refuse("transition");
   const cacheRead = detail ?? hit ?? effectiveTop ?? 0n;
+  const input = requiredCount(raw, "prompt_tokens");
+  const baseOut = requiredCount(raw, "completion_tokens");
+  const output = openAiBilledOutput(
+    input,
+    baseOut,
+    nestedCount(raw, "completion_tokens_details", "reasoning_tokens"),
+    nonNullableOptionalCount(raw, "total_tokens"),
+  );
   return counters({
-    input_tokens: requiredCount(raw, "prompt_tokens"),
-    output_tokens: requiredCount(raw, "completion_tokens"),
+    input_tokens: input,
+    output_tokens: output,
     cache_read_input_tokens: cacheRead,
     cache_write_input_tokens: nestedCount(raw, "prompt_tokens_details", "cache_write_tokens") ?? 0n,
   });
 }
 
 function responses(raw: Json): UsageCounters {
+  const input = requiredCount(raw, "input_tokens");
+  const baseOut = requiredCount(raw, "output_tokens");
+  const output = openAiBilledOutput(
+    input,
+    baseOut,
+    nestedCount(raw, "output_tokens_details", "reasoning_tokens"),
+    nonNullableOptionalCount(raw, "total_tokens"),
+  );
   return counters({
-    input_tokens: requiredCount(raw, "input_tokens"),
-    output_tokens: requiredCount(raw, "output_tokens"),
+    input_tokens: input,
+    output_tokens: output,
     cache_read_input_tokens: nestedCount(raw, "input_tokens_details", "cached_tokens") ?? 0n,
     cache_write_input_tokens: nestedCount(raw, "input_tokens_details", "cache_write_tokens") ?? 0n,
   });
